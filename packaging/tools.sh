@@ -8,6 +8,7 @@
 #
 # On Windows this needs Git Bash, Visual Studio with C++ and, for the graphics card, the Vulkan SDK.
 set -euo pipefail
+shopt -s inherit_errexit 2> /dev/null || true # the bash of macOS is too old for it
 
 system="$1"
 mkdir -p "$2"
@@ -17,15 +18,22 @@ cache="$PWD/packaging/cache"
 
 whisper_version="v1.9.6"
 whisper_commit="96ec4d9823e9d0211944172da35f9f29134af990"
+spirv_headers_commit="3f17b2af6784bfa2c5aa5dbb8e0e74a607dd8b3b" # vulkan-sdk-1.4.304.1
 ffmpeg="https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1"
+
+checkout() { # <folder> <repository> <commit>
+    if [ ! -d "$1/.git" ]; then git init -q "$1"; fi
+    git -C "$1" fetch -q --depth 1 "$2" "$3"
+    git -C "$1" checkout -q --force FETCH_HEAD
+}
 
 build_whisper() { # prints the folder with the finished program
     local built="$cache/whisper-$whisper_version-$system"
     if [ ! -d "$built" ]; then
         local work="${CARGO_TARGET_DIR:-$PWD/target}/whisper-$whisper_version"
-        if [ ! -d "$work/.git" ]; then git init -q "$work"; fi
-        git -C "$work" fetch -q --depth 1 https://github.com/ggml-org/whisper.cpp "$whisper_commit"
-        git -C "$work" checkout -q --force FETCH_HEAD
+        # CMake on Windows does not know the paths of Git Bash.
+        if [ "$system" = windows ]; then work=$(cygpath -m "$work"); fi
+        checkout "$work" https://github.com/ggml-org/whisper.cpp "$whisper_commit"
 
         local options=(-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF)
         options+=(-DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF)
@@ -34,7 +42,14 @@ build_whisper() { # prints the folder with the finished program
             options+=(-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON)
         else
             options+=(-A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded)
-            if [ -n "${VULKAN_SDK:-}" ]; then options+=(-DGGML_VULKAN=ON); fi
+            if [ -n "${VULKAN_SDK:-}" ]; then
+                # The build asks CMake for these headers, and the SDK does not offer them that way.
+                local headers="$work-spirv-headers"
+                checkout "$headers" https://github.com/KhronosGroup/SPIRV-Headers "$spirv_headers_commit"
+                cmake -S "$headers" -B "$headers/build" -DCMAKE_INSTALL_PREFIX="$headers/installed" >&2
+                cmake --install "$headers/build" >&2
+                options+=(-DGGML_VULKAN=ON "-DSPIRV-Headers_DIR=$headers/installed/share/cmake/SPIRV-Headers")
+            fi
         fi
         cmake -S "$work" -B "$work/build" "${options[@]}" >&2
         cmake --build "$work/build" --config Release --target whisper-cli --parallel >&2
