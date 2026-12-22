@@ -9,12 +9,13 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use echo_capture::{CallSource, Config, Microphone, Recorder};
+use echo_core::download::{Download, LARGE_TURBO};
 use echo_core::library::new_recording_dir;
 use echo_core::model::{SUPPORTED_EXTENSIONS, new_id, now_iso};
 use echo_core::queue::{Event, Job, Queue, Source};
 use echo_core::settings::Settings;
 use echo_core::text::{self, SpeakerNames};
-use echo_core::tools::Tools;
+use echo_core::tools::{Tools, models_dir};
 use echo_core::transcribe::{Cancel, Options};
 use echo_core::{Entry, Library, Metadata, Recording, Segment};
 use egui::{Rect, Sense, Ui, ViewportCommand, pos2, vec2};
@@ -75,6 +76,8 @@ pub enum Action {
     Show(View),
     Ask(Dialog),
     PickFiles,
+    DownloadModel,
+    CancelDownload,
     AddFiles(Vec<PathBuf>),
     Retry(String),
     Transcribe(String),
@@ -101,6 +104,8 @@ pub struct EchoApp {
     settings_path: Option<PathBuf>,
     pub language: Language,
     pub tools: Tools,
+    /// The Whisper model on its way.
+    pub download: Option<Download>,
     pub library: Library,
     /// Newest first. Shared, because screens hold on to entries with thousands of segments while they draw.
     pub entries: Vec<Arc<Entry>>,
@@ -149,6 +154,7 @@ impl EchoApp {
         let mut app = Self {
             language,
             tools,
+            download: None,
             entries: library.entries().into_iter().map(Arc::new).collect(),
             meta: library.metadata(),
             view: View::Drop,
@@ -207,6 +213,7 @@ impl EchoApp {
 
     pub fn show(&mut self, ui: &mut Ui) {
         self.receive_events();
+        self.follow_download(ui);
         self.follow_call(ui);
         let palette = colors(ui);
         let area = ui.max_rect();
@@ -391,6 +398,11 @@ impl EchoApp {
                 let picked = rfd::FileDialog::new().add_filter("Media", &SUPPORTED_EXTENSIONS).pick_files();
                 self.add_files(ui, picked.unwrap_or_default());
             }
+            Action::DownloadModel => {
+                let ctx = ui.ctx().clone();
+                self.download = Some(Download::start(&LARGE_TURBO, &models_dir(), move || ctx.request_repaint()));
+            }
+            Action::CancelDownload => self.download = None,
             Action::AddFiles(files) => self.add_files(ui, files),
             Action::Retry(id) => {
                 if let Some(index) = self.sessions.iter().position(|session| session.id == id) {
@@ -526,6 +538,18 @@ impl EchoApp {
             if is_srt { text::srt(&entry.segments, names) } else { text::timestamped(&entry.segments, names) };
         let result = std::fs::write(&path, content).map_err(anyhow::Error::from);
         self.report(ui, result);
+    }
+
+    fn follow_download(&mut self, ui: &Ui) {
+        let Some(download) = &self.download else { return };
+        match download.finished() {
+            None => ui.ctx().request_repaint_after(Duration::from_millis(250)),
+            Some(result) => {
+                self.download = None;
+                self.tools = Tools::find();
+                self.report(ui, result);
+            }
+        }
     }
 
     // Transcription

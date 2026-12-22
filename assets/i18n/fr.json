@@ -308,5 +308,9 @@
   "collapse": "Replier",
   "widerVideo": "Agrandir la vidéo",
   "narrowerVideo": "Réduire la vidéo",
-  "allowInDialog": "Si le système le demande, autorisez Echo à enregistrer le son."
+  "allowInDialog": "Si le système le demande, autorisez Echo à enregistrer le son.",
+  "downloadModel": "Télécharger le modèle vocal ({size} Go)",
+  "downloadHint": "Une seule fois. Ensuite, tout fonctionne sans internet.",
+  "downloadingModel": "Téléchargement du modèle : {done} sur {size} Go",
+  "checkingModel": "Vérification du fichier…"
 }

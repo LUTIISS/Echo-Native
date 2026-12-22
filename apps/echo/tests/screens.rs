@@ -164,6 +164,16 @@ fn every_screen_in_both_themes() {
 }
 
 #[test]
+fn a_new_computer_is_offered_the_model() {
+    let mut screen = Screen::new(true);
+    screen.app().tools.model = None;
+    screen.settle();
+    screen.save("no-model-dark");
+    // Not clicked: that would download a real file into the real folder.
+    assert!(screen.harness.query_by_label("Скачать модель распознавания (1.6 ГБ)").is_some());
+}
+
+#[test]
 fn progress_of_a_transcription() {
     for (dark, theme) in [(true, "dark"), (false, "light")] {
         let mut screen = Screen::new(dark);

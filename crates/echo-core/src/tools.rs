@@ -20,7 +20,7 @@ pub struct Tools {
 
 impl Tools {
     pub fn find() -> Self {
-        let model_dirs = [data_dir().join("models"), electron_data_dir().join("models")];
+        let model_dirs = [models_dir(), electron_data_dir().join("models")];
         let model = |names: &[&str]| {
             names.iter().flat_map(|name| model_dirs.iter().map(move |dir| dir.join(name))).find(|path| path.is_file())
         };
@@ -37,6 +37,11 @@ impl Tools {
     }
 }
 
+/// Models that Echo has downloaded itself.
+pub fn models_dir() -> PathBuf {
+    data_dir().join("models")
+}
+
 /// A file shipped with the app: `Contents/Resources` in a Mac bundle, next to the program elsewhere.
 fn bundled(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -48,12 +53,18 @@ fn bundled(name: &str) -> Option<PathBuf> {
     places.into_iter().map(|place| place.join(name)).find(|path| path.is_file())
 }
 
-fn find_program(name: &str) -> Option<PathBuf> {
+/// Programs shipped with the app: `Contents/Helpers` in a Mac bundle, `bin` elsewhere.
+fn bundled_program(file: &str) -> Option<PathBuf> {
+    let helper = std::env::current_exe().ok()?.parent()?.join("../Helpers").join(file);
+    if helper.is_file() { Some(helper) } else { bundled(&format!("bin/{file}")) }
+}
+
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let path = std::env::var_os("PATH").unwrap_or_default();
     // An app opened from the Finder gets a bare PATH without Homebrew.
     let homebrew = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from);
-    bundled(&format!("bin/{file}")).or_else(|| {
+    bundled_program(&file).or_else(|| {
         std::env::split_paths(&path)
             .chain(homebrew)
             .chain([data_dir().join("bin")])

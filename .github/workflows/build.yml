@@ -1,0 +1,92 @@
+# A tag such as v0.1.0 builds both systems and puts the files into a release.
+# "Run workflow" builds Windows only: minutes on a Mac runner cost ten times as much.
+name: Build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Add the Windows build to this release, for example v0.1.0
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+        env:
+          ECHO_SCREENS: ${{ github.workspace }}/screens
+      # Building whisper.cpp for graphics cards needs the Vulkan SDK. The finished program is kept between runs.
+      - id: tools
+        uses: actions/cache@v6
+        with:
+          path: packaging/cache
+          key: tools-windows-${{ hashFiles('packaging/tools.sh') }}
+      - if: steps.tools.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $version = "1.4.304.1"
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$version/windows/VulkanSDK-$version-Installer.exe" -OutFile sdk.exe
+          Start-Process .\sdk.exe -ArgumentList "--accept-licenses --default-answer --confirm-command install" -Wait
+          "VULKAN_SDK=C:\VulkanSDK\$version" >> $env:GITHUB_ENV
+          "C:\VulkanSDK\$version\Bin" >> $env:GITHUB_PATH
+      - run: ./packaging/windows/bundle.sh
+      # What the window looks like on a real Windows, also when a test fails.
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: screens-windows
+          path: screens
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Echo-Windows
+          path: dist/Echo-Windows.zip
+          compression-level: 0
+          retention-days: 7
+      - if: startsWith(github.ref, 'refs/tags/') || inputs.release
+        run: |
+          gh release create "$RELEASE" --verify-tag --generate-notes || true
+          gh release upload "$RELEASE" dist/Echo-Windows.zip --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release || github.ref_name }}
+
+  macos:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: macos-15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      # A release made by hand may already have the Mac build. Then there is nothing to do.
+      - id: release
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | grep -qx Echo-macOS.zip; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.release.outputs.ready != 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: steps.release.outputs.ready != 'true'
+        run: |
+          ./packaging/macos/bundle.sh
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes || true
+          gh release upload "$GITHUB_REF_NAME" dist/Echo-macOS.zip

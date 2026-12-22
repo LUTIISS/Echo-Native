@@ -2,19 +2,36 @@
 
 Records calls and turns sound into text, on your own computer. A native rewrite of the Electron app in Rust: one codebase for macOS and Windows, with the same interface.
 
-## Run
+## Install
+
+Take the latest build from [Releases](https://github.com/LUTIISS/Echo-Native/releases).
+
+**macOS** (Apple silicon, 14.4 or newer). Unpack `Echo-macOS.zip` and move Echo to Applications. The app is not notarized, so macOS blocks a downloaded copy until you run this once in Terminal:
+
+```bash
+xattr -cr /Applications/Echo.app
+```
+
+**Windows** (10 version 2004 or newer, 64-bit). Unpack `Echo-Windows.zip` and start `Echo.exe`. Windows warns about an unknown publisher: choose "More info", then "Run anyway".
+
+ffmpeg and whisper-cli are inside. Echo downloads the speech model (1.6 GB) once, or uses the one the Electron app already has.
+
+## Develop
 
 ```bash
 . "$HOME/.cargo/env"          # once per terminal, if cargo is not found
 cargo run -p echo             # the app, with your real library
-./packaging/macos/bundle.sh   # dist/Echo.app
+./packaging/tools.sh macos assets/bin   # whisper-cli and ffmpeg for development
+./packaging/macos/bundle.sh   # dist/Echo.app and dist/Echo-macOS.zip
 ```
 
 Recording other apps needs a permission, and macOS gives permissions to bundles. So test recording with `dist/Echo.app`, not with `cargo run`.
 
 `ECHO_SANDBOX=/some/folder` keeps the library, the settings and the log in one folder, away from the real ones.
 
-Echo looks for `ffmpeg` and `whisper-cli` in the app bundle, in `PATH` and in Homebrew, and for a Whisper model in its own data folder and in the one of the Electron app. Settings, System shows what was found.
+Echo looks for `ffmpeg` and `whisper-cli` in the app itself, in `PATH` and in Homebrew, and for a Whisper model in its own data folder and in the one of the Electron app. Settings, System shows what was found.
+
+A release is a tag: `git tag v0.2.0 && git push origin v0.2.0` builds both systems on GitHub. A build of a private repository uses paid minutes above the free limit, and a minute on a Mac counts as ten.
 
 ## Layout
 
@@ -49,7 +66,6 @@ dist/Echo.app/Contents/MacOS/echo --check-sound      # does the sound of the sys
 
 - Video of a call. Only its sound is recorded.
 - Summaries, projects with documents and connections to AI services.
-- First-run setup that downloads ffmpeg, whisper-cli and a model. Without it a fresh Windows computer cannot transcribe.
 - Backup and restore, the log viewer, onboarding and updates from the Electron app.
 - Linux: the app should build, but it records only the microphone.
 - The Windows code passes the compiler. It has not run on a real Windows computer.

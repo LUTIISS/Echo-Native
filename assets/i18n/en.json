@@ -308,5 +308,9 @@
   "collapse": "Collapse",
   "widerVideo": "Larger video",
   "narrowerVideo": "Smaller video",
-  "allowInDialog": "If the system asks, allow Echo to record audio."
+  "allowInDialog": "If the system asks, allow Echo to record audio.",
+  "downloadModel": "Download the speech model ({size} GB)",
+  "downloadHint": "Needed once. After that everything works without the internet.",
+  "downloadingModel": "Downloading the model: {done} of {size} GB",
+  "checkingModel": "Checking the file…"
 }

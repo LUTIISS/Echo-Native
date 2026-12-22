@@ -308,5 +308,9 @@
   "collapse": "Zuklappen",
   "widerVideo": "Video vergrößern",
   "narrowerVideo": "Video verkleinern",
-  "allowInDialog": "Wenn das System fragt, erlauben Sie Echo die Tonaufnahme."
+  "allowInDialog": "Wenn das System fragt, erlauben Sie Echo die Tonaufnahme.",
+  "downloadModel": "Sprachmodell laden ({size} GB)",
+  "downloadHint": "Wird einmal gebraucht. Danach geht alles ohne Internet.",
+  "downloadingModel": "Modell wird geladen: {done} von {size} GB",
+  "checkingModel": "Datei wird geprüft…"
 }

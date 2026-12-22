@@ -2,6 +2,7 @@
 //!
 //! Nothing here knows about egui, so the same core can later sit under a SwiftUI app or a command line tool.
 
+pub mod download;
 pub mod library;
 pub mod model;
 pub mod queue;

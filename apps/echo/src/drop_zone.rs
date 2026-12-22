@@ -1,10 +1,12 @@
 //! The start screen: drop a file or choose one.
 
-use egui::{Align2, Color32, Rect, Stroke, Ui, pos2, vec2};
+use echo_core::download::LARGE_TURBO;
+use egui::{Align2, Color32, Pos2, Rect, Stroke, Ui, pos2, vec2};
 
 use crate::app::{Action, EchoApp};
-use crate::theme::{IconStyle, Weight, colors, font, icons, radius};
-use crate::widgets::{self, centered, clickable, icon, line, paint};
+use crate::i18n;
+use crate::theme::{IconStyle, Weight, colors, font, icons, mono, radius};
+use crate::widgets::{self, Button, ButtonKind, centered, clickable, icon, line, paint};
 
 pub fn show(app: &mut EchoApp, ui: &mut Ui) {
     let t = app.t();
@@ -23,13 +25,52 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui) {
     paint(ui.painter(), title, Align2::CENTER_CENTER, center + vec2(0.0, 9.0));
     let hint = centered(ui, &t.drop_subtitle, font(12.0, Weight::Regular), palette.secondary, area.width() - 64.0, 17.0);
     let hint = paint(ui.painter(), hint, Align2::CENTER_TOP, center + vec2(0.0, 34.0));
-    if let Some(missing) = app.missing_tools() {
+    let top = hint.bottom() + 28.0;
+    if app.download.is_some() {
+        downloading(app, ui, pos2(center.x, top));
+        return;
+    }
+    if app.tools.model.is_none() && app.tools.ffmpeg.is_some() && app.tools.whisper.is_some() {
+        let label = i18n::fill(&t.download_model, &[("size", &gigabytes(LARGE_TURBO.bytes))]);
+        let button = Rect::from_center_size(pos2(center.x, top + 20.0), vec2(360.0, 40.0));
+        if Button::new(&label, ButtonKind::Primary).icon(icons::DOWNLOAD_SIMPLE).show_in(ui, button).clicked() {
+            app.act(Action::DownloadModel);
+            return;
+        }
+        let once = line(ui, &t.download_hint, font(12.0, Weight::Regular), palette.secondary, area.width() - 64.0);
+        paint(ui.painter(), once, Align2::CENTER_TOP, button.center_bottom() + vec2(0.0, 10.0));
+    } else if let Some(missing) = app.missing_tools() {
         let missing = centered(ui, &missing, font(12.0, Weight::Medium), palette.destructive_text, area.width() - 64.0, 17.0);
         paint(ui.painter(), missing, Align2::CENTER_TOP, pos2(center.x, hint.bottom() + 14.0));
     }
     if response.clicked() {
         app.act(Action::PickFiles);
     }
+}
+
+/// How far the model has come, with a way to stop.
+fn downloading(app: &mut EchoApp, ui: &Ui, top: Pos2) {
+    let Some(download) = &app.download else { return };
+    let t = app.t();
+    let palette = colors(ui);
+    let (done, size) = (gigabytes(download.received()), gigabytes(LARGE_TURBO.bytes));
+    let label = if download.received() == LARGE_TURBO.bytes {
+        t.checking_model.clone()
+    } else {
+        i18n::fill(&t.downloading_model, &[("done", &done), ("size", &size)])
+    };
+    let bar = Rect::from_center_size(top + vec2(0.0, 4.0), vec2(320.0, 4.0));
+    widgets::progress(ui, bar, Some(download.fraction()));
+    let label = line(ui, &label, mono(12.0, Weight::Regular), palette.secondary, 420.0);
+    paint(ui.painter(), label, Align2::CENTER_TOP, top + vec2(0.0, 18.0));
+    let cancel = Rect::from_center_size(top + vec2(0.0, 62.0), vec2(96.0, 30.0));
+    if Button::new(&t.cancel, ButtonKind::Quiet).show_in(ui, cancel).clicked() {
+        app.act(Action::CancelDownload);
+    }
+}
+
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / 1e9)
 }
 
 /// Covers the window while files hover over it.
