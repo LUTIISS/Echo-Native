@@ -1,0 +1,28 @@
+[package]
+name = "echo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cpal.workspace = true
+echo-capture.workspace = true
+echo-core.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui-phosphor.workspace = true
+image.workspace = true
+jiff.workspace = true
+log.workspace = true
+rfd.workspace = true
+rtrb = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+sys-locale = "0.3"
+
+[dev-dependencies]
+egui_kittest.workspace = true
+tempfile.workspace = true

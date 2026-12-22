@@ -1,0 +1,76 @@
+//! Finding the programs and models Echo runs: ffmpeg, whisper-cli and the Whisper model.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::settings::{data_dir, electron_data_dir};
+
+/// Best first. The same models the Electron app offers.
+const MODELS: [&str; 3] = ["ggml-large-v3-turbo.bin", "ggml-large-v3-turbo-q5_0.bin", "ggml-medium.bin"];
+const VAD_MODEL: &str = "ggml-silero-v5.1.2.bin";
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tools {
+    pub ffmpeg: Option<PathBuf>,
+    pub whisper: Option<PathBuf>,
+    pub model: Option<PathBuf>,
+    /// Finds speech, so that Whisper does not invent text for silence. Optional.
+    pub vad: Option<PathBuf>,
+}
+
+impl Tools {
+    pub fn find() -> Self {
+        let model_dirs = [data_dir().join("models"), electron_data_dir().join("models")];
+        let model = |names: &[&str]| {
+            names.iter().flat_map(|name| model_dirs.iter().map(move |dir| dir.join(name))).find(|path| path.is_file())
+        };
+        Self {
+            ffmpeg: find_program("ffmpeg"),
+            whisper: find_program("whisper-cli"),
+            model: model(&MODELS),
+            vad: bundled(&format!("models/{VAD_MODEL}")).or_else(|| model(&[VAD_MODEL])),
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ffmpeg.is_some() && self.whisper.is_some() && self.model.is_some()
+    }
+}
+
+/// A file shipped with the app: `Contents/Resources` in a Mac bundle, next to the program elsewhere.
+fn bundled(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let mut places = vec![dir.join("../Resources"), dir.to_path_buf()];
+    if cfg!(debug_assertions) {
+        places.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets"));
+    }
+    places.into_iter().map(|place| place.join(name)).find(|path| path.is_file())
+}
+
+fn find_program(name: &str) -> Option<PathBuf> {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    // An app opened from the Finder gets a bare PATH without Homebrew.
+    let homebrew = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from);
+    bundled(&format!("bin/{file}")).or_else(|| {
+        std::env::split_paths(&path)
+            .chain(homebrew)
+            .chain([data_dir().join("bin")])
+            .map(|dir| dir.join(&file))
+            .find(|path| path.is_file())
+    })
+}
+
+/// A command that does not flash a console window on Windows.
+pub fn command(program: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}

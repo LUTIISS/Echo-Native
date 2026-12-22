@@ -1,0 +1,16 @@
+//! Echo without a user interface: the library on disk, transcription and export.
+//!
+//! Nothing here knows about egui, so the same core can later sit under a SwiftUI app or a command line tool.
+
+pub mod library;
+pub mod model;
+pub mod queue;
+pub mod recording;
+pub mod settings;
+pub mod text;
+pub mod tools;
+pub mod transcribe;
+
+pub use library::Library;
+pub use model::{Entry, Folder, Metadata, Segment, Speaker, Tag};
+pub use recording::Recording;

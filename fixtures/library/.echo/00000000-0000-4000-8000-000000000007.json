@@ -1,0 +1,28 @@
+{
+  "id": "00000000-0000-4000-8000-000000000007",
+  "fileName": "Interview draft EN.webm",
+  "fileExtension": "webm",
+  "sourceFilePath": "/fixtures/Interview draft EN.webm",
+  "createdAt": "2026-11-28T15:20:00.000Z",
+  "detectedLanguage": "English",
+  "audioDuration": 1260,
+  "transcriptionDuration": 86.3,
+  "wordCount": 26,
+  "characterCount": 113,
+  "segments": [
+    {
+      "id": "00000000-0000-4000-8000-000000007000",
+      "startTime": 0,
+      "endTime": 378,
+      "text": "Thanks for joining. Let us start with how you usually plan your week."
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000007001",
+      "startTime": 420,
+      "endTime": 798,
+      "text": "Mostly on paper, then I move it into the calendar on Monday morning."
+    }
+  ],
+  "folderId": null,
+  "tagIds": []
+}

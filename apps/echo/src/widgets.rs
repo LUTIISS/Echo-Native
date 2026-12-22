@@ -1,0 +1,542 @@
+//! Echo's UI kit on top of egui: text, icons, buttons, menus and dialogs that look the same on every system.
+
+use std::sync::Arc;
+
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
+use egui::{
+    Align2, Color32, CursorIcon, FontId, Frame, Galley, Id, Margin, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2, WidgetInfo, Role, lerp, pos2, vec2,
+};
+
+use crate::theme::{FAST, IconStyle, Weight, colors, font, icon_font, icons, radius};
+
+// Text
+
+/// One line that ends in an ellipsis when it does not fit.
+pub fn line(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32) -> Arc<Galley> {
+    spaced_line(ui, text, font, color, max_width, 0.0)
+}
+
+fn spaced_line(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32, spacing: f32) -> Arc<Galley> {
+    let format = TextFormat { font_id: font, color, extra_letter_spacing: spacing, ..TextFormat::default() };
+    let wrap = TextWrapping { max_width: max_width.max(0.0), max_rows: 1, break_anywhere: true, ..TextWrapping::default() };
+    ui.painter().layout_job(LayoutJob { wrap, ..LayoutJob::single_section(text.to_owned(), format) })
+}
+
+/// Text that wraps, with a fixed distance between lines.
+pub fn paragraph(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32, line_height: f32) -> Arc<Galley> {
+    let format = TextFormat { font_id: font, color, line_height: Some(line_height), ..TextFormat::default() };
+    let wrap = TextWrapping { max_width: width.max(1.0), ..TextWrapping::default() };
+    ui.painter().layout_job(LayoutJob { wrap, ..LayoutJob::single_section(text.to_owned(), format) })
+}
+
+/// Like [`paragraph`], with every line centered.
+pub fn centered(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32, line_height: f32) -> Arc<Galley> {
+    let format = TextFormat { font_id: font, color, line_height: Some(line_height), ..TextFormat::default() };
+    let wrap = TextWrapping { max_width: width.max(1.0), ..TextWrapping::default() };
+    let job = LayoutJob { wrap, halign: egui::Align::Center, ..LayoutJob::single_section(text.to_owned(), format) };
+    ui.painter().layout_job(job)
+}
+
+/// Paints a galley so that `align` of its box lands on `at`.
+pub fn paint(painter: &Painter, galley: Arc<Galley>, align: Align2, at: Pos2) -> Rect {
+    let rect = align.anchor_size(at, galley.size());
+    // Centered text starts to the left of its own origin.
+    painter.galley(rect.min - galley.rect.min.to_vec2(), galley, Color32::PLACEHOLDER);
+    rect
+}
+
+pub fn icon(painter: &Painter, center: Pos2, glyph: &str, size: f32, style: IconStyle, color: Color32) {
+    painter.text(center, Align2::CENTER_CENTER, glyph, icon_font(size, style), color);
+}
+
+// Interaction
+
+/// How far a widget is into its hovered and pressed looks, from 0 to 1.
+pub struct Feedback {
+    pub hover: f32,
+    pub press: f32,
+}
+
+pub fn feedback(ui: &Ui, response: &Response) -> Feedback {
+    let ctx = ui.ctx();
+    Feedback {
+        hover: ctx.animate_bool_with_time(response.id.with("hover"), response.hovered(), FAST),
+        press: ctx.animate_bool_with_time(response.id.with("press"), response.is_pointer_button_down_on(), 0.06),
+    }
+}
+
+impl Feedback {
+    /// Icons grow a little under the pointer and shrink when pressed.
+    pub fn icon_scale(&self) -> f32 {
+        lerp(lerp(1.0..=1.15, self.hover)..=0.88, self.press)
+    }
+}
+
+pub fn blend(from: Color32, to: Color32, amount: f32) -> Color32 {
+    from.lerp_to_gamma(to, amount)
+}
+
+/// Draws into a part of the interface that has already been laid out, without moving anything around it.
+pub fn inside<R>(ui: &mut Ui, rect: Rect, id: impl egui::AsIdSalt, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(id));
+    content(&mut child)
+}
+
+/// A clickable area with a name for screen readers and a visible keyboard focus.
+pub fn clickable(ui: &Ui, rect: Rect, id: impl egui::AsIdSalt, label: &str) -> Response {
+    let response = ui.interact(rect, ui.scope_id().with(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    describe(ui, &response, label);
+    response
+}
+
+fn describe(ui: &Ui, response: &Response, label: &str) {
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+    if response.has_focus() {
+        let ring = Stroke::new(2.0, colors(ui).secondary);
+        ui.painter().rect_stroke(response.rect, radius::MD, ring, StrokeKind::Inside);
+    }
+}
+
+// Buttons
+
+/// A square button with only an icon. The name appears as a tooltip.
+pub fn icon_button(ui: &Ui, rect: Rect, glyph: &str, size: f32, label: &str) -> Response {
+    row_icon_button(ui, rect, "", glyph, size, label)
+}
+
+/// An icon button in a list, where `row` tells it from the same button in other rows.
+pub fn row_icon_button(ui: &Ui, rect: Rect, row: &str, glyph: &str, size: f32, label: &str) -> Response {
+    let response = clickable(ui, rect, ("icon", row, label), label);
+    let palette = colors(ui);
+    let state = feedback(ui, &response);
+    ui.painter().rect_filled(rect, radius::SM, palette.highlight.gamma_multiply(state.hover));
+    let color = blend(palette.secondary, palette.foreground, state.hover);
+    icon(ui.painter(), rect.center(), glyph, size * state.icon_scale(), IconStyle::Bold, color);
+    response.on_hover_text(label)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ButtonKind {
+    /// A border around the canvas.
+    Outline,
+    /// Like `Outline`, for a way out that should not draw attention.
+    Quiet,
+    /// Like `Outline`, for the sidebar.
+    Raised,
+    /// The main action: inverted colors.
+    Primary,
+    Destructive,
+}
+
+pub struct Button<'a> {
+    label: &'a str,
+    icon: Option<&'a str>,
+    /// The icon's own color. By default it matches the text.
+    icon_color: Option<Color32>,
+    kind: ButtonKind,
+    height: f32,
+    size: f32,
+    padding: f32,
+    enabled: bool,
+}
+
+impl<'a> Button<'a> {
+    pub fn new(label: &'a str, kind: ButtonKind) -> Self {
+        Self { label, icon: None, icon_color: None, kind, height: 30.0, size: 14.0, padding: 14.0, enabled: true }
+    }
+
+    pub fn icon(mut self, glyph: &'a str) -> Self {
+        self.icon = Some(glyph);
+        self
+    }
+
+    /// A filled dot, the sign of recording.
+    pub fn record_dot(mut self, color: Color32) -> Self {
+        (self.icon, self.icon_color) = (Some(icons::CIRCLE), Some(color));
+        self
+    }
+
+    /// For rows of settings.
+    pub fn small(mut self) -> Self {
+        (self.height, self.size, self.padding) = (28.0, 12.0, 10.0);
+        self
+    }
+
+    /// For dialogs.
+    pub fn dialog(mut self) -> Self {
+        (self.height, self.size, self.padding) = (32.0, 13.0, 16.0);
+        self
+    }
+
+    /// For the one thing to do on a screen.
+    pub fn large(mut self) -> Self {
+        (self.height, self.size, self.padding) = (40.0, 15.0, 20.0);
+        self
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    fn weight(&self) -> Weight {
+        match self.kind {
+            ButtonKind::Quiet => Weight::Regular,
+            ButtonKind::Outline | ButtonKind::Raised => Weight::Medium,
+            ButtonKind::Primary | ButtonKind::Destructive => Weight::Semibold,
+        }
+    }
+
+    const ICON_GAP: f32 = 6.0;
+
+    fn width(&self, ui: &Ui) -> f32 {
+        let text = line(ui, self.label, font(self.size, self.weight()), Color32::WHITE, f32::INFINITY).size().x;
+        text + self.padding * 2.0 + if self.icon.is_some() { self.size + 2.0 + Self::ICON_GAP } else { 0.0 }
+    }
+
+    /// Takes the space it needs in the current layout.
+    pub fn show(self, ui: &mut Ui) -> Response {
+        let (rect, _) = ui.allocate_exact_size(vec2(self.width(ui), self.height), Sense::hover());
+        self.show_in(ui, rect)
+    }
+
+    /// Fills a given place.
+    pub fn show_in(self, ui: &Ui, rect: Rect) -> Response {
+        let palette = colors(ui);
+        let sense = if self.enabled { Sense::click() } else { Sense::hover() };
+        let mut response = ui.interact(rect, ui.scope_id().with(("button", self.label)), sense);
+        if self.enabled {
+            response = response.on_hover_cursor(CursorIcon::PointingHand);
+        }
+        let state = feedback(ui, &response);
+        let (fill, border, text) = match self.kind {
+            ButtonKind::Outline | ButtonKind::Quiet => (
+                blend(Color32::TRANSPARENT, palette.surface, state.hover),
+                blend(palette.border, palette.border_strong, state.hover),
+                if self.kind == ButtonKind::Quiet { palette.secondary } else { palette.foreground },
+            ),
+            ButtonKind::Raised => (
+                blend(palette.surface_raised, palette.highlight, state.hover * 0.6),
+                blend(palette.border, palette.border_strong, state.hover),
+                palette.foreground,
+            ),
+            ButtonKind::Primary => {
+                let fill = blend(palette.foreground, palette.canvas, state.hover * 0.12);
+                (fill, fill, palette.background)
+            }
+            ButtonKind::Destructive => {
+                let fill = blend(palette.destructive, Color32::WHITE, state.hover * 0.1);
+                (fill, fill, Color32::WHITE)
+            }
+        };
+        let mut painter = ui.painter().clone();
+        if !self.enabled {
+            painter.multiply_opacity(0.4);
+        }
+        let shrunk = rect.shrink2(rect.size() * 0.015 * state.press);
+        painter.rect(shrunk, radius::MD, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        let galley = line(ui, self.label, font(self.size, self.weight()), text, rect.width() - self.padding);
+        let icon_size = self.size + 2.0;
+        let before = if self.icon.is_some() { icon_size + Self::ICON_GAP } else { 0.0 };
+        let left = rect.center().x - (galley.size().x + before) / 2.0;
+        if let Some(glyph) = self.icon {
+            let center = pos2(left + icon_size / 2.0, rect.center().y);
+            // A colored icon is a solid sign, the others are line drawings.
+            let style = if self.icon_color.is_some() { IconStyle::Fill } else { IconStyle::Bold };
+            icon(&painter, center, glyph, icon_size * state.icon_scale(), style, self.icon_color.unwrap_or(text));
+        }
+        paint(&painter, galley, Align2::LEFT_CENTER, pos2(left + before, rect.center().y));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, self.enabled, self.label));
+        if response.has_focus() {
+            painter.rect_stroke(rect.expand(2.0), radius::LG, Stroke::new(2.0, palette.secondary), StrokeKind::Middle);
+        }
+        response
+    }
+}
+
+// Fields
+
+/// A bordered box with a value and a small arrow that opens a list.
+pub fn combo<T: Clone + PartialEq>(
+    ui: &Ui,
+    rect: Rect,
+    id: &str,
+    value: &T,
+    options: &[(T, String, Option<String>)],
+) -> Option<T> {
+    let palette = colors(ui);
+    let current = options.iter().find(|(option, ..)| option == value).map_or("", |(_, label, _)| label.as_str());
+    let response = clickable(ui, rect, id, current);
+    let state = feedback(ui, &response);
+    let border = blend(palette.border_strong, palette.secondary, state.hover * 0.4);
+    ui.painter().rect(rect, radius::MD, palette.card, Stroke::new(1.0, border), StrokeKind::Inside);
+    let text = line(ui, current, font(14.0, Weight::Regular), palette.foreground, rect.width() - 38.0);
+    paint(ui.painter(), text, Align2::LEFT_CENTER, pos2(rect.left() + 10.0, rect.center().y));
+    let arrow = pos2(rect.right() - 14.0, rect.center().y);
+    icon(ui.painter(), arrow, icons::CARET_DOWN, 10.0, IconStyle::Bold, palette.secondary);
+
+    let mut chosen = None;
+    popup(egui::Popup::menu(&response).id(response.id.with("list")).gap(4.0), rect.width(), |ui| {
+        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+            for (option, label, note) in options {
+                if option_item(ui, label, note.as_deref(), option == value).clicked() {
+                    chosen = Some(option.clone());
+                }
+            }
+        });
+    });
+    chosen
+}
+
+fn option_item(ui: &mut Ui, label: &str, note: Option<&str>, selected: bool) -> Response {
+    let palette = colors(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    let response = clickable(ui, rect, label, label);
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, radius::SM, palette.highlight);
+    }
+    let mut right = rect.right() - 10.0;
+    if let Some(note) = note {
+        let note = line(ui, note, font(11.0, Weight::Regular), palette.success, rect.width() / 2.0);
+        right = paint(ui.painter(), note, Align2::RIGHT_CENTER, pos2(right, rect.center().y)).left() - 8.0;
+    }
+    let weight = if selected { Weight::Semibold } else { Weight::Regular };
+    let text = line(ui, label, font(13.0, weight), palette.foreground, right - rect.left() - 10.0);
+    paint(ui.painter(), text, Align2::LEFT_CENTER, pos2(rect.left() + 10.0, rect.center().y));
+    response
+}
+
+/// A track with a filled part, used for seeking and for the volume. Returns the new value while it is dragged.
+pub fn slider(ui: &Ui, rect: Rect, id: &str, label: &str, value: f32, thickness: f32, thumb: f32) -> Option<f32> {
+    let palette = colors(ui);
+    let response = ui
+        .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let value = value.clamp(0.0, 1.0);
+    response.widget_info(|| WidgetInfo::slider(ui.is_enabled(), f64::from(value), label));
+    let track = Rect::from_center_size(rect.center(), vec2(rect.width(), thickness));
+    let x = lerp(track.x_range(), value);
+    let painter = ui.painter();
+    painter.rect_filled(track, thickness / 2.0, palette.border);
+    painter.rect_filled(track.with_max_x(x), thickness / 2.0, palette.foreground);
+    let grown = feedback(ui, &response).hover;
+    painter.circle_filled(pos2(x, rect.center().y), thumb * (1.0 + 0.1 * grown), palette.foreground);
+    let step = ui.input(|input| {
+        let right = input.key_pressed(egui::Key::ArrowRight);
+        let left = input.key_pressed(egui::Key::ArrowLeft);
+        f32::from(i8::from(right) - i8::from(left)) * 0.05
+    });
+    if response.has_focus() && step != 0.0 {
+        return Some((value + step).clamp(0.0, 1.0));
+    }
+    let pointer = response.interact_pointer_pos()?;
+    Some(((pointer.x - track.left()) / track.width()).clamp(0.0, 1.0))
+}
+
+/// A thin bar that fills up. Without a value it runs back and forth.
+pub fn progress(ui: &Ui, rect: Rect, fraction: Option<f32>) {
+    let palette = colors(ui);
+    let rounding = rect.height() / 2.0;
+    ui.painter().rect_filled(rect, rounding, palette.border);
+    let (from, to) = match fraction {
+        Some(fraction) => {
+            let shown = ui.ctx().animate_value_with_time(ui.scope_id().with(("progress", rect.top() as i32)), fraction, 0.4);
+            (0.0, shown.clamp(0.0, 1.0))
+        }
+        None => {
+            ui.ctx().request_repaint();
+            let phase = (ui.input(|i| i.time) / 1.5).fract() as f32;
+            let start = 0.7 * phase;
+            (start, start + 0.3)
+        }
+    };
+    let filled = Rect::from_x_y_ranges(lerp(rect.x_range(), from)..=lerp(rect.x_range(), to), rect.y_range());
+    ui.painter().rect_filled(filled, rounding, palette.foreground);
+}
+
+pub fn spinner(ui: &Ui, center: Pos2, size: f32, color: Color32) {
+    ui.ctx().request_repaint();
+    let turn = (ui.input(|i| i.time) as f32).fract() * std::f32::consts::TAU;
+    for spoke in 0..8 {
+        let angle = turn + spoke as f32 * std::f32::consts::TAU / 8.0;
+        let direction = Vec2::angled(angle);
+        let shade = color.gamma_multiply(0.2 + 0.8 * spoke as f32 / 7.0);
+        ui.painter()
+            .line_segment([center + direction * size * 0.25, center + direction * size * 0.45], Stroke::new(1.5, shade));
+    }
+}
+
+// Menus and dialogs
+
+fn menu_frame(ui: &Ui) -> Frame {
+    let palette = colors(ui);
+    Frame::new()
+        .fill(palette.surface_raised)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(radius::LG)
+        .inner_margin(Margin::same(4))
+        .shadow(ui.visuals().popup_shadow)
+}
+
+/// Shows a popup in Echo's look. `width` includes the border and the padding.
+fn popup<R>(popup: egui::Popup<'_>, width: f32, content: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let inner = width - 10.0;
+    popup
+        .frame(Frame::NONE)
+        .show(|ui| {
+            menu_frame(ui)
+                .show(ui, |ui| {
+                    ui.set_width(inner);
+                    content(ui)
+                })
+                .inner
+        })
+        .map(|shown| shown.inner)
+}
+
+/// The menu that opens on a right click. It stays open until an item calls `ui.close()`, so it can have pages.
+pub fn context_menu(response: &Response, width: f32, content: impl FnOnce(&mut Ui)) {
+    let menu = egui::Popup::context_menu(response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    popup(menu, width, content);
+}
+
+/// The menu that opens under a button.
+pub fn dropdown(response: &Response, width: f32, content: impl FnOnce(&mut Ui)) {
+    popup(egui::Popup::menu(response).align(egui::RectAlign::BOTTOM_END).gap(4.0), width, content);
+}
+
+pub fn menu_title(ui: &mut Ui, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    let galley = spaced_line(ui, text, font(10.0, Weight::Bold), colors(ui).secondary, rect.width() - 20.0, 0.5);
+    paint(ui.painter(), galley, Align2::LEFT_CENTER, pos2(rect.left() + 10.0, rect.center().y));
+}
+
+pub struct MenuItem<'a> {
+    pub label: &'a str,
+    pub icon: Option<(&'a str, Color32)>,
+    pub trailing: Option<&'a str>,
+    pub indent: f32,
+    pub selected: bool,
+    pub destructive: bool,
+}
+
+impl<'a> MenuItem<'a> {
+    pub fn new(label: &'a str) -> Self {
+        Self { label, icon: None, trailing: None, indent: 0.0, selected: false, destructive: false }
+    }
+
+    pub fn show(self, ui: &mut Ui) -> bool {
+        let palette = colors(ui);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let response = clickable(ui, rect, ("item", self.label), self.label);
+        if self.selected || response.hovered() || response.has_focus() {
+            ui.painter().rect_filled(rect, radius::SM, palette.highlight);
+        }
+        let mut left = rect.left() + 10.0 + self.indent;
+        if let Some((glyph, color)) = self.icon {
+            icon(ui.painter(), pos2(left + 7.0, rect.center().y), glyph, 14.0, IconStyle::Fill, color);
+            left += 22.0;
+        }
+        let color = if self.destructive { palette.destructive_text } else { palette.foreground };
+        let weight = if self.selected { Weight::Semibold } else { Weight::Regular };
+        let text = line(ui, self.label, font(13.0, weight), color, rect.right() - left - 26.0);
+        paint(ui.painter(), text, Align2::LEFT_CENTER, pos2(left, rect.center().y));
+        if let Some(glyph) = self.trailing {
+            let at = pos2(rect.right() - 14.0, rect.center().y);
+            icon(ui.painter(), at, glyph, 12.0, IconStyle::Bold, palette.foreground);
+        }
+        response.clicked()
+    }
+}
+
+pub fn menu_divider(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
+    ui.painter().hline(rect.shrink2(vec2(8.0, 0.0)).x_range(), rect.center().y, Stroke::new(1.0, colors(ui).border));
+}
+
+/// A question that must be answered. `Some(true)` confirms, `Some(false)` backs out.
+pub fn confirm(ui: &Ui, title: &str, text: &str, back: &str, action: &str) -> Option<bool> {
+    let palette = colors(ui);
+    let frame = Frame::new()
+        .fill(palette.surface_raised)
+        .corner_radius(radius::WINDOW)
+        .inner_margin(Margin::same(20))
+        .shadow(egui::Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(70) });
+    let modal = egui::Modal::new(Id::unique("confirm")).frame(frame).backdrop_color(Color32::from_black_alpha(102));
+    let shown = modal.show(ui.ctx(), |ui| {
+        ui.set_width(300.0);
+        let title = paragraph(ui, title, font(15.0, Weight::Semibold), palette.foreground, 300.0, 20.0);
+        let text = paragraph(ui, text, font(13.0, Weight::Regular), palette.secondary, 300.0, 19.5);
+        for (galley, space) in [(title, 8.0), (text, 20.0)] {
+            let (rect, _) = ui.allocate_exact_size(vec2(300.0, galley.size().y), Sense::hover());
+            paint(ui.painter(), galley, Align2::LEFT_TOP, rect.min);
+            ui.add_space(space);
+        }
+        let mut answer = None;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if Button::new(action, ButtonKind::Destructive).dialog().show(ui).clicked() {
+                answer = Some(true);
+            }
+            if Button::new(back, ButtonKind::Outline).dialog().show(ui).clicked() {
+                answer = Some(false);
+            }
+        });
+        answer
+    });
+    // Escape and a click outside are a "no".
+    shown.inner.or_else(|| shown.should_close().then_some(false))
+}
+
+// Decoration
+
+/// The five bars of the logo, on a grid of 24 by 24.
+pub fn logo(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    const BARS: [(f32, f32, f32); 5] =
+        [(4.5, 9.2, 5.6), (8.2, 7.0, 10.0), (11.9, 5.5, 13.0), (15.6, 7.0, 10.0), (19.3, 9.2, 5.6)];
+    let scale = size / 24.0;
+    let origin = center - Vec2::splat(size / 2.0);
+    for (x, y, height) in BARS {
+        let bar = Rect::from_min_size(origin + vec2(x, y) * scale, vec2(2.2, height) * scale);
+        painter.rect_filled(bar, bar.width() / 2.0, color);
+    }
+}
+
+/// A dashed outline with round corners.
+pub fn dashed_rect(painter: &Painter, rect: Rect, corner: f32, stroke: Stroke) {
+    let mut points = Vec::new();
+    let quarter = std::f32::consts::FRAC_PI_2;
+    let corners = [
+        (rect.right_top() + vec2(-corner, corner), -quarter),
+        (rect.right_bottom() + vec2(-corner, -corner), 0.0),
+        (rect.left_bottom() + vec2(corner, -corner), quarter),
+        (rect.left_top() + vec2(corner, corner), 2.0 * quarter),
+    ];
+    for (center, start) in corners {
+        points.extend((0..=8).map(|step| center + Vec2::angled(start + quarter * step as f32 / 8.0) * corner));
+    }
+    points.push(points[0]);
+    painter.extend(Shape::dashed_line(&points, stroke, 6.0, 5.0));
+}
+
+/// A small label in a rounded box. Returns the box.
+pub fn badge(ui: &Ui, left_center: Pos2, text: &str, size: f32, fill: Color32) -> Rect {
+    let galley = line(ui, text, font(size, Weight::Regular), colors(ui).secondary, 200.0);
+    let rect = Align2::LEFT_CENTER.anchor_size(left_center, galley.size() + vec2(16.0, 6.0));
+    ui.painter().rect_filled(rect, radius::SM, fill);
+    paint(ui.painter(), galley, Align2::CENTER_CENTER, rect.center());
+    rect
+}
+
+/// A heading of a sidebar section with a small arrow, which folds the section.
+pub fn section_title(ui: &Ui, left_center: Pos2, text: &str, open: bool) -> Response {
+    let palette = colors(ui);
+    let galley = spaced_line(ui, text, font(13.0, Weight::Semibold), palette.secondary, 200.0, 0.3);
+    let rect = paint(ui.painter(), galley, Align2::LEFT_CENTER, left_center);
+    let turned = ui.ctx().animate_bool_with_time(ui.scope_id().with(("section", text)), open, FAST);
+    let glyph = if turned > 0.5 { icons::CARET_DOWN } else { icons::CARET_RIGHT };
+    let arrow = pos2(rect.right() + 10.0, left_center.y);
+    icon(ui.painter(), arrow, glyph, 12.0, IconStyle::Bold, palette.secondary);
+    clickable(ui, rect.union(Rect::from_center_size(arrow, Vec2::splat(12.0))).expand(4.0), ("title", text), text)
+}

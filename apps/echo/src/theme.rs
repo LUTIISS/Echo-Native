@@ -1,0 +1,192 @@
+//! Echo's design tokens: colors, type and icons. A color or a size used in more than one place belongs here.
+
+use std::sync::{Arc, LazyLock};
+
+use egui::epaint::text::VariationCoords;
+use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Theme, Ui};
+
+pub struct Palette {
+    pub background: Color32,
+    /// Rows and buttons under the pointer.
+    pub surface: Color32,
+    pub foreground: Color32,
+    pub secondary: Color32,
+    pub border: Color32,
+    pub border_strong: Color32,
+    /// Selected rows in the sidebar.
+    pub highlight: Color32,
+    /// The line being played.
+    pub row_active: Color32,
+    pub card_divider: Color32,
+    /// Fields and buttons that lie on the sidebar.
+    pub surface_raised: Color32,
+    pub card: Color32,
+    /// The sidebar.
+    pub chrome: Color32,
+    /// The content area.
+    pub canvas: Color32,
+    pub destructive: Color32,
+    /// Red text. Lighter than the button on a dark background, or it could not be read.
+    pub destructive_text: Color32,
+    pub success: Color32,
+}
+
+const fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+static DARK: Palette = Palette {
+    background: rgb(0x111111),
+    surface: rgb(0x262626),
+    foreground: rgb(0xf0f0f0),
+    secondary: rgb(0x999999),
+    border: rgb(0x2e2e2e),
+    border_strong: rgb(0x3a3a3a),
+    highlight: rgb(0x333333),
+    row_active: rgb(0x333333),
+    card_divider: rgb(0x3a3a3a),
+    surface_raised: rgb(0x2a2a2a),
+    card: rgb(0x2a2a2a),
+    chrome: rgb(0x111111),
+    canvas: rgb(0x1f1f1f),
+    destructive: rgb(0xcc0000),
+    destructive_text: rgb(0xf87171),
+    success: rgb(0x22c55e),
+};
+
+static LIGHT: Palette = Palette {
+    background: rgb(0xffffff),
+    surface: rgb(0xf2f2f2),
+    foreground: rgb(0x0a0a0a),
+    secondary: rgb(0x3d3d3d),
+    border: rgb(0xe5e5e5),
+    border_strong: rgb(0xd0d0d0),
+    highlight: rgb(0xe8e8e8),
+    row_active: rgb(0xf2f2f2),
+    card_divider: rgb(0xe5e5e5),
+    surface_raised: rgb(0xffffff),
+    card: rgb(0xf8f8f8),
+    chrome: rgb(0xf2f2f2),
+    canvas: rgb(0xffffff),
+    destructive: rgb(0xcc0000),
+    destructive_text: rgb(0xcc0000),
+    success: rgb(0x16864a),
+};
+
+pub fn colors(ui: &Ui) -> &'static Palette {
+    if ui.visuals().dark_mode { &DARK } else { &LIGHT }
+}
+
+/// Corner radii.
+pub mod radius {
+    pub const SM: u8 = 4;
+    pub const MD: u8 = 6;
+    pub const LG: u8 = 8;
+    pub const XL: u8 = 10;
+    pub const WINDOW: u8 = 12;
+}
+
+/// Hover and press feedback, in seconds.
+pub const FAST: f32 = 0.15;
+
+// Type
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Weight {
+    Regular,
+    Medium,
+    Semibold,
+    Bold,
+}
+
+static FAMILIES: LazyLock<[FontFamily; 4]> =
+    LazyLock::new(|| ["regular", "medium", "semibold", "bold"].map(|name| FontFamily::Name(name.into())));
+static MONO: LazyLock<[FontFamily; 2]> =
+    LazyLock::new(|| ["mono", "mono-semibold"].map(|name| FontFamily::Name(name.into())));
+static ICONS: LazyLock<[FontFamily; 3]> =
+    LazyLock::new(|| ["icon-bold", "icon-fill", "icon-light"].map(|name| FontFamily::Name(name.into())));
+
+pub fn font(size: f32, weight: Weight) -> FontId {
+    FontId::new(size, FAMILIES[weight as usize].clone())
+}
+
+/// Digits of one width: times, durations and counters.
+pub fn mono(size: f32, weight: Weight) -> FontId {
+    let index = usize::from(matches!(weight, Weight::Semibold | Weight::Bold));
+    FontId::new(size, MONO[index].clone())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IconStyle {
+    Bold,
+    Fill,
+    Light,
+}
+
+pub fn icon_font(size: f32, style: IconStyle) -> FontId {
+    FontId::new(size, ICONS[style as usize].clone())
+}
+
+/// Names from Phosphor, the icon set of the current app.
+pub mod icons {
+    pub use egui_phosphor::bold::*;
+}
+
+fn fonts() -> FontDefinitions {
+    static INTER: &[u8] = include_bytes!("../../../assets/fonts/Inter-Variable.ttf");
+    static JETBRAINS_MONO: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Variable.ttf");
+    let weighted = |bytes: &'static [u8], weight: f32| {
+        let coords = VariationCoords::new([("wght", weight)]);
+        FontData::from_static(bytes).tweak(FontTweak { coords, ..FontTweak::default() })
+    };
+    // Starts from egui's own set for the symbols that Inter lacks.
+    let mut fonts = FontDefinitions::default();
+    let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut add = |name: &str, data: FontData, fallback: &[String]| {
+        fonts.font_data.insert(name.into(), Arc::new(data));
+        let chain = std::iter::once(name.to_owned()).chain(fallback.iter().cloned()).collect::<Vec<_>>();
+        fonts.families.insert(FontFamily::Name(name.into()), chain);
+    };
+    for (name, weight) in [("regular", 400.0), ("medium", 500.0), ("semibold", 600.0), ("bold", 700.0)] {
+        add(name, weighted(INTER, weight), &fallback);
+    }
+    for (name, weight) in [("mono", 400.0), ("mono-semibold", 600.0)] {
+        add(name, weighted(JETBRAINS_MONO, weight), &fallback);
+    }
+    for (name, bytes) in [
+        ("icon-bold", egui_phosphor::bytes::bold::FONT),
+        ("icon-fill", egui_phosphor::bytes::fill::FONT),
+        ("icon-light", egui_phosphor::bytes::light::FONT),
+    ] {
+        add(name, FontData::from_static(bytes), &[]);
+    }
+    // Text fields and tooltips use the default families.
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "regular".into());
+    fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
+    fonts
+}
+
+/// Sets up fonts and the look of egui's own widgets.
+pub fn install(ctx: &egui::Context) {
+    ctx.set_fonts(fonts());
+    for (theme, palette) in [(Theme::Dark, &DARK), (Theme::Light, &LIGHT)] {
+        ctx.style_mut_of(theme, |style| {
+            let visuals = &mut style.visuals;
+            visuals.override_text_color = Some(palette.foreground);
+            visuals.panel_fill = palette.canvas;
+            visuals.window_fill = palette.surface_raised;
+            visuals.window_stroke = egui::Stroke::new(1.0, palette.border);
+            visuals.window_corner_radius = radius::LG.into();
+            visuals.menu_corner_radius = radius::LG.into();
+            visuals.popup_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(48) };
+            visuals.selection.bg_fill = palette.border_strong;
+            visuals.selection.stroke = egui::Stroke::new(1.0, palette.foreground);
+            visuals.text_cursor.stroke = egui::Stroke::new(1.5, palette.foreground);
+            visuals.weak_text_color = Some(palette.secondary);
+            style.interaction.tooltip_delay = 0.6;
+            style.interaction.selectable_labels = false;
+            style.spacing.item_spacing = egui::Vec2::ZERO;
+            style.spacing.scroll.floating = true;
+        });
+    }
+}
