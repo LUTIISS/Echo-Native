@@ -312,5 +312,10 @@
   "downloadModel": "Télécharger le modèle vocal ({size} Go)",
   "downloadHint": "Une seule fois. Ensuite, tout fonctionne sans internet.",
   "downloadingModel": "Téléchargement du modèle : {done} sur {size} Go",
-  "checkingModel": "Vérification du fichier…"
+  "checkingModel": "Vérification du fichier…",
+  "openingLibrary": "Ouverture de la bibliothèque…",
+  "openingHint": "Si le système demande l’accès au dossier Documents, autorisez-le.",
+  "libraryClosed": "Echo ne peut pas ouvrir la bibliothèque",
+  "showLog": "Afficher le journal",
+  "logFile": "Journal"
 }

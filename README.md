@@ -25,13 +25,15 @@ cargo run -p echo             # the app, with your real library
 ./packaging/macos/bundle.sh   # dist/Echo.app and dist/Echo-macOS.zip
 ```
 
+macOS remembers permissions by signature. `bundle.sh` signs with a certificate of our own from `~/.config/echo-signing`, so updates keep them. Without that folder it signs ad hoc, and macOS asks again after every build.
+
 Recording other apps needs a permission, and macOS gives permissions to bundles. So test recording with `dist/Echo.app`, not with `cargo run`.
 
 `ECHO_SANDBOX=/some/folder` keeps the library, the settings and the log in one folder, away from the real ones.
 
 Echo looks for `ffmpeg` and `whisper-cli` in the app itself, in `PATH` and in Homebrew, and for a Whisper model in its own data folder and in the one of the Electron app. Settings, System shows what was found.
 
-A release is a tag: `git tag v0.2.0 && git push origin v0.2.0` builds both systems on GitHub. A build of a private repository uses paid minutes above the free limit, and a minute on a Mac counts as ten.
+To release, raise the version in `Cargo.toml`, run `bundle.sh` and attach the Mac build: `gh release create v0.2.0 dist/Echo-macOS.zip`. The tag starts the Windows build on GitHub, which adds itself to the release.
 
 ## Layout
 

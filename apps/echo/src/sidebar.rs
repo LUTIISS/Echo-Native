@@ -1,16 +1,18 @@
 //! The left side of the window: recent work, folders and all transcripts.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 
 use echo_core::model::Folder;
 use echo_core::{Entry, text};
 use egui::{
-    Align2, Color32, CursorIcon, Id, Key, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureHandle, Ui, Vec2,
-    pos2, vec2,
+    Align2, Color32, ColorImage, CursorIcon, Id, Key, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
+    TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 
-use crate::app::{Action, Dialog, EchoApp, Session, Status, View, strip};
+use crate::app::{Access, Action, Dialog, EchoApp, Session, Status, View, strip};
 use crate::i18n::Strings;
 use crate::theme::{FAST, IconStyle, Weight, colors, font, icons, mono, radius};
 use crate::widgets::{self, Button, ButtonKind, MenuItem, clickable, icon, icon_button, line, paint, row_icon_button};
@@ -69,7 +71,14 @@ pub struct Sidebar {
     folders_open: bool,
     folders_height: f32,
     sessions_open: bool,
-    thumbnails: HashMap<String, Option<TextureHandle>>,
+    thumbnails: HashMap<String, Thumbnail>,
+}
+
+/// Pictures are read on other threads: a file that iCloud has moved away takes a while.
+enum Thumbnail {
+    Loading(Receiver<Option<ColorImage>>),
+    Ready(TextureHandle),
+    Missing,
 }
 
 impl Default for Sidebar {
@@ -702,6 +711,10 @@ fn batch_bar(app: &mut EchoApp, ui: &mut Ui) {
 fn history(app: &mut EchoApp, ui: &mut Ui, height: f32) {
     let t = app.t();
     let today = app.today();
+    if app.access != Access::Open {
+        let area = strip(ui, height);
+        return no_library(app, ui, area);
+    }
     let visible = app.sidebar.visible(&app.entries, today);
     if visible.is_empty() {
         let area = strip(ui, height);
@@ -729,6 +742,39 @@ fn history(app: &mut EchoApp, ui: &mut Ui, height: f32) {
         let badge = Rect::from_min_size(pointer + vec2(12.0, 8.0), galley.size() + vec2(20.0, 10.0));
         painter.rect_filled(badge, radius::MD, palette.foreground);
         paint(&painter, galley, Align2::CENTER_CENTER, badge.center());
+    }
+}
+
+/// The library is not there yet, or cannot be opened at all.
+fn no_library(app: &mut EchoApp, ui: &Ui, area: Rect) {
+    let t = app.t();
+    let palette = colors(ui);
+    let center = area.center_top() + vec2(0.0, 48.0);
+    let width = area.width() - 2.0 * PAD;
+    let small = font(12.0, Weight::Regular);
+    if let Access::Closed(reason) = &app.access {
+        let title = widgets::centered(ui, &t.library_closed, font(14.0, Weight::Semibold), palette.foreground, width, 19.0);
+        let title = paint(ui.painter(), title, Align2::CENTER_TOP, center - vec2(0.0, 24.0));
+        let reason = widgets::centered(ui, reason, small, palette.secondary, width, 17.0);
+        let reason = paint(ui.painter(), reason, Align2::CENTER_TOP, title.center_bottom() + vec2(0.0, 8.0));
+        let button = Rect::from_center_size(reason.center_bottom() + vec2(0.0, 32.0), vec2(150.0, 28.0));
+        if Button::new(&t.try_again, ButtonKind::Raised).small().show_in(ui, button).clicked() {
+            app.act(Action::OpenLibrary);
+        }
+        return;
+    }
+    let Access::Opening(Some(since)) = app.access else { return };
+    let waiting = ui.input(|input| input.time) - since;
+    // Usually this takes a few milliseconds, and a spinner that flashes by would only disturb.
+    if waiting < 0.3 {
+        return ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    widgets::spinner(ui, center, 20.0, palette.secondary);
+    let title = line(ui, &t.opening_library, font(13.0, Weight::Medium), palette.secondary, width);
+    let title = paint(ui.painter(), title, Align2::CENTER_TOP, center + vec2(0.0, 22.0));
+    if waiting > 1.5 {
+        let hint = widgets::centered(ui, &t.opening_hint, small, palette.secondary, width, 17.0);
+        paint(ui.painter(), hint, Align2::CENTER_TOP, title.center_bottom() + vec2(0.0, 8.0));
     }
 }
 
@@ -1010,13 +1056,29 @@ fn thumbnail(app: &mut EchoApp, ui: &Ui, entry: &Entry) -> Option<egui::TextureI
         return None;
     }
     let path = app.library.thumbnail_path(&entry.id);
-    let texture = app.sidebar.thumbnails.entry(entry.id.clone()).or_insert_with(|| {
-        let picture = image::open(&path).ok()?.thumbnail(144, 144).to_rgba8();
-        let size = [picture.width() as usize, picture.height() as usize];
-        let picture = egui::ColorImage::from_rgba_unmultiplied(size, picture.as_raw());
-        Some(ui.ctx().load_texture(format!("thumbnail {}", entry.id), picture, egui::TextureOptions::LINEAR))
+    let picture = app.sidebar.thumbnails.entry(entry.id.clone()).or_insert_with(|| {
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ui.ctx().clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(read_thumbnail(&path));
+            ctx.request_repaint();
+        });
+        Thumbnail::Loading(receiver)
     });
-    texture.as_ref().map(TextureHandle::id)
+    if let Thumbnail::Loading(receiver) = picture
+        && let Ok(image) = receiver.try_recv()
+    {
+        *picture = image.map_or(Thumbnail::Missing, |image| {
+            Thumbnail::Ready(ui.ctx().load_texture(format!("thumbnail {}", entry.id), image, TextureOptions::LINEAR))
+        });
+    }
+    if let Thumbnail::Ready(texture) = picture { Some(texture.id()) } else { None }
+}
+
+fn read_thumbnail(path: &Path) -> Option<ColorImage> {
+    let picture = image::open(path).ok()?.thumbnail(144, 144).to_rgba8();
+    let size = [picture.width() as usize, picture.height() as usize];
+    Some(ColorImage::from_rgba_unmultiplied(size, picture.as_raw()))
 }
 
 // Footer and the narrow form

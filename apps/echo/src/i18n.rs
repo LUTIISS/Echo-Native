@@ -141,6 +141,7 @@ strings! {
     do_not_record, start_recording, stop_recording, recording, ask_consent, speaker_me, speaker_others, call_name,
     call_silent, microphone_silent, open_system_settings, recording_failed, recording_lost, allow_in_dialog,
     no_transcript_yet, no_transcript_hint, transcribe, nothing_heard, tools_missing, whisper_model, model, found, not_found,
+    opening_library, opening_hint, library_closed, show_log, log_file,
     download_model, download_hint, downloading_model, checking_model,
     speech_detection, show_in_finder, hide_sidebar, show_sidebar, open_library, light_mode, dark_mode, settings,
     expand, collapse, wider_video, narrower_video, back10, forward10, play, pause, position, volume, auto_detect, close, clear_search, user,

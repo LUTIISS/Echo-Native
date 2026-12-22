@@ -171,7 +171,7 @@ fn storage(app: &mut EchoApp, ui: &mut Ui) {
     let row = Rect::from_min_size(inner.min + vec2(0.0, 92.0), vec2(inner.width(), 36.0));
     let label = line(ui, &t.storage_used, font(15.0, Weight::Regular), palette.foreground, 300.0);
     paint(ui.painter(), label, Align2::LEFT_CENTER, pos2(row.left(), row.center().y));
-    value(ui, row, &size(app.library_size), palette.secondary);
+    value(ui, row, &app.library_size.map_or_else(|| "…".into(), size), palette.secondary);
 }
 
 fn system(app: &mut EchoApp, ui: &mut Ui) {
@@ -226,8 +226,16 @@ fn about(app: &mut EchoApp, ui: &mut Ui) {
     let t = app.t();
     let palette = colors(ui);
     let values = [env!("CARGO_PKG_VERSION"), "whisper.cpp, ffmpeg, Silero VAD, egui"];
-    card(ui, &[&t.version, &t.third_party_software], |ui, index, place| {
-        value(ui, place, values[index], palette.secondary);
+    card(ui, &[&t.version, &t.third_party_software, &t.log_file], |ui, index, place| {
+        if let Some(text) = values.get(index) {
+            return value(ui, place, text, palette.secondary);
+        }
+        let button = Rect::from_min_max(pos2(place.right() - 140.0, place.center().y - 14.0), pos2(place.right(), place.center().y + 14.0));
+        if Button::new(&t.show_log, ButtonKind::Outline).small().show_in(ui, button).clicked()
+            && let Some(file) = crate::logger::file()
+        {
+            app.act(Action::Reveal(file.to_owned()));
+        }
     });
 }
 

@@ -312,5 +312,10 @@
   "downloadModel": "Sprachmodell laden ({size} GB)",
   "downloadHint": "Wird einmal gebraucht. Danach geht alles ohne Internet.",
   "downloadingModel": "Modell wird geladen: {done} von {size} GB",
-  "checkingModel": "Datei wird geprüft…"
+  "checkingModel": "Datei wird geprüft…",
+  "openingLibrary": "Bibliothek wird geöffnet…",
+  "openingHint": "Wenn das System nach dem Ordner „Dokumente“ fragt, erlauben Sie den Zugriff.",
+  "libraryClosed": "Echo kann die Bibliothek nicht öffnen",
+  "showLog": "Protokoll zeigen",
+  "logFile": "Protokoll"
 }

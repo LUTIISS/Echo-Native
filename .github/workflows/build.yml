@@ -1,6 +1,9 @@
-# A tag such as v0.1.0 builds both systems and puts the files into a release.
-# "Run workflow" builds Windows only: minutes on a Mac runner cost ten times as much.
-name: Build
+# Builds Echo for Windows, runs all tests there and keeps pictures of every screen. A tag such as v0.1.1 also puts
+# the build into the release.
+#
+# The Mac build is made with packaging/macos/bundle.sh: the certificate that keeps the user's permissions between
+# updates stays on that Mac.
+name: Windows
 
 on:
   push:
@@ -31,7 +34,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test
+      # All of them, also when some fail: a run on a real Windows is rare and worth reading to the end.
+      - run: cargo test --no-fail-fast
         env:
           ECHO_SCREENS: ${{ github.workspace }}/screens
       # Building whisper.cpp for graphics cards needs the Vulkan SDK. The finished program is kept between runs.
@@ -69,24 +73,3 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ inputs.release || github.ref_name }}
-
-  macos:
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: macos-15
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v7
-      # A release made by hand may already have the Mac build. Then there is nothing to do.
-      - id: release
-        run: |
-          if gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | grep -qx Echo-macOS.zip; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          fi
-      - if: steps.release.outputs.ready != 'true'
-        uses: Swatinem/rust-cache@v2
-      - if: steps.release.outputs.ready != 'true'
-        run: |
-          ./packaging/macos/bundle.sh
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes || true
-          gh release upload "$GITHUB_REF_NAME" dist/Echo-macOS.zip

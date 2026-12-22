@@ -18,10 +18,23 @@ pub struct Library {
 }
 
 impl Library {
+    /// Names a library without looking at the disk.
+    pub fn at(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let library = Self { root: root.into() };
-        fs::create_dir_all(library.media_dir()).with_context(|| format!("cannot create {}", library.root.display()))?;
+        let library = Self::at(root);
+        library.prepare()?;
         Ok(library)
+    }
+
+    /// Makes sure that the folder exists and may be read. On a Mac this can take until the user has answered a
+    /// question, so it does not belong on an interface thread.
+    pub fn prepare(&self) -> Result<()> {
+        fs::create_dir_all(self.media_dir()).with_context(|| format!("cannot create {}", self.root.display()))?;
+        fs::read_dir(self.echo_dir()).with_context(|| format!("no access to {}", self.root.display()))?;
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {

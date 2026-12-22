@@ -2,8 +2,8 @@
 
 use std::fs::File;
 use std::io::Write as _;
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
@@ -33,6 +33,13 @@ impl Log for FileLogger {
     fn flush(&self) {}
 }
 
+static FILE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Where the log is, once it has been started.
+pub fn file() -> Option<&'static Path> {
+    FILE.get().map(PathBuf::as_path)
+}
+
 /// Starts logging into `dir`. Echo works without a log if the folder cannot be written.
 pub fn start(dir: &Path) {
     let path = dir.join("echo.log");
@@ -40,9 +47,10 @@ pub fn start(dir: &Path) {
     if std::fs::metadata(&path).is_ok_and(|file| file.len() > LIMIT) {
         let _ = std::fs::rename(&path, dir.join("echo.old.log"));
     }
-    if let Ok(file) = File::options().create(true).append(true).open(path)
+    if let Ok(file) = File::options().create(true).append(true).open(&path)
         && log::set_boxed_logger(Box::new(FileLogger(Mutex::new(file)))).is_ok()
     {
         log::set_max_level(LevelFilter::Info);
+        let _ = FILE.set(path);
     }
 }

@@ -334,6 +334,12 @@ pub fn slider(ui: &Ui, rect: Rect, id: &str, label: &str, value: f32, thickness:
     Some(((pointer.x - track.left()) / track.width()).clamp(0.0, 1.0))
 }
 
+/// Asks for the next picture of a moving sign. Thirty a second are smooth enough. Without a limit a window that is
+/// hidden behind others, where no screen sets the pace, would keep a whole processor core busy.
+pub fn keep_moving(ui: &Ui) {
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+}
+
 /// A thin bar that fills up. Without a value it runs back and forth.
 pub fn progress(ui: &Ui, rect: Rect, fraction: Option<f32>) {
     let palette = colors(ui);
@@ -345,7 +351,7 @@ pub fn progress(ui: &Ui, rect: Rect, fraction: Option<f32>) {
             (0.0, shown.clamp(0.0, 1.0))
         }
         None => {
-            ui.ctx().request_repaint();
+            keep_moving(ui);
             let phase = (ui.input(|i| i.time) / 1.5).fract() as f32;
             let start = 0.7 * phase;
             (start, start + 0.3)
@@ -356,7 +362,7 @@ pub fn progress(ui: &Ui, rect: Rect, fraction: Option<f32>) {
 }
 
 pub fn spinner(ui: &Ui, center: Pos2, size: f32, color: Color32) {
-    ui.ctx().request_repaint();
+    keep_moving(ui);
     let turn = (ui.input(|i| i.time) as f32).fract() * std::f32::consts::TAU;
     for spoke in 0..8 {
         let angle = turn + spoke as f32 * std::f32::consts::TAU / 8.0;

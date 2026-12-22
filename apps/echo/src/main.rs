@@ -30,6 +30,7 @@ fn main() -> eframe::Result {
         viewport = viewport.with_icon(icon);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
+    echo::watchdog::start();
     let tools = Tools::find();
     log::info!("Echo {} starts with {tools:?}", env!("CARGO_PKG_VERSION"));
     eframe::run_native(
@@ -44,7 +45,7 @@ fn main() -> eframe::Result {
                 }
                 None => EchoApp::new(&cc.egui_ctx, Some(data_dir().join("settings.json")), tools),
             };
-            Ok(Box::new(app?))
+            Ok(Box::new(app))
         }),
     )
 }

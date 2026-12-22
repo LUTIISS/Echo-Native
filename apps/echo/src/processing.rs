@@ -136,7 +136,7 @@ fn live_text(app: &EchoApp, ui: &mut Ui, area: Rect, session: &Session) {
 
 /// Three dots that jump one after another while more text is on its way.
 fn waiting_dots(ui: &Ui, left: egui::Pos2) {
-    ui.ctx().request_repaint();
+    widgets::keep_moving(ui);
     let time = ui.input(|input| input.time);
     for dot in 0..3 {
         let phase = ((time - f64::from(dot) * 0.15) / 0.8 * std::f64::consts::TAU).sin() as f32;

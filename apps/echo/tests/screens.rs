@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use echo::app::{Action, View};
+use echo::app::{Access, Action, View};
 use echo::record::Live;
 use echo::settings_window::Section;
 use echo::{EchoApp, i18n::Language};
@@ -49,7 +49,9 @@ impl Screen {
         let library = tempfile::tempdir().unwrap();
         copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/library"), library.path());
         // An empty file is enough for the player to show up. It is never played here.
-        std::fs::write(library.path().join(format!(".echo/media/{}.m4a", id(1))), "").unwrap();
+        let media = library.path().join(".echo/media");
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::write(media.join(format!("{}.m4a", id(1))), "").unwrap();
         let settings = Settings {
             ui_language: Some("ru".into()),
             dark: Some(dark),
@@ -59,7 +61,7 @@ impl Screen {
         let theme = if dark { egui::Theme::Dark } else { egui::Theme::Light };
         let builder = Harness::builder().with_size([1300.0, 750.0]).with_pixels_per_point(2.0).with_theme(theme);
         let harness = builder.with_step_dt(0.25).wgpu().build_eframe(|cc| {
-            let mut app = EchoApp::with_settings(&cc.egui_ctx, settings, None, tools).unwrap();
+            let mut app = EchoApp::with_settings(&cc.egui_ctx, settings, None, tools);
             app.today = Some("2026-12-22".parse().unwrap());
             app.user = "Sergey".into();
             app.sources.frozen = true;
@@ -80,6 +82,12 @@ impl Screen {
 
     /// Lets animations finish. Screens with a clock or a spinner never stop on their own.
     fn settle(&mut self) {
+        self.harness.run_steps(6);
+        let start = std::time::Instant::now();
+        while self.app().is_busy() {
+            assert!(start.elapsed() < Duration::from_secs(20), "the library never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         self.harness.run_steps(6);
     }
 
@@ -161,6 +169,46 @@ fn every_screen_in_both_themes() {
         screen.settle();
         screen.save(&format!("compact-{theme}"));
     }
+}
+
+/// macOS holds a program back until the user has answered its question. A named pipe behaves just like that: whoever
+/// opens it waits, and nothing is slower or more stubborn.
+#[test]
+#[cfg(unix)]
+fn the_window_works_while_the_library_does_not_answer() {
+    let mut screen = Screen::new(true);
+    let library = screen.app().library.root().to_owned();
+    let stuck = library.join(".echo/00000000-0000-4000-8000-000000000001.json");
+    std::fs::remove_file(&stuck).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&stuck).status().unwrap().success());
+    screen.app().act(Action::OpenLibrary);
+    let start = std::time::Instant::now();
+    // Half a second per step on the interface clock.
+    screen.harness.run_steps(12);
+    assert!(start.elapsed() < Duration::from_secs(5), "the window froze");
+    assert!(screen.app().is_busy());
+    screen.save("opening-dark");
+    assert!(screen.harness.query_by_label("Записать созвон").is_some());
+    screen.harness.get_by_label("Записать созвон").click();
+    screen.harness.run_steps(4);
+    assert_eq!(screen.app().view, View::Record, "everything else can be used");
+
+    // The answer arrives.
+    std::fs::write(&stuck, "{}").unwrap();
+    screen.settle();
+    assert_eq!(screen.names().len(), 6);
+}
+
+#[test]
+fn a_library_that_cannot_be_opened_says_why() {
+    let mut screen = Screen::new(false);
+    let file = screen.app().library.root().join("not a folder");
+    std::fs::write(&file, "").unwrap();
+    screen.app().library = echo_core::Library::at(file);
+    screen.act(Action::OpenLibrary);
+    screen.save("closed-light");
+    assert!(matches!(screen.app().access, Access::Closed(_)));
+    assert!(screen.harness.query_by_label("Повторить").is_some());
 }
 
 #[test]

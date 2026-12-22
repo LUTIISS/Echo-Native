@@ -24,9 +24,10 @@ use crate::i18n::{Language, Strings, fill};
 use crate::record::{Live, Sources};
 use crate::settings_window::Section;
 use crate::sidebar::Sidebar;
+use crate::store::{News, Store};
 use crate::theme::colors;
 use crate::transcript::Transcript;
-use crate::{drop_zone, processing, record, settings_window, sidebar, transcript, widgets};
+use crate::{drop_zone, processing, record, settings_window, sidebar, transcript, watchdog, widgets};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum View {
@@ -56,9 +57,18 @@ pub enum Status {
     Failed(String),
 }
 
+/// Whether the library can be shown.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Access {
+    /// Since when, in seconds of the interface clock.
+    Opening(Option<f64>),
+    Open,
+    Closed(String),
+}
+
 /// A call, from the click on "start" until its files are closed.
 pub enum Call {
-    Starting(Recording, Receiver<anyhow::Result<Recorder>>),
+    Starting(Receiver<anyhow::Result<(Recording, Recorder)>>),
     Running(Recording, Recorder),
     Stopping(Recording, Receiver<anyhow::Result<()>>),
 }
@@ -97,6 +107,8 @@ pub enum Action {
     SaveSettings,
     SetDark(bool),
     ChooseLibrary,
+    /// Tries again to open the library, for example after the user has allowed it.
+    OpenLibrary,
 }
 
 pub struct EchoApp {
@@ -106,7 +118,10 @@ pub struct EchoApp {
     pub tools: Tools,
     /// The Whisper model on its way.
     pub download: Option<Download>,
+    /// For paths only. Reading and writing go through `store`.
     pub library: Library,
+    store: Store,
+    pub access: Access,
     /// Newest first. Shared, because screens hold on to entries with thousands of segments while they draw.
     pub entries: Vec<Arc<Entry>>,
     pub meta: Metadata,
@@ -120,7 +135,9 @@ pub struct EchoApp {
     pub sidebar: Sidebar,
     pub transcript: Transcript,
     pub settings_section: Option<Section>,
-    pub library_size: u64,
+    /// Counted in the background once the settings are open.
+    pub library_size: Option<u64>,
+    counting: Option<Receiver<u64>>,
     dialog: Option<Dialog>,
     /// A message at the bottom of the window, with the time it appeared.
     notice: Option<(String, f64)>,
@@ -133,7 +150,7 @@ pub struct EchoApp {
 
 impl EchoApp {
     /// `settings_path` is where preferences are saved. `None` keeps them in memory, for tests.
-    pub fn new(ctx: &egui::Context, settings_path: Option<PathBuf>, tools: Tools) -> anyhow::Result<Self> {
+    pub fn new(ctx: &egui::Context, settings_path: Option<PathBuf>, tools: Tools) -> Self {
         let settings = settings_path.as_deref().map(Settings::load).unwrap_or_default();
         Self::with_settings(ctx, settings, settings_path, tools)
     }
@@ -143,20 +160,22 @@ impl EchoApp {
         settings: Settings,
         settings_path: Option<PathBuf>,
         tools: Tools,
-    ) -> anyhow::Result<Self> {
+    ) -> Self {
         crate::theme::install(ctx);
         if let Some(dark) = settings.dark {
             ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
         }
-        let library = Library::open(settings.library_dir())?;
+        let library = Library::at(settings.library_dir());
         let repaint = ctx.clone();
         let language = settings.ui_language.as_deref().and_then(Language::from_code).unwrap_or_else(Language::system);
-        let mut app = Self {
+        Self {
             language,
             tools,
             download: None,
-            entries: library.entries().into_iter().map(Arc::new).collect(),
-            meta: library.metadata(),
+            store: open_store(ctx, &library),
+            access: Access::Opening(None),
+            entries: Vec::new(),
+            meta: Metadata::default(),
             view: View::Drop,
             sessions: Vec::new(),
             queue: Queue::new(move || repaint.request_repaint()),
@@ -166,7 +185,8 @@ impl EchoApp {
             sidebar: Sidebar::default(),
             transcript: Transcript::default(),
             settings_section: None,
-            library_size: 0,
+            library_size: None,
+            counting: None,
             dialog: None,
             notice: None,
             user: std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default(),
@@ -176,12 +196,12 @@ impl EchoApp {
             settings,
             settings_path,
             library,
-        };
-        // Calls that a crash or a power cut left behind.
-        for recording in Recording::unfinished(&app.library) {
-            app.enqueue(recording.name.clone(), Source::Call(recording));
         }
-        Ok(app)
+    }
+
+    /// The library is still working on something. For tests, which have to wait for it.
+    pub fn is_busy(&self) -> bool {
+        self.store.is_busy()
     }
 
     pub fn t(&self) -> &'static Strings {
@@ -212,6 +232,8 @@ impl EchoApp {
     // One frame
 
     pub fn show(&mut self, ui: &mut Ui) {
+        let _busy = watchdog::busy("drawing");
+        self.receive_news(ui);
         self.receive_events();
         self.follow_download(ui);
         self.follow_call(ui);
@@ -341,36 +363,30 @@ impl EchoApp {
         };
         let Some(confirmed) = widgets::confirm(ui, &title, &text, back, action) else { return };
         let Some(dialog) = self.dialog.take().filter(|_| confirmed) else { return };
-        let result = match dialog {
-            Dialog::DeleteEntries(ids) => ids.iter().try_for_each(|id| {
-                if self.transcript.is_showing(id) {
-                    self.transcript = Transcript::default();
+        match dialog {
+            Dialog::DeleteEntries(ids) => {
+                if ids.iter().any(|id| self.transcript.is_showing(id)) {
+                    self.apply(Action::Show(View::Drop), ui);
                 }
-                self.library.delete(id)
-            }),
+                self.sidebar.selected.clear();
+                self.store.change(move |library| ids.iter().try_for_each(|id| library.delete(id)));
+            }
             Dialog::DeleteFolder(id) => {
                 if self.sidebar.folder.as_ref().is_some_and(|open| self.meta.subtree(&id).contains(open)) {
                     self.sidebar.folder = None;
                 }
-                self.library.delete_folder(&id)
+                self.store.change(move |library| library.delete_folder(&id));
             }
             Dialog::DeleteTag(id) => {
                 self.sidebar.tag = None;
-                self.library.delete_tag(&id)
+                self.store.change(move |library| library.delete_tag(&id));
             }
-            Dialog::CancelSession(id) => {
-                self.cancel_session(&id);
-                Ok(())
-            }
+            Dialog::CancelSession(id) => self.cancel_session(&id),
             Dialog::Quit => {
                 self.may_quit = true;
                 ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                Ok(())
             }
-        };
-        self.sidebar.selected.clear();
-        self.report(ui, result);
-        self.reload();
+        }
     }
 
     /// Closing the window must not silently end a call or lose half an hour of transcription.
@@ -385,6 +401,7 @@ impl EchoApp {
     // Actions
 
     fn apply(&mut self, action: Action, ui: &Ui) {
+        let _busy = watchdog::busy("an action");
         match action {
             Action::Show(view) => {
                 if view != self.view {
@@ -417,40 +434,27 @@ impl EchoApp {
                     self.apply(Action::Show(View::Session(id)), ui);
                 }
             }
-            Action::Rename(id, name) => {
-                let result = self.library.rename(&id, &name);
-                self.report(ui, result);
-                self.reload();
-            }
+            Action::Rename(id, name) => self.store.change(move |library| library.rename(&id, &name).map(drop)),
             Action::Move(ids, folder) => {
-                let result = ids.iter().try_for_each(|id| self.library.move_to_folder(id, folder.as_deref()).map(drop));
                 self.sidebar.selected.clear();
-                self.report(ui, result);
-                self.reload();
+                self.store.change(move |library| {
+                    ids.iter().try_for_each(|id| library.move_to_folder(id, folder.as_deref()).map(drop))
+                });
             }
-            Action::ToggleTag { entry, tag } => self.toggle_tag(ui, &entry, tag),
+            Action::ToggleTag { entry, tag } => self.store.change(move |library| toggle_tag(library, &entry, tag)),
             Action::CreateTag { entry, name } => {
                 const COLORS: [&str; 8] =
                     ["#ef4444", "#f97316", "#eab308", "#22c55e", "#14b8a6", "#3b82f6", "#8b5cf6", "#ec4899"];
                 let color = COLORS[self.meta.tags.len() % COLORS.len()];
-                match self.library.create_tag(&name, color) {
-                    Ok(tag) => self.toggle_tag(ui, &entry, tag.id),
-                    Err(error) => self.report(ui, Err::<(), _>(error)),
-                }
+                self.store.change(move |library| toggle_tag(library, &entry, library.create_tag(&name, color)?.id));
             }
             Action::CreateFolder { parent, name } => {
                 if let Some(parent) = &parent {
                     self.sidebar.expanded.insert(parent.clone());
                 }
-                let result = self.library.create_folder(&name, parent.as_deref());
-                self.report(ui, result);
-                self.reload();
+                self.store.change(move |library| library.create_folder(&name, parent.as_deref()).map(drop));
             }
-            Action::RenameFolder(id, name) => {
-                let result = self.library.rename_folder(&id, &name);
-                self.report(ui, result);
-                self.reload();
-            }
+            Action::RenameFolder(id, name) => self.store.change(move |library| library.rename_folder(&id, &name)),
             Action::Copy(id) => {
                 if let Some(entry) = self.entry(&id) {
                     ui.ctx().copy_text(text::plain(&entry.segments, Some(self.speaker_names())));
@@ -463,7 +467,7 @@ impl EchoApp {
             Action::OpenPrivacySettings => open_privacy_settings(ui),
             Action::OpenSettings(section) => {
                 if section == Some(Section::Storage) {
-                    self.library_size = self.library.size();
+                    self.count_library(ui);
                 }
                 self.settings_section = section;
             }
@@ -476,18 +480,18 @@ impl EchoApp {
             Action::ChooseLibrary => {
                 let picked = rfd::FileDialog::new().set_directory(self.library.root()).pick_folder();
                 if let Some(dir) = picked {
-                    match Library::open(&dir) {
-                        Ok(library) => {
-                            self.library = library;
-                            self.settings.library_dir = Some(dir);
-                            self.save_settings();
-                            self.view = View::Drop;
-                            self.reload();
-                            self.library_size = self.library.size();
-                        }
-                        Err(error) => self.report(ui, Err::<(), _>(error)),
-                    }
+                    self.settings.library_dir = Some(dir.clone());
+                    self.save_settings();
+                    self.library = Library::at(dir);
+                    self.apply(Action::OpenLibrary, ui);
+                    self.count_library(ui);
                 }
+            }
+            Action::OpenLibrary => {
+                self.store = open_store(ui.ctx(), &self.library);
+                self.access = Access::Opening(None);
+                (self.entries, self.meta) = (Vec::new(), Metadata::default());
+                self.apply(Action::Show(View::Drop), ui);
             }
         }
     }
@@ -507,22 +511,37 @@ impl EchoApp {
         }
     }
 
-    pub fn reload(&mut self) {
-        self.entries = self.library.entries().into_iter().map(Arc::new).collect();
-        self.meta = self.library.metadata();
+    fn receive_news(&mut self, ui: &Ui) {
+        if self.access == Access::Opening(None) {
+            self.access = Access::Opening(Some(ui.input(|input| input.time)));
+        }
+        while let Some(news) = self.store.news() {
+            match news {
+                News::Contents { entries, meta } => {
+                    (self.entries, self.meta, self.access) = (entries, meta, Access::Open);
+                }
+                News::Unfinished(calls) => {
+                    for call in calls {
+                        self.enqueue(call.name.clone(), Source::Call(call));
+                    }
+                }
+                News::Closed(message) => self.access = Access::Closed(message),
+                News::Failed(message) => self.notify(ui, message),
+            }
+        }
+        if let Some(size) = self.counting.as_ref().and_then(|counting| counting.try_recv().ok()) {
+            (self.library_size, self.counting) = (Some(size), None);
+        }
     }
 
-    fn toggle_tag(&mut self, ui: &Ui, entry: &str, tag: String) {
-        let Some(mut tags) = self.entry(entry).map(|entry| entry.tag_ids.clone()) else { return };
-        match tags.iter().position(|t| *t == tag) {
-            Some(index) => {
-                tags.remove(index);
-            }
-            None => tags.push(tag),
-        }
-        let result = self.library.set_tags(entry, tags);
-        self.report(ui, result);
-        self.reload();
+    fn count_library(&mut self, ui: &Ui) {
+        let (sender, receiver) = mpsc::channel();
+        let (library, ctx) = (self.library.clone(), ui.ctx().clone());
+        std::thread::spawn(move || {
+            let _ = sender.send(library.size());
+            ctx.request_repaint();
+        });
+        self.counting = Some(receiver);
     }
 
     fn export(&mut self, ui: &Ui, id: &str) {
@@ -648,15 +667,18 @@ impl EchoApp {
 
     pub fn on_event(&mut self, id: &str, event: Event) {
         let is_shown = self.view == View::Session(id.to_owned());
+        // Shown at once. Reading the library again brings everything else up to date.
+        if let Event::Saved(entry) | Event::Done(entry) = &event {
+            self.entries.retain(|known| known.id != entry.id);
+            self.entries.insert(0, Arc::new(Entry::clone(entry)));
+            self.store.reload();
+        }
         if let Event::Saved(_) = event {
-            self.reload();
             return;
         }
         let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) else {
             // Cancelled a moment ago. A call still has an entry of its own by now.
-            if matches!(event, Event::Done(_) | Event::Cancelled) {
-                self.reload();
-            }
+            self.store.reload();
             return;
         };
         match event {
@@ -666,18 +688,17 @@ impl EchoApp {
             Event::Segments(segments) => session.live.extend(segments),
             Event::Failed(message) => {
                 session.status = Status::Failed(message);
-                self.reload();
+                self.store.reload();
             }
             Event::Done(entry) => {
                 self.sessions.retain(|session| session.id != id);
-                self.reload();
                 if is_shown {
                     self.view = View::Entry(entry.id);
                 }
             }
             Event::Cancelled => {
                 self.sessions.retain(|session| session.id != id);
-                self.reload();
+                self.store.reload();
             }
             Event::Saved(_) => {}
         }
@@ -698,24 +719,26 @@ impl EchoApp {
             Some("") => Microphone::Off,
             Some(name) => Microphone::Named(name.to_owned()),
         };
-        let prepared = new_recording_dir(&self.library, &name).and_then(|dir| {
-            let recording = Recording { dir, name, created_at: now_iso(), app };
-            recording.save_note()?;
-            Ok(recording)
-        });
         let (sender, receiver) = mpsc::channel();
-        match prepared {
-            Ok(recording) => {
+        let library = self.library.clone();
+        // Opening a headset takes a second, and answering the system's questions much longer.
+        std::thread::spawn(move || {
+            let start = || {
+                let recording = Recording { dir: new_recording_dir(&library, &name)?, name, created_at: now_iso(), app };
+                recording.save_note()?;
                 let config = Config { dir: recording.dir.clone(), call: Some(source), microphone };
-                // Opening a Bluetooth headset can take a second. The window must not freeze for it.
-                std::thread::spawn(move || sender.send(Recorder::start(config)));
-                self.call = Some(Call::Starting(recording, receiver));
-            }
-            Err(error) => {
-                log::error!("cannot prepare a recording: {error:#}");
-                self.sources.error = Some(format!("{error:#}"));
-            }
-        }
+                match Recorder::start(config) {
+                    Ok(recorder) => Ok((recording, recorder)),
+                    Err(error) => {
+                        // Nothing has been recorded, so the empty folder is of no use.
+                        let _ = std::fs::remove_dir_all(&recording.dir);
+                        Err(error)
+                    }
+                }
+            };
+            sender.send(start())
+        });
+        self.call = Some(Call::Starting(receiver));
         self.view = View::Record;
         self.transcript = Transcript::default();
     }
@@ -737,12 +760,12 @@ impl EchoApp {
         const SOON: Duration = Duration::from_millis(50);
         let next = match self.call.take() {
             None => return,
-            Some(Call::Starting(recording, receiver)) => match receiver.try_recv() {
-                Ok(Ok(recorder)) => {
+            Some(Call::Starting(receiver)) => match receiver.try_recv() {
+                Ok(Ok((recording, recorder))) => {
                     self.sources.error = None;
                     Some(Call::Running(recording, recorder))
                 }
-                Err(TryRecvError::Empty) => Some(Call::Starting(recording, receiver)),
+                Err(TryRecvError::Empty) => Some(Call::Starting(receiver)),
                 failed => {
                     let error = match failed {
                         Ok(Err(error)) => format!("{error:#}"),
@@ -750,8 +773,6 @@ impl EchoApp {
                     };
                     log::error!("the recording did not start: {error}");
                     self.sources.error = Some(error);
-                    // Nothing has been recorded, so the empty folder is of no use.
-                    let _ = std::fs::remove_dir_all(&recording.dir);
                     None
                 }
             },
@@ -791,6 +812,22 @@ impl eframe::App for EchoApp {
     fn persist_egui_memory(&self) -> bool {
         false
     }
+}
+
+fn open_store(ctx: &egui::Context, library: &Library) -> Store {
+    let ctx = ctx.clone();
+    Store::open(library.clone(), move || ctx.request_repaint())
+}
+
+fn toggle_tag(library: &Library, entry: &str, tag: String) -> anyhow::Result<()> {
+    let mut tags = library.entry(entry)?.tag_ids;
+    match tags.iter().position(|known| *known == tag) {
+        Some(index) => {
+            tags.remove(index);
+        }
+        None => tags.push(tag),
+    }
+    library.set_tags(entry, tags).map(drop)
 }
 
 /// Draws a part of the window that may not paint outside its place.

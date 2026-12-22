@@ -312,5 +312,10 @@
   "downloadModel": "Download the speech model ({size} GB)",
   "downloadHint": "Needed once. After that everything works without the internet.",
   "downloadingModel": "Downloading the model: {done} of {size} GB",
-  "checkingModel": "Checking the file…"
+  "checkingModel": "Checking the file…",
+  "openingLibrary": "Opening the library…",
+  "openingHint": "If the system asks about the Documents folder, allow access.",
+  "libraryClosed": "Echo cannot open the library",
+  "showLog": "Show Log",
+  "logFile": "Log"
 }

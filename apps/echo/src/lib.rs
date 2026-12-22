@@ -9,9 +9,11 @@ mod processing;
 pub mod record;
 pub mod settings_window;
 pub mod sidebar;
+mod store;
 mod theme;
 mod transcript;
 mod video;
+pub mod watchdog;
 mod widgets;
 
 pub use app::EchoApp;

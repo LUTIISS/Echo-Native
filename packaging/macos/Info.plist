@@ -41,5 +41,7 @@
 	<string>Echo записывает звук созвона, чтобы превратить его в текст на этом компьютере.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Echo записывает ваш голос во время созвона отдельной дорожкой.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>В папке «Документы» лежит библиотека Echo: записи и тексты.</string>
 </dict>
 </plist>
