@@ -29,6 +29,15 @@ pub struct Palette {
     /// Red text. Lighter than the button on a dark background, or it could not be read.
     pub destructive_text: Color32,
     pub success: Color32,
+    /// Words that a search has found, behind the usual text.
+    pub found: Color32,
+    /// The found word at which the search stands, and the letters on it.
+    pub found_current: Color32,
+    pub on_found_current: Color32,
+    /// Lines with found words, as marks on the timeline. They lie on the canvas, where the yellow of the text would be
+    /// too pale in the light theme.
+    pub found_mark: Color32,
+    pub found_mark_current: Color32,
 }
 
 const fn rgb(hex: u32) -> Color32 {
@@ -52,6 +61,11 @@ static DARK: Palette = Palette {
     destructive: rgb(0xcc0000),
     destructive_text: rgb(0xf87171),
     success: rgb(0x22c55e),
+    found: rgb(0x5c4a00),
+    found_current: rgb(0xf5d90a),
+    on_found_current: rgb(0x111111),
+    found_mark: rgb(0x8f7c00),
+    found_mark_current: rgb(0xf5d90a),
 };
 
 static LIGHT: Palette = Palette {
@@ -71,6 +85,11 @@ static LIGHT: Palette = Palette {
     destructive: rgb(0xcc0000),
     destructive_text: rgb(0xcc0000),
     success: rgb(0x16864a),
+    found: rgb(0xfff1a6),
+    found_current: rgb(0xf5d90a),
+    on_found_current: rgb(0x111111),
+    found_mark: rgb(0xa38500),
+    found_mark_current: rgb(0x6b5600),
 };
 
 pub fn colors(ui: &Ui) -> &'static Palette {
@@ -189,5 +208,40 @@ pub fn install(ctx: &egui::Context) {
             style.spacing.item_spacing = egui::Vec2::ZERO;
             style.spacing.scroll.floating = true;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How far two colors are apart for the eye, from 1 to 21, as the rules for readable text count it.
+    fn contrast(one: Color32, other: Color32) -> f32 {
+        let light = |color: Color32| {
+            let part = |value: u8| {
+                let value = f32::from(value) / 255.0;
+                if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * part(color.r()) + 0.7152 * part(color.g()) + 0.0722 * part(color.b())
+        };
+        let (one, other) = (light(one), light(other));
+        (one.max(other) + 0.05) / (one.min(other) + 0.05)
+    }
+
+    #[test]
+    fn found_words_can_be_read_and_their_marks_can_be_seen_in_both_themes() {
+        for (name, palette) in [("dark", &DARK), ("light", &LIGHT)] {
+            let text = contrast(palette.foreground, palette.found);
+            assert!(text >= 4.5, "{name}: the usual text on a found word has {text:.1}");
+            let current = contrast(palette.on_found_current, palette.found_current);
+            assert!(current >= 4.5, "{name}: the text on the current word has {current:.1}");
+            // A mark is a sign, not text, and a sign needs less.
+            for mark in [palette.found_mark, palette.found_mark_current] {
+                let seen = contrast(mark, palette.canvas);
+                assert!(seen >= 3.0, "{name}: a mark on the timeline has {seen:.1}");
+            }
+            let (quiet, strong) = (palette.found_mark, palette.found_mark_current);
+            assert!(contrast(strong, palette.canvas) > contrast(quiet, palette.canvas), "{name}: the current one");
+        }
     }
 }

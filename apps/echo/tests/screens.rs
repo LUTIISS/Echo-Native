@@ -36,6 +36,11 @@ fn every_screen_in_both_themes() {
         screen.save(&format!("drop-{theme}"));
         screen.act(Action::Show(View::Entry(id(1))));
         screen.save(&format!("transcript-{theme}"));
+        // Four places, and the search has gone on to the second of them.
+        screen.find("перв");
+        screen.press(egui::Key::Enter);
+        assert!(screen.has("2 из 4"));
+        screen.save(&format!("transcript-find-{theme}"));
         screen.act(Action::Show(View::Record));
         screen.save(&format!("record-{theme}"));
         screen.app().live = Some(talking(754));
@@ -171,7 +176,8 @@ fn a_recording_can_be_summed_up_and_questioned() {
         screen.settle();
         let saved = screen.app().library.entry(&id(1)).unwrap().summary.unwrap().text;
         assert!(saved.contains("- [x] Поправить два оттенка"), "{saved}");
-        screen.click("Вопросы");
+        // The tab says how many notes are kept.
+        screen.click("Вопросы 2");
         screen.save(&format!("questions-{theme}"));
         let note = screen.app().entry(&id(1)).unwrap().notes[0].clone();
         screen.act(Action::DeleteNote(id(1), note));

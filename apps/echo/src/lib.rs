@@ -5,6 +5,7 @@ mod ai_settings;
 pub mod app;
 mod call_screen;
 mod drop_zone;
+mod find;
 mod hotkey;
 pub mod i18n;
 pub mod logger;

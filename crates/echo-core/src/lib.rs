@@ -9,6 +9,7 @@ pub mod live;
 pub mod model;
 pub mod queue;
 pub mod recording;
+pub mod search;
 pub mod settings;
 pub mod text;
 pub mod tools;

@@ -82,6 +82,22 @@ impl Player {
         }
     }
 
+    /// A player in the middle of a recording that says it is playing, and waits for its speakers for ever: no device
+    /// and no program is opened. For tests of the screen around it.
+    #[doc(hidden)]
+    pub fn made_up(duration: f64, position: f64) -> Self {
+        let (speakers, opening) = mpsc::channel();
+        // Nobody ever sends, and nobody hangs up: that is what keeps the player waiting.
+        std::mem::forget(speakers);
+        let nowhere = Path::new("");
+        Self {
+            playing: true,
+            origin: position,
+            speakers: Speakers::Opening(opening),
+            ..Self::new(nowhere, nowhere, duration)
+        }
+    }
+
     /// Call once per frame. Notices that the speakers are ready, that they are gone, or that the file has ended.
     pub fn update(&mut self) -> Result<()> {
         match &self.speakers {

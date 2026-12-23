@@ -233,6 +233,13 @@ impl Screen {
         self.settle();
     }
 
+    /// Looks for words in the open recording: the key that every program has for it, and then the words.
+    pub fn find(&mut self, words: &str) {
+        self.harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+        self.settle();
+        self.type_text(words);
+    }
+
     /// Files arrive from the Finder or the Explorer.
     pub fn drop_files(&mut self, files: &[PathBuf]) {
         #[derive(Debug)]
@@ -327,6 +334,11 @@ impl Screen {
         self.app().entries.iter().map(|entry| entry.file_name.clone()).collect()
     }
 
+    /// What is on the screen right now, to look at its colors.
+    pub fn picture(&mut self) -> Picture {
+        Picture(self.harness.render().unwrap())
+    }
+
     pub fn save(&mut self, name: &str) {
         let picture = self.save_any(name);
         assert_eq!((picture.width(), picture.height()), (2600, 1500));
@@ -341,6 +353,30 @@ impl Screen {
         }
         picture
     }
+}
+
+/// The screen as a picture. Whatever is only painted, such as the ground under a found word, has no name that a test
+/// could ask for, so it has to be looked at.
+pub struct Picture(image::RgbaImage);
+
+impl Picture {
+    /// How many dots inside `place` have a wanted color. `place` is in points of the window, like everything else
+    /// that a test measures.
+    pub fn dots(&self, place: egui::Rect, is_wanted: impl Fn([u8; 3]) -> bool) -> usize {
+        // Two dots of the picture for every point of the window.
+        let dot = |point: f32, most: u32| ((point * 2.0).round().max(0.0) as u32).min(most);
+        let (left, right) = (dot(place.left(), self.0.width()), dot(place.right(), self.0.width()));
+        let (top, bottom) = (dot(place.top(), self.0.height()), dot(place.bottom(), self.0.height()));
+        let inside = (top..bottom).flat_map(|y| (left..right).map(move |x| (x, y)));
+        inside.filter(|(x, y)| is_wanted([0, 1, 2].map(|part| self.0.get_pixel(*x, *y)[part]))).count()
+    }
+}
+
+/// A color as designers write it, for [`Picture::dots`]: `is(0xf5d90a)`.
+pub fn is(color: u32) -> impl Fn([u8; 3]) -> bool {
+    let wanted = [color >> 16, color >> 8 & 0xff, color & 0xff];
+    // Graphics cards do not agree on the last bit.
+    move |seen| seen.iter().zip(wanted).all(|(seen, wanted)| u32::from(*seen).abs_diff(wanted) <= 2)
 }
 
 pub fn id(number: u32) -> String {

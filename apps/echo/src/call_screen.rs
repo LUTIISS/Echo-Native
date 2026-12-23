@@ -6,6 +6,7 @@ use egui::{Align2, Frame, Key, Margin, Modifiers, Rect, ScrollArea, Stroke, Ui, 
 
 use crate::ai;
 use crate::app::{Action, EchoApp, strip};
+use crate::find::Found;
 use crate::hotkey;
 use crate::i18n::fill;
 use crate::markdown;
@@ -166,7 +167,8 @@ fn live_text(app: &mut EchoApp, ui: &mut Ui) {
             let place = strip(ui, rows.height());
             let origin = pos2(place.left() + 4.0, place.top());
             for index in rows.visible(viewport.top() - TOP, viewport.bottom() - TOP) {
-                rows::draw(ui, rows.place(index, origin), &text.phrases, index, names, palette.secondary);
+                let row = rows.place(index, origin);
+                rows::draw(ui, row, &text.phrases, index, names, palette.secondary, Found::default());
             }
             let mut last = text.phrases.last().and_then(|phrase| phrase.speaker);
             for speaker in [Speaker::Others, Speaker::Me] {

@@ -67,6 +67,22 @@ impl Language {
             Self::French => format!("{day:02}/{month:02}/{year}"),
         }
     }
+
+    /// A length of time in the words of this language: "31 мин 32 с", "45 мин" or "12 с". From an hour on the
+    /// seconds are left out.
+    pub fn length(self, seconds: f64) -> String {
+        let t = self.strings();
+        let total = seconds.max(0.0).round() as u64;
+        let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+        let parts = [
+            (hours, &t.unit_hours),
+            (minutes, &t.unit_minutes),
+            (if hours > 0 { 0 } else { seconds }, &t.unit_seconds),
+        ];
+        let said: Vec<String> =
+            parts.iter().filter(|(amount, _)| *amount > 0).map(|(amount, unit)| format!("{amount} {unit}")).collect();
+        if said.is_empty() { format!("0 {}", t.unit_seconds) } else { said.join(" ") }
+    }
 }
 
 /// Fills `{name}` places, and `{plural:one|few|many}` by the number in `n`.
@@ -135,7 +151,7 @@ strings! {
     delete_folder, delete_folder_confirm, cancel, cancel_transcription, cancel_transcription_confirm, keep_going,
     drop_title, drop_subtitle, files_not_supported, files_skipped, unsupported_format,
     waiting_in_queue, preparing, queued_status, transcribing, queued_hint, transcribing_hint, remaining,
-    duration, processed_in, speed, words, characters,
+    processed_in, speed, characters,
     media_not_available, audio_error, copy, copied, export_txt, mute, unmute, try_again, failed_hint, choose_another_file,
     settings_title, general_section, storage_section, system_section, about_section,
     interface_language, transcription_language, transcripts_and_media, reveal_in_file_manager, change, storage_used,
@@ -168,6 +184,9 @@ strings! {
     ai_find_model, ai_privacy, ai_privacy_local, save, live_text, project, no_project, live_loading, live_listening,
     live_behind, live_failed, hints, hint_now, hints_empty, hints_manual, hints_no_ai, connect_ai, auto_hints,
     auto_hints_hint, what_to_say, ask_in_call, earlier, send, copy_hint, stop, on_top, not_on_top,
+    // The search inside a recording, and the line about the recording under its tabs.
+    find_in_recording, find_count, find_none, find_next, find_previous, unit_hours, unit_minutes, unit_seconds,
+    words_count,
     tab_text, tab_summary, tab_questions, summary_title, summary_hint, make_summary, writing_summary, reading_part,
     write_again, ask_about_recording, questions_title, questions_hint, suggest_tasks, suggest_open, suggest_letter,
     hint_at, refining_text, export, project_menu, project_about, project_about_hint, documents, documents_hint,
@@ -308,6 +327,23 @@ mod tests {
     }
 
     #[test]
+    fn a_length_of_time_is_said_in_the_words_of_the_language() {
+        let said = |seconds: f64| Language::Russian.length(seconds);
+        assert_eq!(
+            [said(1892.0), said(2700.0), said(12.4), said(5340.0), said(7200.0)],
+            ["31 мин 32 с", "45 мин", "12 с", "1 ч 29 мин", "2 ч"]
+        );
+        // Rounding must not produce "1 мин 60 с", and an hour does not count its seconds.
+        assert_eq!([said(119.7), said(3599.6), said(3659.0)], ["2 мин", "1 ч", "1 ч"]);
+        for nothing in [0.0, 0.4, -5.0, f64::NAN] {
+            assert_eq!(said(nothing), "0 с", "{nothing}");
+        }
+        assert_eq!(Language::English.length(1892.0), "31 min 32 s");
+        assert_eq!(Language::German.length(5340.0), "1 h 29 min");
+        assert_eq!(Language::French.length(74.0), "1 min 14 s");
+    }
+
+    #[test]
     fn numbers_choose_the_right_form() {
         let folders = |n: &str| fill("{n} {plural:папка|папки|папок}", &[("n", n)]);
         assert_eq!(
@@ -325,6 +361,15 @@ mod tests {
         for n in [101, 111, 112, 1001, 1_000_000] {
             let form = if n % 100 == 1 || n == 1001 { "файл" } else { "файлов" };
             assert_eq!(files(n), format!("{n} {form}"));
+        }
+        for (language, words) in [
+            (Language::Russian, ["1 слово", "173 слова", "977 слов", "11 слов"]),
+            (Language::English, ["1 word", "173 words", "977 words", "11 words"]),
+            (Language::German, ["1 Wort", "173 Wörter", "977 Wörter", "11 Wörter"]),
+            (Language::French, ["1 mot", "173 mots", "977 mots", "11 mots"]),
+        ] {
+            let counted = ["1", "173", "977", "11"].map(|n| fill(&language.strings().words_count, &[("n", n)]));
+            assert_eq!(counted, words);
         }
         // A text that was cut off, and a number that is none, leave a readable rest.
         assert_eq!(fill("{n} {plural:file|files", &[("n", "2")]), "2 {plural:file|files");

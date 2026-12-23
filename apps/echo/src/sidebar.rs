@@ -13,7 +13,7 @@ use egui::{
 };
 
 use crate::app::{Access, Action, Dialog, EchoApp, Session, Status, View, strip};
-use crate::i18n::Strings;
+use crate::i18n::{Language, Strings};
 use crate::theme::{FAST, IconStyle, Weight, colors, font, icons, mono, radius};
 use crate::widgets::{self, Button, ButtonKind, MenuItem, clickable, icon, icon_button, line, paint, row_icon_button};
 
@@ -171,7 +171,17 @@ impl Sidebar {
 }
 
 /// The local day on which an entry was made.
-fn date(entry: &Entry) -> Option<jiff::civil::Date> {
+/// The second line of an entry in the list: how long it is and when it was made, in the words of the language.
+/// The header of an open recording says the length the same way.
+fn details(language: Language, entry: &Entry) -> String {
+    let created = date(entry).map(|date| language.date(date)).unwrap_or_default();
+    match entry.audio_duration {
+        Some(seconds) if seconds > 0.0 => format!("{} · {created}", language.length(seconds)),
+        _ => created,
+    }
+}
+
+pub fn date(entry: &Entry) -> Option<jiff::civil::Date> {
     let time: jiff::Timestamp = entry.created_at.parse().ok()?;
     Some(time.to_zoned_datetime(jiff::tz::TimeZone::system()).date())
 }
@@ -870,11 +880,7 @@ fn history_row(app: &mut EchoApp, ui: &mut Ui, entry: &Entry, index: usize, visi
         let name = line(ui, &entry.file_name, font(14.0, Weight::Semibold), palette.foreground, width);
         paint(ui.painter(), name, Align2::LEFT_CENTER, pos2(left, top + 8.5));
     }
-    let created = date(entry).map(|date| app.language.date(date)).unwrap_or_default();
-    let details = match entry.audio_duration {
-        Some(seconds) if seconds > 0.0 => format!("{} · {created}", text::duration(seconds)),
-        _ => created,
-    };
+    let details = details(app.language, entry);
     let details = line(ui, &details, font(12.0, Weight::Regular), palette.secondary, width);
     paint(ui.painter(), details, Align2::LEFT_CENTER, pos2(left, top + 26.5));
     labels(ui, pos2(left, top + 34.0 + extra / 2.0 + 1.0), folder.as_deref(), &tags);
@@ -1223,6 +1229,16 @@ mod tests {
             r#"{{"id":"{id}","fileName":"{name}","createdAt":"{created}T12:00:00.000Z","audioDuration":{seconds}}}"#
         );
         serde_json::from_str(&json).unwrap()
+    }
+
+    /// The list said "31m 32s" in every language while the open recording said "31 мин 32 с".
+    #[test]
+    fn the_list_says_the_length_in_the_words_of_the_language() {
+        let call = entry("a", "Созвон.m4a", "2026-12-22", 1892.0);
+        assert_eq!(details(Language::Russian, &call), "31 мин 32 с · 22.12.2026");
+        assert_eq!(details(Language::English, &call), "31 min 32 s · 12/22/2026");
+        let silent = entry("b", "Пусто.m4a", "2026-12-22", 0.0);
+        assert_eq!(details(Language::Russian, &silent), "22.12.2026");
     }
 
     #[test]

@@ -8,7 +8,7 @@ use egui::{
     Stroke, StrokeKind, Ui, Vec2, WidgetInfo, lerp, pos2, vec2,
 };
 
-use crate::theme::{FAST, IconStyle, Weight, colors, font, icon_font, icons, radius};
+use crate::theme::{FAST, IconStyle, Weight, colors, font, icon_font, icons, mono, radius};
 
 // Text
 
@@ -131,10 +131,11 @@ pub fn chip_row(ui: &mut Ui, background: Color32, content: impl FnOnce(&mut Ui))
 }
 
 /// Gives a painted text a place in the tree that screen readers walk through. Painting alone is silent, and a
-/// warning that only eyes can find is no warning for everybody.
-pub fn read_aloud(ui: &Ui, rect: Rect, id: impl egui::AsIdSalt, text: &str) {
+/// warning that only eyes can find is no warning for everybody. Returns that place, for a tooltip.
+pub fn read_aloud(ui: &Ui, rect: Rect, id: impl egui::AsIdSalt, text: &str) -> Response {
     let response = ui.interact(rect, ui.scope_id().with(("read aloud", id)), Sense::hover());
     response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+    response
 }
 
 // Buttons
@@ -471,29 +472,46 @@ pub fn switch(ui: &Ui, right_center: Pos2, id: &str, label: &str, on: bool) -> O
     response.clicked().then_some(!on)
 }
 
-/// Parts of a screen, side by side. Returns the one that was clicked.
-pub fn tabs<T: Copy + PartialEq>(ui: &Ui, left_center: Pos2, current: T, tabs: &[(T, &str)]) -> Option<T> {
+/// Parts of a screen, side by side. A part may have a number after its name, such as how many notes it holds.
+/// Returns the one that was clicked, and the place that all of them take.
+pub fn tabs<T: Copy + PartialEq>(
+    ui: &Ui,
+    left_center: Pos2,
+    current: T,
+    tabs: &[(T, &str, usize)],
+) -> (Option<T>, Rect) {
     let palette = colors(ui);
     let mut chosen = None;
     let mut left = left_center.x;
-    for (tab, label) in tabs {
+    for (tab, label, count) in tabs {
         let active = *tab == current;
         let weight = if active { Weight::Semibold } else { Weight::Medium };
         // As wide as the bold text, so that nothing moves when the tab changes.
         let width = line(ui, label, font(14.0, Weight::Semibold), palette.foreground, 200.0).size().x;
-        let rect = Rect::from_min_size(pos2(left, left_center.y - 16.0), vec2(width + 24.0, 32.0));
-        let response = clickable(ui, rect, ("tab", *label), label);
+        let number = (*count > 0).then(|| count.to_string());
+        let number = number.map(|number| line(ui, &number, mono(11.0, Weight::Regular), palette.secondary, 60.0));
+        let room = number.as_ref().map_or(0.0, |number| number.size().x + 6.0);
+        let rect = Rect::from_min_size(pos2(left, left_center.y - 16.0), vec2(width + room + 24.0, 32.0));
+        // Said together with the name. The tab is known by its name alone, so it stays the same one, with the focus
+        // on it, when the number changes.
+        let spoken = (*count > 0).then(|| format!("{label} {count}"));
+        let response = clickable(ui, rect, ("tab", *label), spoken.as_deref().unwrap_or(label));
         let hover = feedback(ui, &response).hover;
         let fill = if active { palette.surface } else { Color32::TRANSPARENT };
         ui.painter().rect_filled(rect, radius::MD, fill);
         let color = if active { palette.foreground } else { blend(palette.secondary, palette.foreground, hover) };
-        paint(ui.painter(), line(ui, label, font(14.0, weight), color, 200.0), Align2::CENTER_CENTER, rect.center());
+        let name = line(ui, label, font(14.0, weight), color, 200.0);
+        paint(ui.painter(), name, Align2::CENTER_CENTER, pos2(rect.left() + 12.0 + width / 2.0, rect.center().y));
+        if let Some(number) = number {
+            paint(ui.painter(), number, Align2::RIGHT_CENTER, pos2(rect.right() - 12.0, rect.center().y));
+        }
         if response.clicked() && !active {
             chosen = Some(*tab);
         }
         left = rect.right() + 4.0;
     }
-    chosen
+    let right = (left - 4.0).max(left_center.x);
+    (chosen, Rect::from_min_max(pos2(left_center.x, left_center.y - 16.0), pos2(right, left_center.y + 16.0)))
 }
 
 /// A track with a filled part, used for seeking and for the volume. Returns the new value while it is dragged.
@@ -520,6 +538,31 @@ pub fn slider(ui: &Ui, rect: Rect, id: &str, label: &str, value: f32, thickness:
     }
     let pointer = response.interact_pointer_pos()?;
     Some(((pointer.x - track.left()) / track.width()).clamp(0.0, 1.0))
+}
+
+/// Small marks above the track of a [`slider`], for moments that a search has found. `marks` go from 0 to 1 along
+/// the track and come in their order, `current` is the one at which the search stands. Drawn before the slider, so
+/// that its thumb lies on top of them.
+pub fn slider_marks(ui: &Ui, rect: Rect, thickness: f32, marks: impl Iterator<Item = f32>, current: Option<f32>) {
+    let palette = colors(ui);
+    let bottom = rect.center().y - thickness / 2.0 - 1.0;
+    let place = |at: f32| lerp(rect.x_range(), at.clamp(0.0, 1.0)).round();
+    let mark = |x: f32, size: Vec2, color: Color32| {
+        let mark = Rect::from_min_max(pos2(x - size.x / 2.0, bottom - size.y), pos2(x + size.x / 2.0, bottom));
+        ui.painter().rect_filled(mark, size.x / 2.0, color);
+    };
+    let mut last = f32::NEG_INFINITY;
+    for x in marks.map(place) {
+        // A long call has more lines than its track has points, and marks that touch are a bar that says nothing.
+        if x - last >= 4.0 {
+            mark(x, vec2(2.0, 7.0), palette.found_mark);
+            last = x;
+        }
+    }
+    // A recording with a damaged time has no place on the track.
+    if let Some(x) = current.map(place).filter(|x| x.is_finite()) {
+        mark(x, vec2(4.0, 10.0), palette.found_mark_current);
+    }
 }
 
 /// Asks for the next picture of a moving sign. Thirty a second are smooth enough. Without a limit a window that is
