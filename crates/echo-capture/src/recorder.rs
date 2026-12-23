@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 
 use crate::track::{Shared, Sink, TrackWriter, channel};
-use crate::{CallSource, Opened, microphone, system};
+use crate::{CallSource, Opened, made_up, microphone, system};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Microphone {
@@ -93,6 +93,26 @@ impl Recorder {
                 tracks.push(("mic.wav", Box::new(move |sink| microphone::open(Some(&name), sink))));
             }
         }
+        Self::with(&config, tracks)
+    }
+
+    /// For tests of whatever uses a recorder. Like [`Recorder::start`] in everything that can be seen from outside:
+    /// the same files, the same calls of the listener, the same answers. Only the sound is made up: the two sides
+    /// "speak" in turns (see `made_up.rs`), each at a sample rate of its own, and no device, permission or service of
+    /// the system is touched.
+    #[doc(hidden)]
+    pub fn start_made_up(config: Config) -> Result<Self> {
+        let mut tracks: Vec<(&str, Opener)> = Vec::new();
+        if config.call.is_some() {
+            tracks.push(("system.wav", Box::new(|sink| Ok(made_up::open(sink, made_up::CALL)))));
+        }
+        if config.microphone != Microphone::Off {
+            tracks.push(("mic.wav", Box::new(|sink| Ok(made_up::open(sink, made_up::MICROPHONE)))));
+        }
+        Self::with(&config, tracks)
+    }
+
+    fn with(config: &Config, tracks: Vec<(&str, Opener)>) -> Result<Self> {
         if tracks.is_empty() {
             bail!("there is nothing to record");
         }
@@ -291,42 +311,11 @@ mod tests {
 
     use super::*;
     use crate::Stream;
+    use crate::made_up::Voice;
 
-    /// Plays a steady tone from a thread of its own, like a sound card.
-    struct Tone {
-        playing: Arc<AtomicBool>,
-    }
-
-    impl Stream for Tone {}
-
-    impl Drop for Tone {
-        fn drop(&mut self) {
-            self.playing.store(false, Ordering::Relaxed);
-        }
-    }
-
-    fn tone(mut sink: Sink, rate: u32, dies_after: Option<Duration>) -> Opened {
-        let playing = Arc::new(AtomicBool::new(true));
-        std::thread::spawn({
-            let playing = playing.clone();
-            move || {
-                let start = Instant::now();
-                let mut sent = 0;
-                while playing.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(10));
-                    if dies_after.is_some_and(|limit| start.elapsed() > limit) {
-                        return sink.failure().report();
-                    }
-                    let due = (start.elapsed().as_secs_f64() * f64::from(rate)) as usize;
-                    let batch: Vec<f32> = (sent..due)
-                        .map(|i| 0.5 * (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin())
-                        .collect();
-                    sent = due;
-                    sink.push(batch.into_iter(), 1);
-                }
-            }
-        });
-        Opened { stream: Box::new(Tone { playing }), rate }
+    /// A tone without an end, like a sound card that always has something to play.
+    fn tone(sink: Sink, rate: u32, dies_after: Option<Duration>) -> Opened {
+        made_up::open(sink, Voice { rate, pitch: 440.0, waits: 0.0, pauses: false, dies_after })
     }
 
     fn read(path: &Path) -> (hound::WavSpec, Vec<i16>) {
@@ -430,5 +419,272 @@ mod tests {
         let open: Opener = Box::new(|_| bail!("no microphone"));
         let error = Track::open(&dir.path().join("mic.wav"), open, None).err().unwrap();
         assert!(error.to_string().contains("no microphone"));
+    }
+
+    /// A device that does what the test tells it, while a call is being recorded.
+    #[derive(Clone, Default)]
+    struct Device {
+        /// Sends nothing at all, like a headset that has lost its connection without a word.
+        dead: Arc<AtomicBool>,
+        /// Sends zeros instead of a tone.
+        quiet: Arc<AtomicBool>,
+        /// Says that nothing is to be expected, like the sound of an app that plays nothing.
+        idle: Arc<AtomicBool>,
+        /// Cannot follow its app any more, once.
+        lost_its_app: Arc<AtomicBool>,
+        /// How often it has been opened.
+        opened: Arc<AtomicUsize>,
+        /// Batches of zeros that have been handed over.
+        quiet_batches: Arc<AtomicUsize>,
+    }
+
+    struct Plugged {
+        device: Device,
+        going: Arc<AtomicBool>,
+    }
+
+    impl Stream for Plugged {
+        fn refresh(&mut self) -> Result<()> {
+            if self.device.lost_its_app.swap(false, Ordering::Relaxed) {
+                bail!("the app has quit");
+            }
+            Ok(())
+        }
+
+        fn expects_data(&self) -> bool {
+            !self.device.idle.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for Plugged {
+        fn drop(&mut self) {
+            self.going.store(false, Ordering::Relaxed);
+        }
+    }
+
+    impl Device {
+        const RATE: u32 = 48_000;
+
+        fn opener(&self) -> Opener {
+            let device = self.clone();
+            Box::new(move |mut sink| {
+                device.opened.fetch_add(1, Ordering::Relaxed);
+                let going = Arc::new(AtomicBool::new(true));
+                std::thread::spawn({
+                    let (device, going) = (device.clone(), going.clone());
+                    move || {
+                        while going.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(10));
+                            if device.dead.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let is_quiet = device.quiet.load(Ordering::Relaxed);
+                            let level = if is_quiet { 0.0 } else { 0.5 };
+                            sink.push((0..480).map(|index| level * (index as f32 * 0.06).sin()), 1);
+                            if is_quiet {
+                                device.quiet_batches.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
+                Ok(Opened { stream: Box::new(Plugged { device: device.clone(), going }), rate: Self::RATE })
+            })
+        }
+    }
+
+    /// Waits for something that another thread will do, but not forever.
+    fn wait_until(what: &str, limit: Duration, happened: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !happened() {
+            assert!(start.elapsed() < limit, "{what} did not happen in {limit:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn loud(samples: &[i16]) -> bool {
+        samples.iter().any(|sample| sample.unsigned_abs() > 10_000)
+    }
+
+    #[test]
+    fn what_was_heard_before_the_common_start_is_in_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mic.wav");
+        let device = Device::default();
+        let track = Track::open(&path, device.opener(), None).unwrap();
+        // The user reads the system's question about the other track, and something is said meanwhile.
+        std::thread::sleep(Duration::from_millis(200));
+        device.quiet.store(true, Ordering::Relaxed);
+        wait_until("silence", Duration::from_secs(10), || device.quiet_batches.load(Ordering::Relaxed) >= 3);
+        assert!(!path.exists(), "nothing is written before both tracks are ready");
+        let started = Instant::now();
+        track.begin(started);
+        wait_until("recording", Duration::from_secs(10), || track.status().received > 4800);
+        assert!(!track.status().heard);
+        track.stop(started.elapsed()).wait().unwrap();
+        let (_, samples) = read(&path);
+        assert!(samples.iter().all(|sample| *sample == 0), "the words before the start are gone");
+    }
+
+    #[test]
+    fn a_track_whose_partner_could_not_start_leaves_no_file_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("system.wav");
+        let mut track = Track::open(&path, Device::default().opener(), None).unwrap();
+        let thread = track.thread.take().unwrap();
+        // The microphone is not allowed: the recorder gives up, and this track is never told to begin.
+        drop(track);
+        wait_until("the end of the track", Duration::from_secs(10), || thread.is_finished());
+        thread.join().unwrap().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_recording_of_a_moment_is_a_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mic.wav");
+        let track = Track::open(&path, Device::default().opener(), None).unwrap();
+        let started = Instant::now();
+        track.begin(started);
+        // Start and stop in the same breath.
+        track.stop(started.elapsed()).wait().unwrap();
+        let (spec, samples) = read(&path);
+        assert_eq!((spec.sample_rate, spec.channels, spec.bits_per_sample), (48_000, 1, 16));
+        assert!(samples.len() < 48_000 / 4, "{} samples", samples.len());
+    }
+
+    #[test]
+    fn a_recorder_that_is_dropped_still_finishes_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mic.wav");
+        let mut track = Track::open(&path, Device::default().opener(), None).unwrap();
+        let started = Instant::now();
+        track.begin(started);
+        wait_until("sound", Duration::from_secs(10), || track.status().heard);
+        std::thread::sleep(Duration::from_millis(300));
+        let thread = track.thread.take().unwrap();
+        // The window is closed in the middle of a call.
+        drop(track);
+        wait_until("the end of the track", Duration::from_secs(10), || thread.is_finished());
+        thread.join().unwrap().unwrap();
+        let length = started.elapsed().as_secs_f64();
+        let (_, samples) = read(&path);
+        let seconds = samples.len() as f64 / 48_000.0;
+        assert!(seconds > 0.3 && seconds < length + 0.13, "{seconds} s of {length} s");
+        assert!(loud(&samples));
+    }
+
+    #[test]
+    fn one_side_that_cannot_be_written_does_not_cost_the_other_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let listened = Arc::new(AtomicUsize::new(0));
+        let listener: Listener = Arc::new({
+            let listened = listened.clone();
+            move |heard: Heard| {
+                listened.fetch_add(heard.samples.len(), Ordering::Relaxed);
+            }
+        });
+        let microphone = dir.path().join("mic.wav");
+        let open = |path: &Path, side| Track::open(path, Device::default().opener(), Some((side, listener.clone())));
+        let mut recorder = Recorder {
+            started: Instant::now(),
+            microphone: Some(open(&microphone, Side::Microphone).unwrap()),
+            // Its folder has disappeared, as when a disk is pulled out.
+            call: Some(open(&dir.path().join("gone").join("system.wav"), Side::Call).unwrap()),
+        };
+        recorder.started = Instant::now();
+        for track in recorder.microphone.iter().chain(&recorder.call) {
+            track.begin(recorder.started);
+        }
+        wait_until("the bad news", Duration::from_secs(10), || recorder.call().unwrap().lost);
+        wait_until("sound", Duration::from_secs(10), || recorder.microphone().unwrap().received > 24_000);
+        let microphone_status = recorder.microphone().unwrap();
+        assert!(!microphone_status.lost && microphone_status.heard && microphone_status.level > 0.3);
+        assert!(recorder.elapsed() >= Duration::from_millis(400));
+
+        recorder.stop().expect_err("the user has to know that a side is missing");
+        let (_, samples) = read(&microphone);
+        assert!(samples.len() > 24_000 && loud(&samples), "my side is whole");
+        assert!(listened.load(Ordering::Relaxed) > 24_000, "and the live text has heard it");
+    }
+
+    /// A headset that is switched off often says nothing about it: its samples just stop coming. An app that plays
+    /// nothing looks the same on Windows, and there it is normal.
+    #[test]
+    fn a_device_that_falls_silent_without_a_word_is_opened_again_and_a_quiet_app_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (headset, app) = (Device::default(), Device::default());
+        app.idle.store(true, Ordering::Relaxed);
+        let (mic, system) = (dir.path().join("mic.wav"), dir.path().join("system.wav"));
+        let microphone = Track::open(&mic, headset.opener(), None).unwrap();
+        let call = Track::open(&system, app.opener(), None).unwrap();
+        let started = Instant::now();
+        microphone.begin(started);
+        call.begin(started);
+        wait_until("sound", Duration::from_secs(10), || microphone.status().heard && call.status().heard);
+        std::thread::sleep(Duration::from_millis(300));
+        let died = started.elapsed().as_secs_f64();
+        headset.dead.store(true, Ordering::Relaxed);
+        app.dead.store(true, Ordering::Relaxed);
+        // The patience with a stream is three seconds.
+        wait_until("a new stream", Duration::from_secs(30), || headset.opened.load(Ordering::Relaxed) >= 2);
+        assert!(started.elapsed().as_secs_f64() - died > 2.9, "not at the first hiccup");
+        headset.dead.store(false, Ordering::Relaxed);
+        let back = started.elapsed().as_secs_f64();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(app.opened.load(Ordering::Relaxed), 1, "an app that is quiet is not a broken stream");
+        assert!(!microphone.status().lost && !call.status().lost);
+
+        let end = started.elapsed();
+        let stopping = [microphone.stop(end), call.stop(end)];
+        stopping.into_iter().for_each(|track| track.wait().unwrap());
+        let seconds = |from: f64, to: f64| (from * 48_000.0) as usize..(to * 48_000.0) as usize;
+        for path in [&mic, &system] {
+            let (_, samples) = read(path);
+            assert!((samples.len() as f64 / 48_000.0 - end.as_secs_f64()).abs() < 0.13, "as long as the call");
+            assert!(loud(&samples[seconds(0.1, died - 0.1)]), "sound before the break");
+            assert!(!loud(&samples[seconds(died + 0.3, back - 0.3)]), "silence during the break");
+        }
+        let (_, samples) = read(&mic);
+        assert!(loud(&samples[seconds(back + 0.2, end.as_secs_f64())]), "and the headset is heard again");
+    }
+
+    #[test]
+    fn a_stream_that_cannot_follow_its_app_is_replaced_by_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("system.wav");
+        let browser = Device::default();
+        let track = Track::open(&path, browser.opener(), None).unwrap();
+        let started = Instant::now();
+        track.begin(started);
+        wait_until("sound", Duration::from_secs(10), || track.status().heard);
+        browser.lost_its_app.store(true, Ordering::Relaxed);
+        wait_until("a new stream", Duration::from_secs(20), || browser.opened.load(Ordering::Relaxed) == 2);
+        let received = track.status().received;
+        wait_until("sound again", Duration::from_secs(10), || track.status().received > received + 4800);
+        assert!(!track.status().lost);
+        let end = started.elapsed();
+        track.stop(end).wait().unwrap();
+        let (_, samples) = read(&path);
+        assert!((samples.len() as f64 / 48_000.0 - end.as_secs_f64()).abs() < 0.13);
+    }
+
+    #[test]
+    fn a_driver_that_crashes_is_an_error_and_not_the_end_of_echo() {
+        let dir = tempfile::tempdir().unwrap();
+        let open: Opener = Box::new(|_| panic!("the driver of this sound card is broken"));
+        let error = Track::open(&dir.path().join("mic.wav"), open, None).err().unwrap();
+        assert_eq!(error.to_string(), "the recording thread crashed");
+        assert!(!dir.path().join("mic.wav").exists());
+    }
+
+    #[test]
+    fn without_a_microphone_and_without_a_call_there_is_nothing_to_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { dir: dir.path().to_owned(), call: None, microphone: Microphone::Off, listener: None };
+        for start in [Recorder::start, Recorder::start_made_up] {
+            let error = start(config.clone()).err().unwrap();
+            assert_eq!(error.to_string(), "there is nothing to record");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

@@ -3,6 +3,7 @@
 //! The call's sound comes from one app or from the whole system, so it does not matter whether people talk in
 //! Google Meet, Zoom or Telegram. Each system has its own way to get at it: see `macos.rs` and `windows.rs`.
 
+mod made_up;
 mod microphone;
 mod recorder;
 mod track;

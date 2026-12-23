@@ -49,7 +49,8 @@ fn root(pid: u32, processes: &HashMap<u32, Process>) -> u32 {
     let mut seen = HashSet::new();
     while let Some(process) = processes.get(&root)
         && seen.insert(root)
-        && processes.get(&process.parent).is_some_and(|parent| parent.file == process.file)
+        // Windows does not tell upper from lower case in the names of files.
+        && processes.get(&process.parent).is_some_and(|parent| parent.file.eq_ignore_ascii_case(&process.file))
     {
         root = process.parent;
     }
@@ -71,26 +72,41 @@ fn sessions() -> Result<Vec<(u32, bool)>> {
 /// Apps that use sound right now: the ones that are playing first, then by name.
 pub fn apps() -> Result<Vec<App>> {
     // COM must not be set up on the interface thread in this way, so the list is made on a short-lived one.
-    std::thread::spawn(|| {
-        let processes = processes()?;
-        let mut apps: Vec<App> = Vec::new();
-        for (pid, is_playing) in sessions()? {
-            // The system's own sounds belong to process 0.
-            let Some(process) = processes.get(&pid).filter(|_| pid != 0 && pid != std::process::id()) else { continue };
-            let id = process.file.to_lowercase();
-            match apps.iter_mut().find(|app| app.id == id) {
-                Some(app) => app.is_playing |= is_playing,
-                None => {
-                    let name = process.file.trim_end_matches(".exe").trim_end_matches(".EXE").to_owned();
-                    apps.push(App { id, name, is_playing });
-                }
+    std::thread::spawn(|| Ok(list(&processes()?, &sessions()?, std::process::id())))
+        .join()
+        .unwrap_or_else(|_| bail!("cannot list apps"))
+}
+
+/// One entry for every program, however many of its processes have asked for sound. `me` is left out.
+fn list(processes: &HashMap<u32, Process>, sessions: &[(u32, bool)], me: u32) -> Vec<App> {
+    let mut apps: Vec<App> = Vec::new();
+    for (pid, is_playing) in sessions {
+        // The system's own sounds belong to process 0.
+        let Some(process) = processes.get(pid).filter(|_| *pid != 0 && *pid != me) else { continue };
+        let id = process.file.to_lowercase();
+        match apps.iter_mut().find(|app| app.id == id) {
+            Some(app) => app.is_playing |= is_playing,
+            None => {
+                let name = process.file.trim_end_matches(".exe").trim_end_matches(".EXE").to_owned();
+                apps.push(App { id, name, is_playing: *is_playing });
             }
         }
-        apps.sort_by_key(|app| (!app.is_playing, app.name.to_lowercase()));
-        Ok(apps)
-    })
-    .join()
-    .unwrap_or_else(|_| bail!("cannot list apps"))
+    }
+    apps.sort_by_key(|app| (!app.is_playing, app.name.to_lowercase()));
+    apps
+}
+
+/// The process to record for a program: the top of its family. Two families may have one name, such as two versions
+/// of a browser, or the web views of two apps. Then it is the one that is playing, or at least has asked for sound,
+/// and always the same one when nothing else tells them apart.
+fn family(id: &str, processes: &HashMap<u32, Process>, sessions: &[(u32, bool)]) -> Option<u32> {
+    let is_it = |pid: &u32| processes.get(pid).is_some_and(|process| process.file.eq_ignore_ascii_case(id));
+    let with_sound = |playing: bool| {
+        let wanted = sessions.iter().filter(|(pid, is_playing)| *is_playing == playing && is_it(pid));
+        wanted.map(|(pid, _)| root(*pid, processes)).min()
+    };
+    let any = || processes.keys().filter(|pid| is_it(pid)).map(|pid| root(*pid, processes)).min();
+    with_sound(true).or_else(|| with_sound(false)).or_else(any)
 }
 
 const RATE: u32 = 48_000;
@@ -107,11 +123,10 @@ pub(crate) fn open(source: &CallSource, sink: Sink) -> Result<Opened> {
         CallSource::System => (std::process::id(), false),
         CallSource::App(id) => {
             let processes = processes()?;
-            let pid = processes
-                .iter()
-                .find(|(_, process)| process.file.eq_ignore_ascii_case(id))
-                .map(|(pid, _)| root(*pid, &processes))
-                .context("the app is not running")?;
+            // Without an answer about who has asked for sound, the name alone decides. Asked on a thread of its
+            // own, like the list of apps: whatever asking does to this thread must not reach the recording.
+            let sessions = std::thread::spawn(sessions).join().ok().and_then(Result::ok).unwrap_or_default();
+            let pid = family(id, &processes, &sessions).context("the app is not running")?;
             (pid, true)
         }
     };
@@ -189,7 +204,6 @@ mod tests {
 
     #[test]
     fn a_browser_is_recorded_with_its_whole_family() {
-        let process = |parent, file: &str| Process { parent, file: file.into() };
         let processes = HashMap::from([
             (4, process(0, "explorer.exe")),
             (10, process(4, "chrome.exe")),
@@ -201,5 +215,68 @@ mod tests {
         assert_eq!(root(11, &processes), 10);
         assert_eq!(root(10, &processes), 10);
         assert!([20, 21].contains(&root(20, &processes)));
+        // A process that has ended since the list was made is its own family.
+        assert_eq!(root(99, &processes), 99);
+    }
+
+    fn process(parent: u32, file: &str) -> Process {
+        Process { parent, file: file.into() }
+    }
+
+    #[test]
+    fn of_two_programs_with_one_name_the_one_with_the_call_is_recorded() {
+        let processes = HashMap::from([
+            (4, process(0, "explorer.exe")),
+            // A mail program and the app with the call show their pages with the same program.
+            (90, process(4, "olk.exe")),
+            (100, process(90, "msedgewebview2.exe")),
+            (101, process(100, "msedgewebview2.exe")),
+            (190, process(4, "ms-teams.exe")),
+            (200, process(190, "msedgewebview2.exe")),
+            (201, process(200, "msedgewebview2.exe")),
+            // Windows does not care how a name is written.
+            (202, process(201, "MSEdgeWebView2.exe")),
+        ]);
+        let record = |sessions: &[(u32, bool)]| family("msedgewebview2.exe", &processes, sessions);
+        // The mail program has made a sound some time ago, and the call is playing now.
+        assert_eq!(record(&[(101, false), (202, true)]), Some(200));
+        assert_eq!(record(&[(101, true), (202, false)]), Some(100));
+        // Nobody plays yet: the one that has asked for sound.
+        assert_eq!(record(&[(201, false)]), Some(200));
+        // Nobody has asked for sound, or nobody could tell: always the same one, not whichever comes first.
+        for _ in 0..20 {
+            assert_eq!(record(&[]), Some(100));
+        }
+        // Sessions of other programs and of processes that have ended say nothing about this one.
+        assert_eq!(record(&[(190, true), (999, true)]), Some(100));
+        assert_eq!(family("MSEDGEWEBVIEW2.EXE", &processes, &[(201, true)]), Some(200));
+        assert_eq!(family("zoom.exe", &processes, &[(201, true)]), None, "an app that is not running");
+    }
+
+    #[test]
+    fn programs_are_listed_once_without_echo_itself_and_those_that_play_come_first() {
+        let processes = HashMap::from([
+            (4, process(0, "explorer.exe")),
+            (10, process(4, "chrome.exe")),
+            (11, process(10, "chrome.exe")),
+            (12, process(10, "chrome.exe")),
+            (13, process(10, "chrome.exe")),
+            (20, process(4, "Telegram.exe")),
+            (30, process(4, "Echo.exe")),
+            (40, process(4, "ZOOM.EXE")),
+        ]);
+        // Process 0 has the sounds of the system, and 999 has ended since it asked for sound.
+        let sessions =
+            [(0, true), (30, true), (11, false), (12, true), (13, false), (20, false), (40, true), (999, true)];
+        let apps = list(&processes, &sessions, 30);
+        let shown: Vec<(&str, &str, bool)> =
+            apps.iter().map(|app| (app.name.as_str(), app.id.as_str(), app.is_playing)).collect();
+        assert_eq!(
+            shown,
+            [("chrome", "chrome.exe", true), ("ZOOM", "zoom.exe", true), ("Telegram", "telegram.exe", false)]
+        );
+        // What the settings remember finds the program again, whatever the case.
+        assert_eq!(family(&apps[1].id, &processes, &sessions), Some(40));
+        assert!(list(&processes, &[], 30).is_empty());
     }
 }

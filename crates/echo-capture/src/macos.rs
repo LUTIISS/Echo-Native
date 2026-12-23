@@ -159,19 +159,24 @@ fn responsible(pid: i32) -> Option<i32> {
 
 /// Apps that use sound right now: the ones that are playing first, then by name.
 pub fn apps() -> Result<Vec<App>> {
+    Ok(list(processes()?.into_iter().map(|process| (process.app, process.is_playing))))
+}
+
+/// One entry for every app, however many of its processes use sound.
+fn list(processes: impl Iterator<Item = (PathBuf, bool)>) -> Vec<App> {
     let mut apps: Vec<App> = Vec::new();
-    for process in processes()? {
-        let id = process.app.to_string_lossy().into_owned();
+    for (path, is_playing) in processes {
+        let id = path.to_string_lossy().into_owned();
         match apps.iter_mut().find(|app| app.id == id) {
-            Some(app) => app.is_playing |= process.is_playing,
+            Some(app) => app.is_playing |= is_playing,
             None => {
-                let name = process.app.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                apps.push(App { id, name, is_playing: process.is_playing });
+                let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                apps.push(App { id, name, is_playing });
             }
         }
     }
     apps.sort_by_key(|app| (!app.is_playing, app.name.to_lowercase()));
-    Ok(apps)
+    apps
 }
 
 fn objects_of(app: &Path) -> Result<Vec<AudioObjectID>> {
@@ -401,5 +406,68 @@ mod tests {
     fn error_codes_are_readable() {
         assert_eq!(check(0x77686f3f, "tap").unwrap_err().to_string(), "tap: 'who?'");
         assert_eq!(check(-50, "tap").unwrap_err().to_string(), "tap: error -50");
+        assert!(check(0, "tap").is_ok());
+        // A number that only happens to hold a letter or two is shown as a number.
+        assert_eq!(check(0x41, "tap").unwrap_err().to_string(), "tap: error 65");
+    }
+
+    #[test]
+    fn only_what_lives_in_an_app_is_an_app() {
+        let app = |path: &str| outer_app(Path::new(path)).map(|app| app.to_string_lossy().into_owned());
+        // Safari plays through a service of the system, and command line tools belong to nobody.
+        assert_eq!(app("/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.GPU.xpc/GPU"), None);
+        assert_eq!(app("/opt/homebrew/bin/ffplay"), None);
+        assert_eq!(app(""), None);
+        // Names with spaces, dots and other alphabets, in any folder.
+        assert_eq!(
+            app("/Applications/zoom.us.app/Contents/MacOS/zoom.us").as_deref(),
+            Some("/Applications/zoom.us.app")
+        );
+        assert_eq!(
+            app("/Users/sergey/Программы/Яндекс Музыка.app/Contents/MacOS/Яндекс Музыка").as_deref(),
+            Some("/Users/sergey/Программы/Яндекс Музыка.app")
+        );
+        // An app inside an app belongs to the outer one, also when a folder on the way looks like an app's name.
+        assert_eq!(
+            app("/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app/Contents/MacOS/Simulator")
+                .as_deref(),
+            Some("/Applications/Xcode.app")
+        );
+        assert_eq!(
+            app("/Users/me/old.apps/Player.app/Contents/MacOS/Player").as_deref(),
+            Some("/Users/me/old.apps/Player.app")
+        );
+    }
+
+    #[test]
+    fn an_app_is_listed_once_and_those_that_play_come_first() {
+        let process = |path: &str, is_playing| (PathBuf::from(path), is_playing);
+        let apps = list(
+            [
+                process("/Applications/zoom.us.app", false),
+                process("/Applications/Google Chrome.app", false),
+                process("/Applications/Яндекс Музыка.app", true),
+                // The second helper of Chrome is the one with the call in it, and the third is quiet again.
+                process("/Applications/Google Chrome.app", true),
+                process("/Applications/Google Chrome.app", false),
+                process("/Applications/google Earth.app", true),
+                process("/Applications/Telegram.app", false),
+            ]
+            .into_iter(),
+        );
+        let shown: Vec<(&str, bool)> = apps.iter().map(|app| (app.name.as_str(), app.is_playing)).collect();
+        assert_eq!(
+            shown,
+            [
+                ("Google Chrome", true),
+                ("google Earth", true),
+                ("Яндекс Музыка", true),
+                ("Telegram", false),
+                ("zoom.us", false)
+            ]
+        );
+        // What the settings remember is the path, which is the same after a restart of the app.
+        assert_eq!(apps[0].id, "/Applications/Google Chrome.app");
+        assert!(list(std::iter::empty()).is_empty());
     }
 }

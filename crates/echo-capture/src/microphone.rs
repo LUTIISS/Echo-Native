@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result, bail};
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{FromSample, SampleFormat, SizedSample};
 
-use crate::track::Sink;
+use crate::track::{Failure, Sink};
 use crate::{Opened, Stream};
 
 fn name(device: &cpal::Device) -> Option<String> {
@@ -74,16 +74,62 @@ where
     let stream = device.build_input_stream(
         config,
         move |data: &[T], _| sink.push(data.iter().map(|sample| f32::from_sample_(*sample)), channels),
-        move |error| {
-            // The computer was too busy for a few milliseconds. The stream goes on, and opening it again would cost
-            // much more. This may be the real-time thread, so there is no time for a word about it either.
-            if error.kind() == cpal::ErrorKind::Xrun {
-                return;
-            }
-            log::warn!("microphone: {error}");
-            failed.report();
-        },
+        move |error| on_error(&error, &failed),
         None,
     );
     stream.map_err(explain)
+}
+
+/// What a running stream has to say about itself.
+fn on_error(error: &cpal::Error, failed: &Failure) {
+    // The computer was too busy for a few milliseconds. The stream goes on, and opening it again would cost
+    // much more. This may be the real-time thread, so there is no time for a word about it either.
+    if error.kind() == cpal::ErrorKind::Xrun {
+        return;
+    }
+    log::warn!("microphone: {error}");
+    failed.report();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use cpal::ErrorKind;
+
+    use super::*;
+    use crate::track::{Shared, channel};
+
+    #[test]
+    fn a_microphone_that_is_not_allowed_is_told_apart_from_one_that_is_broken() {
+        // What macOS says, and what Windows says with a number that the library does not know.
+        let forbidden = [
+            cpal::Error::new(ErrorKind::PermissionDenied),
+            cpal::Error::with_message(ErrorKind::BackendError, "IAudioClient::Initialize failed: -2147024891"),
+        ];
+        for error in forbidden {
+            let explained = explain(error);
+            assert!(explained.is::<Denied>(), "{explained:#}");
+            assert_eq!(explained.to_string(), "the system does not allow Echo to use the microphone");
+        }
+        let unplugged = explain(cpal::Error::with_message(ErrorKind::DeviceNotAvailable, "the headset is gone"));
+        assert!(!unplugged.is::<Denied>());
+        assert_eq!(unplugged.to_string(), "the headset is gone", "the words of the system are kept");
+    }
+
+    #[test]
+    fn a_busy_moment_does_not_cost_the_stream_but_a_lost_device_does() {
+        let shared = Arc::new(Shared::default());
+        let (sink, _samples) = channel(shared.clone());
+        let failed = sink.failure();
+        // Opening the stream again takes a second, and that second would be missing in the recording.
+        on_error(&ErrorKind::Xrun.into(), &failed);
+        assert!(!shared.failed.load(Ordering::Relaxed));
+        for kind in [ErrorKind::DeviceNotAvailable, ErrorKind::StreamInvalidated, ErrorKind::BackendError] {
+            shared.failed.store(false, Ordering::Relaxed);
+            on_error(&kind.into(), &failed);
+            assert!(shared.failed.load(Ordering::Relaxed), "{kind:?} asks for a new stream");
+        }
+    }
 }

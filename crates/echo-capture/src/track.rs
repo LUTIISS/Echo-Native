@@ -271,6 +271,7 @@ impl TrackWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recorder::Heard;
 
     const RATE: u32 = 48_000;
 
@@ -337,5 +338,292 @@ mod tests {
         let too_much = 48_000 * BUFFER_SECONDS + 10;
         sink.push(vec![0.1; too_much].into_iter(), 1);
         assert_eq!(shared.lost.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn any_number_of_channels_becomes_one() {
+        let shared = Arc::new(Shared::default());
+        let (mut sink, mut samples) = channel(shared.clone());
+        let heard = |samples: &mut rtrb::Consumer<f32>| -> Vec<f32> {
+            samples.read_chunk(samples.slots()).unwrap().into_iter().collect()
+        };
+        // A sound card for surround sound, and a conference microphone with three capsules.
+        sink.push([0.6; 12].into_iter(), 6);
+        sink.push([0.3, 0.6, 0.9, -0.3, -0.6, -0.9].into_iter(), 3);
+        let mono = heard(&mut samples);
+        assert_eq!(mono.len(), 4);
+        for (sample, expected) in mono.iter().zip([0.6, 0.6, 0.6, -0.6]) {
+            assert!((sample - expected).abs() < 1e-6, "{mono:?}");
+        }
+        // A device that claims to have no channels at all has one.
+        sink.push([0.25, 0.5].into_iter(), 0);
+        assert_eq!(heard(&mut samples), [0.25, 0.5]);
+        // Half a frame at the end of a batch is no sample, and an empty batch is nothing.
+        sink.push([0.5, 0.5, 0.5, 0.5, 0.9].into_iter(), 2);
+        sink.push(std::iter::empty(), 2);
+        assert_eq!(heard(&mut samples), [0.5, 0.5]);
+        assert_eq!(shared.lost.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_full_buffer_loses_the_newest_sound_and_takes_sound_again_once_there_is_room() {
+        let shared = Arc::new(Shared::default());
+        let (mut sink, mut samples) = channel(shared.clone());
+        let room = 48_000 * BUFFER_SECONDS;
+        sink.push(vec![0.1; room - 100].into_iter(), 1);
+        // Stereo: 300 frames arrive, and there is room for 100.
+        sink.push(vec![0.2; 600].into_iter(), 2);
+        sink.push(vec![0.3; 50].into_iter(), 1);
+        assert_eq!(shared.lost.load(Ordering::Relaxed), 250);
+        assert_eq!(samples.slots(), room);
+        // The disk is back.
+        shared.forget(&mut samples);
+        assert_eq!((samples.slots(), shared.lost.load(Ordering::Relaxed)), (0, 0));
+        sink.push(vec![0.4; 10].into_iter(), 1);
+        assert_eq!(samples.slots(), 10);
+    }
+
+    #[test]
+    fn devices_that_are_far_off_stay_within_a_blink_at_every_rate() {
+        for rate in [8_000, 16_000, 44_100, 48_000, 96_000, 192_000] {
+            // Right on time: nothing is added and nothing is thrown away.
+            let mut timeline = Timeline { rate, written: 0 };
+            for step in 1..=6_000u64 {
+                assert_eq!(
+                    timeline.place(u64::from(rate) / 100, ms(step * 10)),
+                    Placement { silence_before: 0, skip: 0 }
+                );
+            }
+            assert_eq!(timeline.written, u64::from(rate) * 60, "{rate} Hz");
+
+            // A hundred times worse than any real device, in both directions, for ten minutes.
+            for error in [-0.03, 0.03] {
+                let mut timeline = Timeline { rate, written: 0 };
+                for step in 1..=60_000u64 {
+                    let batch = (f64::from(rate) / 100.0 * (1.0 + error)) as u64;
+                    let placement = timeline.place(batch, ms(step * 10));
+                    assert!(placement.skip <= batch);
+                    let ahead = timeline.written as f64 / f64::from(rate) - step as f64 / 100.0;
+                    assert!(ahead.abs() < 0.14, "{rate} Hz: {ahead} s apart after {step} batches");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_that_comes_much_too_early_is_dropped_and_no_more() {
+        let mut timeline = Timeline { rate: RATE, written: 0 };
+        // Half a second of sound a tenth of a second after the start: a stream that was opened twice.
+        assert_eq!(timeline.place(24_000, ms(100)), Placement { silence_before: 0, skip: 19_200 });
+        assert_eq!(timeline.written, 4800);
+        // A tenth of a second too early is within what batches may differ.
+        assert_eq!(timeline.place(4800, ms(100)), Placement { silence_before: 0, skip: 0 });
+        // More than a whole batch too early: all of it goes, and nothing is counted twice.
+        assert_eq!(timeline.place(9600, ms(100)), Placement { silence_before: 0, skip: 9600 });
+        assert_eq!(timeline.written, 9600);
+        // An empty batch changes nothing, however late it is.
+        assert_eq!(timeline.place(0, ms(250)), Placement { silence_before: 0, skip: 0 });
+        assert_eq!(timeline.place(0, ms(5000)), Placement { silence_before: 230_400, skip: 0 });
+        assert_eq!(timeline.written, 240_000);
+    }
+
+    #[test]
+    fn a_new_device_with_another_rate_keeps_length_and_pitch() {
+        let tone = |rate: u32| -> Vec<f32> {
+            (0..rate as usize).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin()).collect()
+        };
+        // A headset takes over from the built-in microphone, and the other way round.
+        for (from, to) in [(8_000, 48_000), (16_000, 48_000), (44_100, 48_000), (48_000, 44_100), (96_000, 48_000)] {
+            let mut resampler = Resampler::new(from, to);
+            let (mut output, mut part) = (Vec::new(), Vec::new());
+            let input = tone(from);
+            // In pieces of odd sizes, with one of a single sample and one of none.
+            for (index, batch) in input.chunks(441).enumerate() {
+                let (first, rest) = batch.split_at(usize::from(index % 2 == 0));
+                for piece in [first, &[], rest] {
+                    resampler.run(piece, &mut part);
+                    output.extend_from_slice(&part);
+                }
+            }
+            assert!(output.len().abs_diff(to as usize) <= 2, "{from} to {to}: {} samples", output.len());
+            let crossings = output.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+            assert!(crossings.abs_diff(440) <= 1, "{from} to {to}: {crossings} Hz");
+            assert!(output.iter().all(|sample| sample.abs() <= 1.0), "{from} to {to}: nothing gets louder");
+        }
+    }
+
+    fn read(path: &Path) -> (hound::WavSpec, Vec<i16>) {
+        let mut reader = hound::WavReader::open(path).unwrap();
+        (reader.spec(), reader.samples::<i16>().map(Result::unwrap).collect())
+    }
+
+    /// A track without a device, a thread or a clock: the test says what arrives and what time it is.
+    struct Bench {
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+        sink: Sink,
+        samples: rtrb::Consumer<f32>,
+        shared: Arc<Shared>,
+        writer: TrackWriter,
+    }
+
+    impl Bench {
+        fn new(rate: u32, listener: Option<Listener>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            // Russian letters and a space, as in the names that calls get.
+            let path = dir.path().join("Созвон 23 декабря.wav");
+            let shared = Arc::new(Shared::default());
+            let (sink, samples) = channel(shared.clone());
+            let listener = listener.map(|listener| (Side::Call, listener));
+            let writer = TrackWriter::create(&path, rate, shared.clone(), listener).unwrap();
+            Self { _dir: dir, path, sink, samples, shared, writer }
+        }
+
+        /// A batch arrives and is written at once.
+        fn arrive(&mut self, batch: &[f32], now: Duration) {
+            self.sink.push(batch.iter().copied(), 1);
+            self.writer.drain(&mut self.samples, now).unwrap();
+        }
+
+        fn finish(self, now: Duration) -> (hound::WavSpec, Vec<i16>) {
+            self.writer.finish(now).unwrap();
+            read(&self.path)
+        }
+    }
+
+    fn tone(rate: u32, samples: usize) -> Vec<f32> {
+        (0..samples).map(|i| 0.5 * (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin()).collect()
+    }
+
+    #[test]
+    fn a_call_of_no_length_and_one_in_which_nothing_was_heard_are_whole_files() {
+        let (spec, samples) = Bench::new(48_000, None).finish(Duration::ZERO);
+        assert_eq!((spec.channels, spec.sample_rate, spec.bits_per_sample, samples.len()), (1, 48_000, 16, 0));
+
+        // A muted app, or a permission that is missing: not a single sample for ten seconds.
+        let mut bench = Bench::new(44_100, None);
+        for tick in 1..=250 {
+            bench.writer.drain(&mut bench.samples, ms(tick * 40)).unwrap();
+        }
+        let status = (bench.shared.level(), bench.shared.heard.load(Ordering::Relaxed));
+        assert_eq!(status, (0.0, false));
+        assert_eq!(bench.shared.received.load(Ordering::Relaxed), 0);
+        let (spec, samples) = bench.finish(ms(10_000));
+        assert_eq!((spec.sample_rate, samples.len()), (44_100, 441_000));
+        assert!(samples.iter().all(|sample| *sample == 0));
+    }
+
+    #[test]
+    fn the_file_has_the_rate_of_its_device_and_the_sound_as_it_came() {
+        for rate in [8_000u32, 16_000, 22_050, 44_100, 48_000, 96_000, 192_000] {
+            let mut bench = Bench::new(rate, None);
+            let sound = tone(rate, rate as usize * 2);
+            // Two seconds, in the pieces of ten milliseconds in which a sound card hands them over.
+            for (index, batch) in sound.chunks(rate as usize / 100).enumerate() {
+                bench.arrive(batch, ms(index as u64 * 10 + 10));
+            }
+            assert_eq!(bench.shared.received.load(Ordering::Relaxed), u64::from(rate) * 2);
+            let (spec, samples) = bench.finish(ms(2000));
+            assert_eq!((spec.channels, spec.sample_rate, spec.bits_per_sample), (1, rate, 16), "{rate} Hz");
+            let expected: Vec<i16> = sound.iter().map(|sample| (sample * f32::from(i16::MAX)) as i16).collect();
+            assert!(samples == expected, "{rate} Hz: every sample is where it was heard");
+        }
+    }
+
+    #[test]
+    fn sound_that_is_too_loud_is_clipped_and_what_is_no_number_is_silence() {
+        let mut bench = Bench::new(48_000, None);
+        let odd = [2.0, -2.0, 1.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, -0.0];
+        bench.arrive(&odd, ms(1));
+        assert_eq!(bench.shared.level(), 1.0, "the needle does not leave the scale");
+        let (_, samples) = bench.finish(ms(1));
+        // Turning over to the other end of the scale would be a loud crack.
+        assert_eq!(samples[..odd.len()], [i16::MAX, -i16::MAX, i16::MAX, -i16::MAX, 0, i16::MAX, -i16::MAX, 16_383, 0]);
+    }
+
+    #[test]
+    fn the_needle_jumps_up_and_falls_slowly_and_only_real_sound_counts_as_heard() {
+        let mut bench = Bench::new(48_000, None);
+        let heard = |bench: &Bench| bench.shared.heard.load(Ordering::Relaxed);
+        // Zeros, and the noise floor of a sound card that plays nothing.
+        bench.arrive(&[0.0; 480], ms(10));
+        bench.arrive(&[0.0001; 480], ms(20));
+        assert!(!heard(&bench), "no permission and a muted app look like this");
+        assert_eq!(bench.shared.received.load(Ordering::Relaxed), 960, "but samples do arrive");
+        bench.arrive(&[0.001; 480], ms(30));
+        assert!(heard(&bench));
+
+        bench.arrive(&[0.8; 480], ms(40));
+        assert_eq!(bench.shared.level(), 0.8);
+        bench.arrive(&[0.1; 480], ms(50));
+        assert!((bench.shared.level() - 0.6).abs() < 1e-6, "a quiet moment after a loud one");
+        // Nothing arrives any more.
+        let mut last = bench.shared.level();
+        for tick in 0..40 {
+            bench.writer.drain(&mut bench.samples, ms(60 + tick * 40)).unwrap();
+            assert!(bench.shared.level() < last);
+            last = bench.shared.level();
+        }
+        assert!(last < 0.001, "after a second and a half the needle is at rest");
+        assert!(heard(&bench), "what was heard once stays heard");
+    }
+
+    /// The live text gets its sound from here, and its times have to be the times of the file.
+    #[test]
+    fn whoever_listens_hears_what_is_in_the_file_at_the_place_where_it_is() {
+        type Pieces = Arc<std::sync::Mutex<Vec<(f64, u32, Vec<f32>)>>>;
+        let pieces = Pieces::default();
+        let listener: Listener = Arc::new({
+            let pieces = pieces.clone();
+            move |heard: Heard| {
+                assert_eq!(heard.side, Side::Call);
+                pieces.lock().unwrap().push((heard.start, heard.rate, heard.samples.to_vec()));
+            }
+        });
+        let mut bench = Bench::new(48_000, Some(listener));
+        let sound = tone(48_000, 48_000);
+        bench.arrive(&sound[..4800], ms(100));
+        // The app is quiet for two seconds and sends nothing, not even silence.
+        bench.arrive(&sound[4800..9600], ms(2200));
+        // Then half a second arrives at once that should have taken half a second: only its end is on time.
+        bench.arrive(&sound[9600..33_600], ms(2300));
+        // The device is replaced by one with half the rate. The file keeps its own.
+        bench.writer.set_input_rate(24_000);
+        bench.arrive(&tone(24_000, 2400), ms(2400));
+        bench.writer.drain(&mut bench.samples, ms(2440)).unwrap();
+        let (_, samples) = bench.finish(ms(3000));
+        assert_eq!(samples.len(), 144_000);
+
+        let pieces = pieces.lock().unwrap();
+        let starts: Vec<f64> = pieces.iter().map(|(start, ..)| *start).collect();
+        assert_eq!(starts, [0.0, 2.1, 2.2, 2.3], "a piece with nothing in it is not sent");
+        let mut heard = vec![0i16; samples.len()];
+        for (start, rate, piece) in pieces.iter() {
+            assert_eq!(*rate, 48_000, "always the rate of the file");
+            let at = (start * 48_000.0).round() as usize;
+            for (offset, sample) in piece.iter().enumerate() {
+                heard[at + offset] = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+            }
+        }
+        assert!(heard == samples, "the same sound at the same place, and silence everywhere else");
+        assert_eq!(pieces.iter().map(|(.., piece)| piece.len()).collect::<Vec<_>>(), [4800, 4800, 4800, 4800]);
+    }
+
+    #[test]
+    fn after_the_disk_was_too_slow_the_track_is_as_long_as_the_call_again() {
+        let mut bench = Bench::new(48_000, None);
+        // Five seconds arrive while the disk does not take anything. Four of them fit into the buffer.
+        for _ in 0..500 {
+            bench.sink.push([0.5; 480].into_iter(), 1);
+        }
+        assert_eq!(bench.shared.lost.load(Ordering::Relaxed), 48_000);
+        bench.writer.drain(&mut bench.samples, ms(5000)).unwrap();
+        for tick in 1..=100 {
+            bench.arrive(&[0.5; 480], ms(5000 + tick * 10));
+        }
+        let (_, samples) = bench.finish(ms(6000));
+        assert_eq!(samples.len(), 288_000);
+        let silent = samples.iter().filter(|sample| **sample == 0).count();
+        assert_eq!(silent, 48_000, "a second is missing, and it is silence instead of a jump in time");
     }
 }
