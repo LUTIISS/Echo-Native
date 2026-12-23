@@ -18,8 +18,11 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
+# Already there through other crates. Here it puts names from the Finder together again: see `text::composed`.
+unicode-normalization = "0.1"
 uuid.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
+echo-stand-in.workspace = true
 tempfile.workspace = true

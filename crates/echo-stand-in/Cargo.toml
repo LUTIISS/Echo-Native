@@ -1,0 +1,22 @@
+[package]
+name = "echo-stand-in"
+description = "Programs that speak like ffmpeg, Whisper and the programs of the subscriptions, for tests on any system"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+# For rustfmt, clippy and the editor only. Tests use the copy that `build.rs` makes: Cargo builds the programs of a
+# package for that package's own tests, and these are needed by every other one.
+[[bin]]
+name = "echo-stand-in"
+path = "src/main.rs"
+test = false
+doc = false
+
+[dev-dependencies]
+tempfile.workspace = true

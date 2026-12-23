@@ -1204,6 +1204,7 @@ dependencies = [
  "echo-ai",
  "echo-capture",
  "echo-core",
+ "echo-stand-in",
  "eframe",
  "egui",
  "egui-phosphor",
@@ -1229,6 +1230,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "echo-core",
+ "echo-stand-in",
  "keyring",
  "log",
  "serde",
@@ -1264,6 +1266,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "calamine",
+ "echo-stand-in",
  "jiff",
  "log",
  "pdf-extract",
@@ -1274,8 +1277,16 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+ "unicode-normalization",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "echo-stand-in"
+version = "0.2.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

@@ -13,6 +13,7 @@ publish = false
 echo-ai = { path = "crates/echo-ai" }
 echo-core = { path = "crates/echo-core" }
 echo-capture = { path = "crates/echo-capture" }
+echo-stand-in = { path = "crates/echo-stand-in" }
 
 anyhow = "1"
 thiserror = "2"
