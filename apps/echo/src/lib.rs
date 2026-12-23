@@ -5,6 +5,7 @@ mod ai_settings;
 pub mod app;
 mod call_screen;
 mod drop_zone;
+pub mod export;
 mod find;
 mod hotkey;
 pub mod i18n;

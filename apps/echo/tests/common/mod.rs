@@ -149,6 +149,8 @@ impl Screen {
                 })
                 .to_vec();
             app.sources.microphones = vec!["MacBook Pro Microphone".into()];
+            // No test opens the save dialog of the system. Here the user backs out of it, until `save_into` answers.
+            app.save_dialog = Box::new(|_, _| None);
             app
         });
         let mut screen = Self { harness, _library: library };
@@ -231,6 +233,20 @@ impl Screen {
     pub fn type_text(&mut self, text: &str) {
         self.harness.event(egui::Event::Text(text.into()));
         self.settle();
+    }
+
+    /// Answers the save dialog from now on: into this folder, under the name that Echo suggests.
+    pub fn save_into(&mut self, folder: &Path) {
+        let folder = folder.to_owned();
+        self.app().save_dialog = Box::new(move |name, _| Some(folder.join(name)));
+    }
+
+    /// Chooses a kind of file in the menu of "Export", and waits until that file is written or is known not to be.
+    /// The menu comes last on the screen, so its "Текст" is not taken for the tab of that name.
+    pub fn export(&mut self, kind: &str) {
+        self.click("Экспорт");
+        self.click_last(kind);
+        self.wait("the file", |app| !app.is_exporting());
     }
 
     /// Looks for words in the open recording: the key that every program has for it, and then the words.

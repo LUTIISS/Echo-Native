@@ -174,6 +174,8 @@ pub struct Button<'a> {
     icon: Option<&'a str>,
     /// The icon's own color. By default it matches the text.
     icon_color: Option<Color32>,
+    /// A small arrow after the label, and whether it has given way to a sign that turns.
+    arrow: Option<(&'a str, bool)>,
     kind: ButtonKind,
     height: f32,
     size: f32,
@@ -185,7 +187,8 @@ pub struct Button<'a> {
 impl<'a> Button<'a> {
     pub fn new(label: &'a str, kind: ButtonKind) -> Self {
         let (height, size, padding) = (30.0, 14.0, 14.0);
-        Self { label, icon: None, icon_color: None, kind, height, size, padding, enabled: true, on_card: false }
+        let (icon, icon_color, arrow) = (None, None, None);
+        Self { label, icon, icon_color, arrow, kind, height, size, padding, enabled: true, on_card: false }
     }
 
     /// For a button on a card. A card is as dark as a raised surface, so the usual outline disappears on it.
@@ -196,6 +199,13 @@ impl<'a> Button<'a> {
 
     pub fn icon(mut self, glyph: &'a str) -> Self {
         self.icon = Some(glyph);
+        self
+    }
+
+    /// For a button that opens a menu: a small arrow after the label, pointing to where the menu appears. While
+    /// what was chosen there is `working`, a sign turns in the place of the arrow.
+    pub fn opens(mut self, arrow: &'a str, working: bool) -> Self {
+        self.arrow = Some((arrow, working));
         self
     }
 
@@ -237,10 +247,17 @@ impl<'a> Button<'a> {
     }
 
     const ICON_GAP: f32 = 6.0;
+    const ARROW: f32 = 12.0;
+
+    /// How much room the arrow takes after the label.
+    fn after(&self) -> f32 {
+        if self.arrow.is_some() { Self::ICON_GAP + Self::ARROW } else { 0.0 }
+    }
 
     fn width(&self, ui: &Ui) -> f32 {
         let text = line(ui, self.label, font(self.size, self.weight()), Color32::WHITE, f32::INFINITY).size().x;
-        text + self.padding * 2.0 + if self.icon.is_some() { self.size + 2.0 + Self::ICON_GAP } else { 0.0 }
+        let before = if self.icon.is_some() { self.size + 2.0 + Self::ICON_GAP } else { 0.0 };
+        text + self.padding * 2.0 + before + self.after()
     }
 
     /// Takes the space it needs in the current layout.
@@ -289,17 +306,26 @@ impl<'a> Button<'a> {
         }
         let shrunk = rect.shrink2(rect.size() * 0.015 * state.press);
         painter.rect(shrunk, radius::MD, fill, Stroke::new(1.0, border), StrokeKind::Inside);
-        let galley = line(ui, self.label, font(self.size, self.weight()), text, rect.width() - self.padding);
+        let after = self.after();
+        let galley = line(ui, self.label, font(self.size, self.weight()), text, rect.width() - self.padding - after);
         let icon_size = self.size + 2.0;
         let before = if self.icon.is_some() { icon_size + Self::ICON_GAP } else { 0.0 };
-        let left = rect.center().x - (galley.size().x + before) / 2.0;
+        let left = rect.center().x - (galley.size().x + before + after) / 2.0;
         if let Some(glyph) = self.icon {
             let center = pos2(left + icon_size / 2.0, rect.center().y);
             // A colored icon is a solid sign, the others are line drawings.
             let style = if self.icon_color.is_some() { IconStyle::Fill } else { IconStyle::Bold };
             icon(&painter, center, glyph, icon_size * state.icon_scale(), style, self.icon_color.unwrap_or(text));
         }
-        paint(&painter, galley, Align2::LEFT_CENTER, pos2(left + before, rect.center().y));
+        let label = paint(&painter, galley, Align2::LEFT_CENTER, pos2(left + before, rect.center().y));
+        if let Some((glyph, working)) = self.arrow {
+            let center = pos2(label.right() + after - Self::ARROW / 2.0, rect.center().y);
+            if working {
+                spinner(ui, center, Self::ARROW + 2.0, text);
+            } else {
+                icon(&painter, center, glyph, Self::ARROW, IconStyle::Bold, text);
+            }
+        }
         response.widget_info(|| WidgetInfo::labeled(Role::Button, self.enabled, self.label));
         if response.has_focus() {
             painter.rect_stroke(rect.expand(2.0), radius::LG, Stroke::new(2.0, palette.secondary), StrokeKind::Middle);
@@ -658,6 +684,11 @@ pub fn dropdown(response: &Response, width: f32, content: impl FnOnce(&mut Ui)) 
     popup(egui::Popup::menu(response).align(egui::RectAlign::BOTTOM_END).gap(4.0), width, content);
 }
 
+/// The menu that opens above a button, for one at the lower edge of the window. Both begin at the same left edge.
+pub fn menu_above(response: &Response, width: f32, content: impl FnOnce(&mut Ui)) {
+    popup(egui::Popup::menu(response).align(egui::RectAlign::TOP_START).gap(6.0), width, content);
+}
+
 pub fn menu_title(ui: &mut Ui, text: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     let galley = spaced_line(ui, text, font(10.0, Weight::Bold), colors(ui).secondary, rect.width() - 20.0, 0.5);
@@ -668,6 +699,9 @@ pub struct MenuItem<'a> {
     pub label: &'a str,
     pub icon: Option<(&'a str, Color32)>,
     pub trailing: Option<&'a str>,
+    /// A quiet word at the right end, in the font of one width: the ending of a file. It stands where `trailing`
+    /// would, so an item has one of the two.
+    pub note: Option<&'a str>,
     pub indent: f32,
     pub selected: bool,
     pub destructive: bool,
@@ -675,7 +709,7 @@ pub struct MenuItem<'a> {
 
 impl<'a> MenuItem<'a> {
     pub fn new(label: &'a str) -> Self {
-        Self { label, icon: None, trailing: None, indent: 0.0, selected: false, destructive: false }
+        Self { label, icon: None, trailing: None, note: None, indent: 0.0, selected: false, destructive: false }
     }
 
     pub fn show(self, ui: &mut Ui) -> bool {
@@ -693,7 +727,15 @@ impl<'a> MenuItem<'a> {
         }
         let color = if self.destructive { palette.destructive_text } else { palette.foreground };
         let weight = if self.selected { Weight::Semibold } else { Weight::Regular };
-        let text = line(ui, self.label, font(13.0, weight), color, rect.right() - left - 26.0);
+        let mut right = rect.right() - 26.0;
+        if let Some(note) = self.note {
+            let at = pos2(rect.right() - 10.0, rect.center().y);
+            let word = line(ui, note, mono(12.0, Weight::Regular), palette.secondary, rect.width() / 2.0);
+            right = paint(ui.painter(), word, Align2::RIGHT_CENTER, at).left() - 10.0;
+            // A painted word is silent. Whoever listens to the screen hears it after the name of the item.
+            ui.ctx().accesskit_node_builder(response.id, |node| node.set_description(note));
+        }
+        let text = line(ui, self.label, font(13.0, weight), color, right - left);
         paint(ui.painter(), text, Align2::LEFT_CENTER, pos2(left, rect.center().y));
         if let Some(glyph) = self.trailing {
             let at = pos2(rect.right() - 14.0, rect.center().y);
@@ -705,7 +747,9 @@ impl<'a> MenuItem<'a> {
 
 pub fn menu_divider(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
-    ui.painter().hline(rect.shrink2(vec2(8.0, 0.0)).x_range(), rect.center().y, Stroke::new(1.0, colors(ui).border));
+    // A menu is as dark as a card, where the usual border cannot be seen.
+    let line = Stroke::new(1.0, colors(ui).card_divider);
+    ui.painter().hline(rect.shrink2(vec2(8.0, 0.0)).x_range(), rect.center().y, line);
 }
 
 /// A question that must be answered. `Some(true)` confirms, `Some(false)` backs out.

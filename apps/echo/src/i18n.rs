@@ -152,7 +152,7 @@ strings! {
     drop_title, drop_subtitle, files_not_supported, files_skipped, unsupported_format,
     waiting_in_queue, preparing, queued_status, transcribing, queued_hint, transcribing_hint, remaining,
     processed_in, speed, characters,
-    media_not_available, audio_error, copy, copied, export_txt, mute, unmute, try_again, failed_hint, choose_another_file,
+    media_not_available, audio_error, copy, copied, mute, unmute, try_again, failed_hint, choose_another_file,
     settings_title, general_section, storage_section, system_section, about_section,
     interface_language, transcription_language, transcripts_and_media, reveal_in_file_manager, change, storage_used,
     acceleration_mode, acceleration_gpu, acceleration_cpu, third_party_software, version,
@@ -189,9 +189,11 @@ strings! {
     words_count,
     tab_text, tab_summary, tab_questions, summary_title, summary_hint, make_summary, writing_summary, reading_part,
     write_again, ask_about_recording, questions_title, questions_hint, suggest_tasks, suggest_open, suggest_letter,
-    hint_at, refining_text, export, project_menu, project_about, project_about_hint, documents, documents_hint,
+    hint_at, refining_text, project_menu, project_about, project_about_hint, documents, documents_hint,
     add_files, add_folder, remove_document, reading_documents, documents_read, documents_unread, done,
     menu_hide, menu_hide_others, menu_show_all, menu_quit, menu_window, menu_minimize,
+    // What a recording can be saved as, and what is said when the file is there or is not.
+    export, export_text, export_timed, export_subtitles, export_summary, export_saved, export_failed,
 }
 
 /// Spoken languages offered for transcription, by Whisper's codes.

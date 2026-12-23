@@ -24,6 +24,7 @@ use echo_core::{Entry, Library, Metadata, Note, Recording, Segment, Summary};
 use egui::{Context, Rect, Sense, Ui, Vec2, ViewportCommand, pos2, vec2};
 
 use crate::ai::{self, Ai, Purpose};
+use crate::export::{self, Format};
 use crate::hotkey::Hotkey;
 use crate::i18n::{Language, Strings, fill};
 use crate::project_window::ProjectWindow;
@@ -136,9 +137,9 @@ pub enum Action {
     },
     RenameFolder(String, String),
     Copy(String),
-    ExportText(String),
+    /// Saves a recording as a file of this kind, wherever the user says.
+    Export(String, Format),
     Reveal(PathBuf),
-    ExportSummary(String),
     StartRecording,
     StopRecording,
     /// A small window above the others, for the time of a call.
@@ -172,6 +173,9 @@ pub enum Action {
     OpenLibrary,
 }
 
+/// Asks where a file of some kind shall be saved, and suggests a name for it. `None` if the user backs out.
+pub type SaveDialog = Box<dyn Fn(&str, Format) -> Option<PathBuf>>;
+
 pub struct EchoApp {
     pub settings: Settings,
     settings_path: Option<PathBuf>,
@@ -200,6 +204,12 @@ pub struct EchoApp {
     pub call: Option<Call>,
     /// Opens the devices of a call. Tests put made-up sound in their place.
     pub recorder: fn(Config) -> anyhow::Result<Recorder>,
+    /// Asks where a file shall go, with a name to begin with. Tests answer in the place of the system's dialog.
+    pub save_dialog: SaveDialog,
+    /// Makes a file and writes it, on a thread of its own. Tests put a slow disk in its place.
+    pub exporter: fn(&export::Job) -> anyhow::Result<()>,
+    /// The files that are being written, by their names.
+    exports: Vec<(String, Receiver<anyhow::Result<()>>)>,
     /// Levels and time of the running call, refreshed every frame.
     pub live: Option<Live>,
     /// The text and the hints of the running call, if they are wanted.
@@ -276,6 +286,9 @@ impl EchoApp {
             queue: Queue::new(move || repaint.request_repaint()),
             call: None,
             recorder: Recorder::start,
+            save_dialog: Box::new(export::ask_where),
+            exporter: export::save,
+            exports: Vec::new(),
             live: None,
             talk: None,
             live_rows: Rows::default(),
@@ -311,6 +324,11 @@ impl EchoApp {
     /// The library is still working on something. For tests, which have to wait for it.
     pub fn is_busy(&self) -> bool {
         self.store.is_busy()
+    }
+
+    /// A file is being written, or nobody has been told yet how that ended.
+    pub fn is_exporting(&self) -> bool {
+        !self.exports.is_empty()
     }
 
     pub fn t(&self) -> &'static Strings {
@@ -350,6 +368,7 @@ impl EchoApp {
         }
         self.receive_news(ctx);
         self.receive_events();
+        self.follow_exports(ctx);
         self.follow_download(ctx);
         self.sound_check.update();
         self.follow_call(ctx);
@@ -626,8 +645,7 @@ impl EchoApp {
                     ctx.copy_text(text::plain(&entry.segments, Some(self.speaker_names())));
                 }
             }
-            Action::ExportText(id) => self.export(ctx, &id),
-            Action::ExportSummary(id) => self.export_summary(ctx, &id),
+            Action::Export(id, format) => self.export(ctx, &id, format),
             Action::Reveal(path) => reveal(&path),
             Action::StartRecording => self.start_call(ctx),
             Action::StopRecording => {
@@ -827,19 +845,46 @@ impl EchoApp {
         self.counting = Some(receiver);
     }
 
-    fn export(&mut self, ctx: &Context, id: &str) {
-        let Some(entry) = self.entry(id) else { return };
-        let names = Some(self.speaker_names());
-        let dialog = rfd::FileDialog::new()
-            .set_file_name(format!("{}_transcript.txt", entry.base_name()))
-            .add_filter("TXT", &["txt"])
-            .add_filter("SRT", &["srt"]);
-        let Some(path) = dialog.save_file() else { return };
-        let is_srt = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("srt"));
-        let content =
-            if is_srt { text::srt(&entry.segments, names) } else { text::timestamped(&entry.segments, names) };
-        let result = std::fs::write(&path, content).map_err(anyhow::Error::from);
-        self.report(ctx, result);
+    /// Asks where the file shall go, and has it written while the window goes on.
+    fn export(&mut self, ctx: &Context, id: &str, format: Format) {
+        let Some(entry) = self.entry(id).cloned() else { return };
+        if format == Format::Summary && entry.summary.is_none() {
+            return;
+        }
+        let Some(path) = (self.save_dialog)(&format.file_name(&entry), format) else { return };
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let job = export::Job { entry, format, path, language: self.language };
+        let (save, wake) = (self.exporter, waker(ctx));
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(save(&job));
+            wake();
+        });
+        self.exports.push((name, receiver));
+    }
+
+    /// Says of every file that is finished that it is there, or why it is not.
+    fn follow_exports(&mut self, ctx: &Context) {
+        let t = self.t();
+        let mut said = Vec::new();
+        self.exports.retain(|(name, result)| {
+            let result = match result.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Ok(result) => result,
+                Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("the thread that wrote the file has ended")),
+            };
+            said.push(match result {
+                Ok(()) => fill(&t.export_saved, &[("name", name)]),
+                Err(error) => {
+                    log::error!("{name} was not saved: {error:#}");
+                    fill(&t.export_failed, &[("name", name), ("error", &format!("{error:#}"))])
+                }
+            });
+            false
+        });
+        if !said.is_empty() {
+            self.notify(ctx, said.join("\n"));
+        }
     }
 
     fn follow_download(&mut self, ctx: &Context) {
@@ -1358,17 +1403,6 @@ impl EchoApp {
         }
         study.ask(question, material, connection, waker(ctx));
     }
-
-    fn export_summary(&mut self, ctx: &Context, id: &str) {
-        let Some(entry) = self.entry(id) else { return };
-        let Some(summary) = &entry.summary else { return };
-        let dialog = rfd::FileDialog::new()
-            .set_file_name(format!("{}_summary.md", entry.base_name()))
-            .add_filter("Markdown", &["md"]);
-        let Some(path) = dialog.save_file() else { return };
-        let result = std::fs::write(&path, &summary.text).map_err(anyhow::Error::from);
-        self.report(ctx, result);
-    }
 }
 
 /// The icon of the window, for the systems that take it from the running program.
@@ -1424,6 +1458,8 @@ impl eframe::App for EchoApp {
     /// The last moment, whatever has ended Echo: its window, the Dock, or a computer that is being shut down.
     fn on_exit(&mut self) {
         const PATIENCE: Duration = Duration::from_secs(1);
+        /// For all files together. A PDF of a long call takes less than a second, a disk on a network a little more.
+        const EXPORT_PATIENCE: Duration = Duration::from_secs(3);
         // curl is stopped. What has arrived stays, and the next download goes on from there.
         self.download = None;
         for session in &self.sessions {
@@ -1438,6 +1474,11 @@ impl eframe::App for EchoApp {
         let start = Instant::now();
         while self.queue.is_busy() && start.elapsed() < PATIENCE {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        // A file that is being written is finished first: the user has asked for it, and it takes a moment.
+        let start = Instant::now();
+        for (_, written) in self.exports.drain(..) {
+            let _ = written.recv_timeout(EXPORT_PATIENCE.saturating_sub(start.elapsed()));
         }
     }
 

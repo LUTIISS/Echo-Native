@@ -9,15 +9,22 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 calamine = "0.40"
+# Already there through other crates, like `ttf-parser` below. Here they pack a PDF and measure its text: see
+# `export::pdf`.
+flate2 = "1"
 jiff.workspace = true
 log.workspace = true
 pdf-extract = "0.12"
+pdf-writer = "0.16"
 quick-xml = "0.43"
 rust-stemmers = "1.2"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
+# Without the part for variable fonts: it would bring a second copy of the libraries that read fonts for the window.
+subsetter = { version = "0.2", default-features = false }
 thiserror.workspace = true
+ttf-parser = "0.25"
 # Already there through other crates. Here it puts names from the Finder together again: see `text::composed`.
 unicode-normalization = "0.1"
 uuid.workspace = true

@@ -41,6 +41,13 @@ fn every_screen_in_both_themes() {
         screen.press(egui::Key::Enter);
         assert!(screen.has("2 из 4"));
         screen.save(&format!("transcript-find-{theme}"));
+        // The menu of the kinds of file, with the pointer on one of them.
+        screen.click("Экспорт");
+        screen.harness.get_by_label("Word").hover();
+        screen.settle();
+        screen.save(&format!("transcript-export-{theme}"));
+        screen.press(egui::Key::Escape);
+        assert!(!screen.has("Word"), "the menu is closed again");
         screen.act(Action::Show(View::Record));
         screen.save(&format!("record-{theme}"));
         screen.app().live = Some(talking(754));
@@ -170,6 +177,12 @@ fn a_recording_can_be_summed_up_and_questioned() {
         screen.click("Итоги");
         assert_eq!(screen.app().tab, Tab::Summary);
         screen.save(&format!("summary-{theme}"));
+        // Here the menu of the kinds of file begins with the summary alone.
+        screen.click("Экспорт");
+        screen.harness.get_by_label("Только итоги").hover();
+        screen.settle();
+        screen.save(&format!("summary-export-{theme}"));
+        screen.press(egui::Key::Escape);
         // Checking a task changes the text of the summary, here and on disk.
         // The box comes after the text that names it.
         screen.harness.get_all_by_label_contains("Поправить два оттенка").last().unwrap().click();

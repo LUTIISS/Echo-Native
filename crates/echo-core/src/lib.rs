@@ -4,6 +4,7 @@
 
 pub mod documents;
 pub mod download;
+pub mod export;
 pub mod library;
 pub mod live;
 pub mod model;

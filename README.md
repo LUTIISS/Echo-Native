@@ -1,6 +1,6 @@
 # Echo
 
-Records calls, writes them down while they go on, and lets a language model of your choice give hints and sum them up. Also turns any audio or video file into text. The sound never leaves your computer. A native rewrite of the Electron app in Rust: one codebase for macOS and Windows, with the same interface.
+Records calls, writes them down while they go on, and lets a language model of your choice give hints and sum them up. Also turns any audio or video file into text. A recording can be saved as text, subtitles, Markdown, Word or PDF. The sound never leaves your computer. A native rewrite of the Electron app in Rust: one codebase for macOS and Windows, with the same interface.
 
 ## Install
 
@@ -58,7 +58,7 @@ To release, raise the version in `Cargo.toml`, run `bundle.sh` and attach the Ma
 | `crates/echo-ai` | Conversations with language models: one file per way to connect, `prompts.rs` with everything they are told, `assistant.rs` for a conversation that goes on during a call. |
 | `crates/echo-capture` | Two-track recording: the microphone and the sound of an app or the whole system. `macos.rs` and `windows.rs` do the same job in different ways. |
 | `helpers/whisper-live` | A small program that writes a call down while it goes on. Its build also makes whisper-cli, with what that needs on Windows. |
-| `apps/echo` | The window. `theme.rs` has the design tokens, `widgets.rs` the UI kit, one file per screen. `talk.rs` holds a running call together. |
+| `apps/echo` | The window. `theme.rs` has the design tokens, `widgets.rs` the UI kit, one file per screen. `talk.rs` holds a running call together, `export.rs` knows the kinds of file a recording is saved as. |
 | `assets/i18n` | Texts in four languages, with the keys of the Electron app. |
 | `fixtures` | A made-up library for tests and pictures. |
 
@@ -69,6 +69,7 @@ cargo test                                   # fast: no devices, models, account
 cargo test -- --include-ignored              # also plays, runs Whisper and asks the real Claude Code
 cargo test -p echo-core --test paths -- --ignored    # the programs from tools.sh, in a folder with Russian letters
 ECHO_SCREENS=out cargo test -p echo --test screens   # saves every screen as a picture
+ECHO_EXPORTS=out cargo test -p echo-core --test export   # saves a made-up call as Markdown, Word and PDF
 dist/Echo.app/Contents/MacOS/echo --check-sound      # does the sound of the system arrive? records nothing for good
 ```
 
@@ -79,8 +80,8 @@ The fast tests run the same way on a Mac and on Windows, and they keep to their 
 | `apps/echo/tests/journeys.rs` | A whole call and a whole file, from the first click to the library, with every part in its place |
 | `apps/echo/tests/screens.rs` | Every screen in both themes and four languages, as pictures |
 | `apps/echo/tests/first_run.rs` | A new computer: the three first steps, the download of the model and what a failed one says |
-| `apps/echo/tests/{files,call,list,reading,settings}.rs` | One area each, by clicking: what is taken and refused, questions before anything is lost, the small window, picking and moving, restarts |
-| `crates/echo-core/tests` | The library on disk, the queue, interrupted calls, any path |
+| `apps/echo/tests/{files,call,list,reading,settings}.rs` | One area each, by clicking: what is taken and refused, questions before anything is lost, the small window, picking and moving, restarts, every kind of file that a recording is saved as |
+| `crates/echo-core/tests` | The library on disk, the queue, interrupted calls, any path, and the documents for export, read back by Echo's own reader |
 | `crates/echo-ai/tests` | Every service and every program of a subscription, against local stand-ins |
 | `crates/echo-capture` | Tracks, clocks and devices that disappear, with made-up sound |
 
@@ -100,6 +101,9 @@ The fast tests run the same way on a Mac and on Windows, and they keep to their 
 - **Subscriptions through their own programs.** Echo starts the official program as it is, only without tools, and never touches its sign-in. One process carries the whole conversation, so nothing has to start before a hint.
 - **Hints use the best model with little effort.** Its first word comes after two thirds of a second, so there is little to gain from a smaller one.
 - **A model gets no hands.** A transcript holds the words of other people, so nothing they say may turn into an action.
+- **Exported documents are written by hand.** Markdown, Word and PDF leave `echo-core` as text or bytes, so any interface can offer them. The words around the recording come with the request: the window passes the names of the speakers, the headings, the date and the length in its own language. A PDF is put together with `pdf-writer` and `subsetter` and holds only the letters it uses. They come from static cuts of Inter, because a PDF cannot hold a variable font. Every sign has a number of its own in the file, so what is copied or searched there is what was said. The times stand close to their text, and so do the signs of a list: further apart, Preview and Safari read them as a separate column.
+- **In Word and PDF the summary stands before the conversation.** The first page says what was decided, and the lines below it say how. Markdown has the lines first, then the summary and the questions. In Word a point of a list is a plain paragraph with its sign written out, and no tab follows that sign: the previews of macOS and iOS make every tab half an inch wide, which suits a time and would tear a point from its sign.
+- **The menu of "Export" only asks where the file shall go.** The file is made and written on a thread of its own, and the window says when it is there, or why it is not. Tests answer in the place of the save dialog (`EchoApp::save_dialog`), so none of them opens one.
 - **Documents go in whole up to 200 KB.** Longer ones are searched, and only the passages that fit the question are sent. A second Echo without a window reads them (`--read-document`), because a broken PDF can end the program that opens it.
 - **The window does not have to be seen.** During a call the browser covers Echo, and then nothing is drawn. Everything that a call needs happens in `EchoApp::work`, not in the screens.
 - **Echo is visible to everybody.** The small window during a call can be seen when the screen is shared. That is on purpose.
@@ -108,6 +112,7 @@ The fast tests run the same way on a Mac and on Windows, and they keep to their 
 
 - Video of a call. Only its sound is recorded.
 - Backup and restore, the log viewer and updates from the Electron app.
+- Questions and their answers in Word and PDF. So far only Markdown has them.
 - All five filters by day in one row: the last one is reached by pushing the row sideways.
 - Texts of the interface for a screen reader: buttons, lists, questions and warnings are read aloud, most other painted text is not.
 - Linux: the app should build, but it records only the microphone.

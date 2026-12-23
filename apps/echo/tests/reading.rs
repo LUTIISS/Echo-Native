@@ -2,15 +2,23 @@
 
 mod common;
 
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
 use common::{ANSWER, Screen, connected, id, is};
 use echo::EchoApp;
 use echo::app::{Action, MIN_SIZE, View};
+use echo::export::Format;
 use echo::i18n::Language;
 use echo::study::Tab;
 use echo_ai::chat::Problem;
 use echo_core::queue::{Event, Source};
+use echo_core::text::SpeakerNames;
 use echo_core::tools::Tools;
-use echo_core::{Note, Segment, Speaker};
+use echo_core::{Note, Segment, Speaker, Summary};
 use egui::{Key, Modifiers, Rect};
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
@@ -782,4 +790,441 @@ fn the_tab_of_the_questions_says_how_many_notes_are_kept() {
     screen.click("Вопросы 1");
     assert_eq!(screen.app().tab, Tab::Questions);
     assert!(screen.shows("Берём первый вариант."), "the note that is left");
+}
+
+// Saving a recording as a file
+
+/// What the menu of "Export" offers, from the top: every kind of file with the ending that stands next to it.
+const KINDS: [(&str, &str); 6] = [
+    ("Текст", ".txt"),
+    ("Текст с таймкодами", ".txt"),
+    ("Субтитры для видео", ".srt"),
+    ("Markdown", ".md"),
+    ("Word", ".docx"),
+    ("PDF", ".pdf"),
+];
+
+const SUMMARY: &str = "## Кратко\nБерём **первый** вариант, второй проверим на группе. [15:46]\n\n\
+                       ## Задачи\n- [x] Макеты к четвергу\n- [ ] Поправить два оттенка [21:41]";
+
+/// The items of the open menu with their endings and their places, from the top. An ending is only painted, so it
+/// is what a screen reader says after the name of the item.
+fn offered(screen: &Screen) -> Vec<(String, String, Rect)> {
+    let items = screen.harness.query_all_by(|node| node.description().is_some_and(|said| said.starts_with('.')));
+    let read = |item: egui_kittest::Node<'_>| {
+        let node = item.accesskit_node();
+        (node.label().unwrap_or_default(), node.description().unwrap_or_default(), item.rect())
+    };
+    let mut items: Vec<_> = items.map(read).collect();
+    items.sort_by(|one, other| one.2.top().total_cmp(&other.2.top()));
+    items
+}
+
+fn names(items: &[(String, String, Rect)]) -> Vec<(&str, &str)> {
+    items.iter().map(|(name, ending, _)| (name.as_str(), ending.as_str())).collect()
+}
+
+/// The first recording of the made-up library with what a model wrote about it.
+fn summed_up(screen: &mut Screen) {
+    let summary =
+        Summary { text: SUMMARY.into(), model: "Claude Opus".into(), created_at: "2026-12-22T17:05:00Z".into() };
+    screen.app().library.clone().set_summary(&id(1), summary).unwrap();
+    screen.act(Action::OpenLibrary);
+    screen.act(Action::Show(View::Entry(id(1))));
+}
+
+/// A folder as people have them, with Russian letters and a space in its name.
+fn folder_for_exports(home: &tempfile::TempDir) -> PathBuf {
+    let folder = home.path().join("Мои документы").join("Записи созвонов");
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+/// Every line of the first recording with its speaker, as "Copy" and the plain text file have it.
+fn whole_text(screen: &mut Screen) -> String {
+    let entry = screen.app().entry(&id(1)).unwrap().clone();
+    echo_core::text::plain(&entry.segments, Some(SpeakerNames { me: "Я", others: "Собеседники" }))
+}
+
+#[test]
+fn the_export_button_opens_a_menu_with_six_kinds_of_file() {
+    let mut screen = Screen::new(true);
+    screen.act(Action::Show(View::Entry(id(1))));
+    assert!(screen.has("Экспорт") && !screen.has("Экспорт TXT"), "one button for every kind of file");
+    assert!(offered(&screen).is_empty(), "the menu is closed until somebody asks for it");
+
+    screen.click("Экспорт");
+    let items = offered(&screen);
+    assert_eq!(names(&items), KINDS);
+    // The bar is at the lower edge of the window: the menu stands above its button and begins where that begins.
+    let (button, copy) = (place(&screen, "Экспорт"), place(&screen, "Копировать"));
+    let (first, last) = (items[0].2, items[5].2);
+    assert!(last.bottom() <= button.top() && button.top() - last.bottom() < 16.0, "right above the button");
+    assert!((first.left() - button.left()).abs() < 8.0 && first.top() > 300.0, "{first:?} above {button:?}");
+    // Two groups: the lines for other programs, and whole documents. The line between them takes some room.
+    let step = items[1].2.top() - items[0].2.top();
+    assert_eq!(items[2].2.top() - items[1].2.top(), step);
+    assert!(items[3].2.top() - items[2].2.top() > step && items[4].2.top() - items[3].2.top() == step);
+    // "Copy" has kept its place next to the button, and its work: the whole text.
+    assert!(copy.right() <= button.left() && (copy.center().y - button.center().y).abs() < 1.0);
+    screen.press(Key::Escape);
+    assert!(offered(&screen).is_empty(), "Escape closes the menu");
+    let copied = screen.copied_after(|screen| screen.harness.get_by_label("Копировать").click());
+    assert_eq!(copied, Some(whole_text(&mut screen)));
+
+    // A second click on the button closes the menu again, and so does a click anywhere else.
+    screen.click("Экспорт");
+    screen.click("Экспорт");
+    assert!(offered(&screen).is_empty());
+    screen.click("Экспорт");
+    screen.click("Вперёд на 10 секунд");
+    assert!(offered(&screen).is_empty());
+
+    // The questions have a field in the place of the bar, and a summary that is not there cannot be saved.
+    for part in ["Вопросы", "Итоги"] {
+        screen.click(part);
+        assert!(!screen.has("Экспорт") && !screen.has("Копировать"), "{part}");
+    }
+}
+
+#[test]
+fn every_kind_of_file_is_written_where_the_user_says_and_can_be_read_back() {
+    let mut screen = Screen::new(true);
+    summed_up(&mut screen);
+    let home = tempfile::tempdir().unwrap();
+    let folder = folder_for_exports(&home);
+    screen.save_into(&folder);
+    let (first, last) = ("Всем привет, давайте начнём. Сегодня хочу пройтись", "Всё, решили. Спасибо, до четверга.");
+    let about = format!("{} · 31 мин 32 с · Russian", day("2026-12-22T09:30:00.000Z"));
+
+    // The text and the subtitles are files that people open in any editor. The two texts have one name, as the
+    // button had before: whoever wants both says so in the dialog.
+    for (kind, name, begins, ends) in [
+        (
+            "Текст",
+            "Созвон по редизайну_transcript.txt",
+            "Собеседники: Всем привет",
+            "Собеседники: Всё, решили. Спасибо, до четверга.",
+        ),
+        (
+            "Текст с таймкодами",
+            "Созвон по редизайну_transcript.txt",
+            "[00:00] Собеседники: Всем привет",
+            "[27:35] Собеседники: Всё, решили. Спасибо, до четверга.",
+        ),
+        (
+            "Субтитры для видео",
+            "Созвон по редизайну.srt",
+            "1\n00:00:00,000 --> 00:01:46,400\nСобеседники: Всем привет",
+            "15\n00:27:35,500 --> 00:29:21,900\nСобеседники: Всё, решили. Спасибо, до четверга.\n",
+        ),
+    ] {
+        screen.export(kind);
+        assert!(screen.shows(&format!("Сохранено: {name}")), "{kind}: the user is told that the file is there");
+        let text = std::fs::read_to_string(folder.join(name)).unwrap();
+        assert!(text.starts_with(begins) && text.ends_with(ends), "{kind}: {text}");
+        assert!(text.contains("Я: Привет. Я подготовил два варианта"), "{kind}: both sides have their names");
+    }
+    // The plain text is what "Copy" puts on the clipboard, to the letter.
+    screen.export("Текст");
+    let text = std::fs::read_to_string(folder.join("Созвон по редизайну_transcript.txt")).unwrap();
+    assert_eq!(text, whole_text(&mut screen));
+
+    // Markdown is a text as well: the name, the line about the recording, every line, and what the model wrote.
+    screen.export("Markdown");
+    assert!(screen.shows("Сохранено: Созвон по редизайну.md"));
+    let markdown = std::fs::read_to_string(folder.join("Созвон по редизайну.md")).unwrap();
+    assert!(
+        markdown.starts_with(&format!("# Созвон по редизайну\n\n*{about}*\n\n[00:00] **Собеседники:** {first}")),
+        "{markdown}"
+    );
+    assert!(
+        markdown
+            .contains(&format!("[27:35] **Собеседники:** {last}\n\n## Итоги\n\n### Кратко\nБерём **первый** вариант"))
+    );
+    assert!(markdown.ends_with("- [ ] Поправить два оттенка [21:41]\n"));
+
+    // The documents are read back by the reader that Echo has for the documents of a project.
+    for (kind, name) in [("Word", "Созвон по редизайну.docx"), ("PDF", "Созвон по редизайну.pdf")]
+    {
+        screen.export(kind);
+        assert!(screen.shows(&format!("Сохранено: {name}")), "{kind}");
+        let read = echo_core::documents::read(&folder.join(name)).unwrap();
+        let words: Vec<&str> = read.split_whitespace().collect();
+        let text = words.join(" ");
+        // The summary comes first, under its heading, and the lines follow under theirs.
+        let head = format!(
+            "Созвон по редизайну {about} Итоги Кратко Берём первый вариант, второй проверим на группе. [15:46]"
+        );
+        assert!(text.starts_with(&head), "{kind}: {text}");
+        assert!(
+            text.contains(
+                "Задачи ✓ Макеты к четвергу □ Поправить два оттенка [21:41] Текст 00:00 Собеседники: Всем привет"
+            ),
+            "{kind}: {text}"
+        );
+        assert!(
+            text.contains("01:58 Я: Привет. Я подготовил два варианта")
+                && text.ends_with(&format!("27:35 Собеседники: {last}")),
+            "{kind}: {text}"
+        );
+        assert!(!text.contains("**") && !text.contains("##"), "{kind}: no sign of Markdown is left");
+    }
+    let saved: Vec<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|file| file.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(saved.len(), 5, "nothing else was written: {saved:?}");
+}
+
+#[test]
+fn where_the_summary_is_open_it_can_be_saved_alone_as_before() {
+    let mut screen = Screen::new(true);
+    summed_up(&mut screen);
+    let home = tempfile::tempdir().unwrap();
+    let folder = folder_for_exports(&home);
+    screen.save_into(&folder);
+    screen.click("Итоги");
+    assert!(screen.has("Экспорт") && screen.has("Копировать") && screen.has("Собрать заново"));
+    screen.click("Экспорт");
+    let items = offered(&screen);
+    assert_eq!(names(&items)[0], ("Только итоги", ".md"), "what the button did here before it had a menu comes first");
+    assert_eq!(names(&items)[1..], KINDS, "and the recording as a whole is offered as everywhere");
+    let step = items[2].2.top() - items[1].2.top();
+    assert!(items[1].2.top() - items[0].2.top() > step, "with a line between the two");
+    screen.press(Key::Escape);
+
+    screen.export("Только итоги");
+    assert!(screen.shows("Сохранено: Созвон по редизайну_summary.md"));
+    assert_eq!(std::fs::read_to_string(folder.join("Созвон по редизайну_summary.md")).unwrap(), SUMMARY);
+    // Here "Copy" still copies what is on the screen: the summary.
+    let copied = screen.copied_after(|screen| screen.harness.get_by_label("Копировать").click());
+    assert_eq!(copied.as_deref(), Some(SUMMARY));
+    // On the text the summary has no item of its own: it is a part of the three documents.
+    screen.click("Текст");
+    screen.click("Экспорт");
+    assert_eq!(names(&offered(&screen)), KINDS);
+}
+
+/// Somebody who looks at the save dialog and closes it. Returns the list of what the dialog was asked: the name it
+/// began with, and the kind of file.
+fn backs_out_of_the_dialog(screen: &mut Screen) -> Rc<RefCell<Vec<(String, Format)>>> {
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let noted = asked.clone();
+    screen.app().save_dialog = Box::new(move |name, format| {
+        noted.borrow_mut().push((name.to_owned(), format));
+        None
+    });
+    asked
+}
+
+#[test]
+fn the_save_dialog_begins_with_a_name_for_every_kind_and_backing_out_of_it_saves_nothing() {
+    let mut screen = Screen::new(true);
+    summed_up(&mut screen);
+    let asked = backs_out_of_the_dialog(&mut screen);
+    screen.click("Итоги");
+    for kind in ["Только итоги", "Текст", "Текст с таймкодами", "Субтитры для видео", "Markdown", "Word", "PDF"]
+    {
+        screen.export(kind);
+        assert!(!screen.shows("Сохранено") && !screen.shows("Не удалось"), "{kind}: nothing happened, nothing is said");
+        assert!(!screen.app().is_exporting());
+    }
+    let expected = [
+        ("Созвон по редизайну_summary.md", Format::Summary),
+        ("Созвон по редизайну_transcript.txt", Format::Text),
+        ("Созвон по редизайну_transcript.txt", Format::Timed),
+        ("Созвон по редизайну.srt", Format::Subtitles),
+        ("Созвон по редизайну.md", Format::Markdown),
+        ("Созвон по редизайну.docx", Format::Word),
+        ("Созвон по редизайну.pdf", Format::Pdf),
+    ];
+    assert_eq!(*asked.borrow(), expected.map(|(name, format)| (name.to_owned(), format)));
+    for (name, format) in expected {
+        assert!(name.ends_with(&format!(".{}", format.ending())), "{name}");
+    }
+}
+
+/// Enter on the button opens the menu, the arrows walk through it, and Enter takes the kind of file at which they
+/// stand. A click closes a menu by itself, and a key has to do the same.
+#[test]
+fn the_menu_of_the_kinds_of_file_works_without_a_mouse() {
+    let mut screen = Screen::new(true);
+    screen.act(Action::Show(View::Entry(id(1))));
+    let asked = backs_out_of_the_dialog(&mut screen);
+    let focused = |screen: &Screen| {
+        let items = screen.harness.query_all_by(|node| node.description().is_some() && node.is_focused());
+        items.map(|item| item.accesskit_node().label().unwrap_or_default()).collect::<Vec<_>>()
+    };
+    screen.harness.get_by_label("Экспорт").focus();
+    screen.settle();
+    screen.press(Key::Enter);
+    assert_eq!(names(&offered(&screen)), KINDS);
+    for kind in ["Текст", "Текст с таймкодами", "Субтитры для видео", "Markdown", "Word"]
+    {
+        screen.press(Key::ArrowDown);
+        assert_eq!(focused(&screen), [kind]);
+    }
+    screen.press(Key::ArrowUp);
+    assert_eq!(focused(&screen), ["Markdown"]);
+    screen.press(Key::Enter);
+    assert_eq!(*asked.borrow(), [("Созвон по редизайну.md".to_owned(), Format::Markdown)]);
+    assert!(offered(&screen).is_empty(), "a choice closes the menu, however it was made");
+    // Escape closes it without a choice.
+    screen.harness.get_by_label("Экспорт").focus();
+    screen.settle();
+    screen.press(Key::Enter);
+    screen.press(Key::ArrowDown);
+    screen.press(Key::Escape);
+    assert!(offered(&screen).is_empty() && asked.borrow().len() == 1);
+}
+
+#[test]
+fn a_file_that_cannot_be_written_says_why() {
+    let mut screen = Screen::new(true);
+    screen.act(Action::Show(View::Entry(id(1))));
+    let home = tempfile::tempdir().unwrap();
+    // The folder was there when the dialog showed it, and is gone now: a stick that was pulled out.
+    let gone = home.path().join("Флешка").join("Записи");
+    screen.save_into(&gone);
+    for (kind, name) in [("PDF", "Созвон по редизайну.pdf"), ("Текст", "Созвон по редизайну_transcript.txt")]
+    {
+        screen.export(kind);
+        let said = screen.harness.get_by_label_contains("Не удалось сохранить").accesskit_node().value().unwrap();
+        assert!(said.starts_with(&format!("Не удалось сохранить {name}: ")), "{said}");
+        // The reason is the one that the system gives, in its own words.
+        assert!(said.contains("os error"), "{said}");
+        assert!(!screen.shows("Сохранено") && !gone.exists());
+    }
+    // Nothing is stuck: the same button saves into a folder that is there.
+    let folder = folder_for_exports(&home);
+    screen.save_into(&folder);
+    screen.export("PDF");
+    assert!(screen.shows("Сохранено: Созвон по редизайну.pdf") && !screen.shows("Не удалось"));
+    assert!(folder.join("Созвон по редизайну.pdf").is_file());
+
+    // The thread that writes ends in the middle of its work, without a word. The window does not wait for ever.
+    screen.app().exporter = |_| std::panic::resume_unwind(Box::new("the disk is gone"));
+    screen.export("Word");
+    assert!(screen.shows("Не удалось сохранить Созвон по редизайну.docx: ") && !screen.shows("Сохранено"));
+    assert!(!folder.join("Созвон по редизайну.docx").exists());
+}
+
+#[test]
+fn documents_speak_the_language_of_the_window() {
+    let mut screen = Screen::new(true);
+    summed_up(&mut screen);
+    let home = tempfile::tempdir().unwrap();
+    let folder = folder_for_exports(&home);
+    screen.save_into(&folder);
+    for (language, export, me, length, summary, text, saved) in [
+        (Language::English, "Export", "Me", "31 min 32 s", "Notes", "Text", "Saved: "),
+        (Language::German, "Exportieren", "Ich", "31 min 32 s", "Protokoll", "Text", "Gespeichert: "),
+        (Language::French, "Exporter", "Moi", "31 min 32 s", "Compte rendu", "Texte", "Enregistré : "),
+    ] {
+        screen.app().language = language;
+        screen.settle();
+        let date = language.date(echo::sidebar::date(&screen.app().entry(&id(1)).unwrap().clone()).unwrap());
+        for (kind, name) in [("Markdown", "Созвон по редизайну.md"), ("Word", "Созвон по редизайну.docx")]
+        {
+            screen.click(export);
+            screen.click(kind);
+            screen.wait("the file", |app| !app.is_exporting());
+            assert!(screen.shows(&format!("{saved}{name}")), "{language:?}: said in this language as well");
+        }
+        let markdown = std::fs::read_to_string(folder.join("Созвон по редизайну.md")).unwrap();
+        assert!(
+            markdown.starts_with(&format!("# Созвон по редизайну\n\n*{date} · {length} · Russian*\n\n")),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains(&format!("[01:58] **{me}:** Привет."))
+                && markdown.contains(&format!("\n\n## {summary}\n\n"))
+        );
+        let word = echo_core::documents::read(&folder.join("Созвон по редизайну.docx")).unwrap();
+        assert!(word.starts_with(&format!("Созвон по редизайну\n{date} · {length} · Russian\n{summary}\n")), "{word}");
+        assert!(
+            word.contains(&format!("\n{text}\n00:00\t")) && word.contains(&format!("01:58\t{me}: Привет.")),
+            "{word}"
+        );
+    }
+}
+
+/// A disk that keeps everybody waiting: nothing is written before the test lets it. Only one test uses it.
+static HELD: AtomicBool = AtomicBool::new(true);
+/// Not for ever: a window that waited for the file on its own thread would hang the test, when it should fail it.
+const HELD_AT_MOST: Duration = Duration::from_secs(60);
+
+fn slow_disk(job: &echo::export::Job) -> anyhow::Result<()> {
+    let start = Instant::now();
+    while HELD.load(Ordering::Acquire) && start.elapsed() < HELD_AT_MOST {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    echo::export::save(job)
+}
+
+/// A disk that needs a moment for every file.
+fn late_disk(job: &echo::export::Job) -> anyhow::Result<()> {
+    std::thread::sleep(Duration::from_millis(300));
+    echo::export::save(job)
+}
+
+/// Closing Echo right after "Export" lost the file: the thread that wrote it ended with the program.
+#[test]
+fn closing_echo_finishes_the_file_that_is_being_written() {
+    let mut screen = Screen::new(true);
+    long_call(&mut screen);
+    let home = tempfile::tempdir().unwrap();
+    let folder = folder_for_exports(&home);
+    screen.save_into(&folder);
+    screen.app().exporter = late_disk;
+
+    screen.click("Экспорт");
+    screen.click("PDF");
+    assert!(screen.app().is_exporting(), "the disk has not let go of the file yet");
+    eframe::App::on_exit(screen.app());
+
+    let files: Vec<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|file| file.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(files, ["Долгий созвон.pdf"], "the whole file and nothing else, no half-written copy next to it");
+}
+
+#[test]
+fn the_window_goes_on_working_while_a_long_pdf_is_written() {
+    let mut screen = Screen::new(true);
+    long_call(&mut screen);
+    let home = tempfile::tempdir().unwrap();
+    let folder = folder_for_exports(&home);
+    screen.save_into(&folder);
+    screen.app().exporter = slow_disk;
+    let file = folder.join("Долгий созвон.pdf");
+
+    let start = Instant::now();
+    screen.click("Экспорт");
+    screen.click("PDF");
+    // The disk has not let go of the file yet, and the window has drawn its next pictures already.
+    assert!(start.elapsed() < HELD_AT_MOST, "the window waited for the file");
+    assert!(screen.app().is_exporting() && !file.exists(), "the file is being written somewhere else");
+    assert!(!screen.shows("Сохранено"), "nothing is promised before it is there");
+    // Everything can be used meanwhile: the parts of the recording, its search, and the menu itself.
+    screen.click("Итоги");
+    assert_eq!(screen.app().tab, Tab::Summary);
+    screen.click("Текст");
+    screen.find("ежевика");
+    assert!(screen.has("1 из 1") && is_in_view(&screen, "ежевика"));
+    screen.click("Экспорт");
+    assert_eq!(names(&offered(&screen)), KINDS);
+    screen.press(Key::Escape);
+    assert!(screen.app().is_exporting() && !file.exists(), "and all that while the file is on its way");
+
+    HELD.store(false, Ordering::Release);
+    screen.wait("the file", |app| !app.is_exporting());
+    assert!(screen.shows("Сохранено: Долгий созвон.pdf"));
+    let read = echo_core::documents::read(&file).unwrap();
+    let text = read.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("00:00 Собеседники: Строка 0: говорим о планах на неделю."), "the first line");
+    assert!(text.contains("59:54 Я: Строка 599: говорим о планах на неделю."), "and the last one, an hour later");
+    assert!(text.contains("43:42 Я: Строка 437: здесь выросла ежевика."));
 }

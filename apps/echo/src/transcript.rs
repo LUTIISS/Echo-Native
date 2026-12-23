@@ -12,6 +12,7 @@ use egui::{
 
 use crate::app::{Action, EchoApp, Status, strip};
 use crate::drop_zone;
+use crate::export::Format;
 use crate::find::{self, Find};
 use crate::i18n::fill;
 use crate::player::{Player, SPEEDS};
@@ -20,7 +21,7 @@ use crate::sidebar;
 use crate::study::{self, Tab};
 use crate::theme::{IconStyle, Weight, colors, font, icons, mono, radius};
 use crate::video::Video;
-use crate::widgets::{self, Button, ButtonKind, clickable, icon, icon_button, line, paint};
+use crate::widgets::{self, Button, ButtonKind, MenuItem, clickable, icon, icon_button, line, paint};
 
 #[derive(Default)]
 pub struct Transcript {
@@ -608,19 +609,37 @@ fn bottom_bar(app: &mut EchoApp, ui: &mut Ui, entry: &Entry, tab: Tab) {
                 app.transcript.copied = Some(now);
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(1600));
             }
-            let export = if summary.is_some() { &t.export } else { &t.export_txt };
-            if Button::new(export, ButtonKind::Primary).show(ui).clicked() {
-                app.act(if summary.is_some() {
-                    Action::ExportSummary(entry.id.clone())
-                } else {
-                    Action::ExportText(entry.id.clone())
-                });
-            }
+            // The bar is at the lower edge of the window, so the menu opens upwards, and the arrow says so.
+            let export = Button::new(&t.export, ButtonKind::Primary).opens(icons::CARET_UP, app.is_exporting());
+            export_menu(app, &export.show(ui), entry, summary.is_some());
             let is_free = app.studies.get(&entry.id).is_none_or(|study| study.summary.is_none());
             if summary.is_some() && is_free && Button::new(&t.write_again, ButtonKind::Quiet).show(ui).clicked() {
                 app.act(Action::Summarize(entry.id.clone()));
             }
         });
+    });
+}
+
+/// What the recording can be saved as: its lines for other programs, then whole documents for other people. Where
+/// the summary is open, it comes first and can be saved alone, as the button did before it had a menu.
+fn export_menu(app: &mut EchoApp, button: &egui::Response, entry: &Entry, with_summary: bool) {
+    let t = app.t();
+    widgets::menu_above(button, 264.0, |ui| {
+        let mut item = |ui: &mut Ui, format: Format| {
+            let ending = format!(".{}", format.ending());
+            if (MenuItem { note: Some(&ending), ..MenuItem::new(format.label(t)) }).show(ui) {
+                app.act(Action::Export(entry.id.clone(), format));
+                // A click closes a menu by itself. The Enter key does not.
+                ui.close();
+            }
+        };
+        if with_summary {
+            item(ui, Format::Summary);
+            widgets::menu_divider(ui);
+        }
+        Format::TEXTS.into_iter().for_each(|format| item(ui, format));
+        widgets::menu_divider(ui);
+        Format::DOCUMENTS.into_iter().for_each(|format| item(ui, format));
     });
 }
 
