@@ -10,7 +10,10 @@ Read `README.md` first: it has the layout, the commands and the decisions.
 - **Real-time threads** (`Sink::push`, `Shared::fill`) never lock, allocate or log. The live text gets its sound from the thread that writes the files, after it has been written.
 - **The recording comes first.** Live text, hints and models may fail in any way they like: the recording goes on, and its files stay whole.
 - **Models only talk.** Every connection in `echo-ai` is opened without tools. Keys go into the system's password store, never into settings, logs or a command line.
-- **Tests never use anybody's subscription.** `STAND_INS` in `echo-ai/src/program.rs` puts scripts in the place of the real programs. The few tests that use Claude Code are ignored by default and say so.
+- **Tests never use anybody's subscription, model or device.** `crates/echo-stand-in` stands in for every program Echo starts, and `Recorder::start_made_up` for the devices. The few tests that need the real thing are ignored by default and say so.
+- **Every test runs on Windows too.** No shell scripts and no `cfg(unix)` in tests: teach the stand-in what the test needs. Wait for a condition instead of sleeping, the runner on GitHub has two slow cores.
+- **A change comes with its test.** Its name is a sentence about what the user gets. Break the code once to see the test fail: one that cannot fail protects nothing. In `apps/echo/tests` the desk in `common/mod.rs` clicks through the real window.
+- **Whatever warns or asks can be read aloud.** A painted text is silent for a screen reader and invisible to a test. `widgets::read_aloud` gives it a place.
 - **Any path.** Folders have Russian names and Windows has its own code page. `cargo test -p echo-core --test paths -- --ignored` starts the real programs in such a folder.
 - **`unsafe`** only in `echo-capture/src/macos.rs` and `windows.rs`, each block with a `SAFETY` comment.
 - **Never touch the real library in tests.** Use a temporary folder or `ECHO_SANDBOX`.

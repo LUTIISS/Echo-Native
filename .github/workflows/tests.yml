@@ -1,0 +1,74 @@
+# Runs the fast tests on Windows after every push to main. Nobody develops Echo on Windows, so without this a mistake
+# that only shows there would wait for the next release. The pictures of every screen are kept for a week.
+#
+# A Mac runs the same tests only when asked: the tests are run on a Mac before every push anyway, and a minute of a
+# Mac on GitHub costs as much as ten minutes of Linux.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/**"
+      - "crates/**"
+      - "assets/**"
+      - "fixtures/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/tests.yml"
+  workflow_dispatch:
+    inputs:
+      mac:
+        description: Also run the tests on a Mac
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      # All of them, also when some fail: a run on a real Windows is worth reading to the end.
+      - run: cargo test --no-fail-fast
+        env:
+          ECHO_SCREENS: ${{ github.workspace }}/screens
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: screens-windows
+          path: screens
+          retention-days: 7
+
+  mac:
+    if: ${{ inputs.mac }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --no-fail-fast
+        env:
+          ECHO_SCREENS: ${{ github.workspace }}/screens
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: screens-mac
+          path: screens
+          retention-days: 7

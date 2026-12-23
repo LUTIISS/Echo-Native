@@ -65,12 +65,26 @@ To release, raise the version in `Cargo.toml`, run `bundle.sh` and attach the Ma
 ## Tests
 
 ```bash
-cargo test                                   # fast, no devices or models
+cargo test                                   # fast: no devices, models, accounts or network
 cargo test -- --include-ignored              # also plays, runs Whisper and asks the real Claude Code
 cargo test -p echo-core --test paths -- --ignored    # the programs from tools.sh, in a folder with Russian letters
 ECHO_SCREENS=out cargo test -p echo --test screens   # saves every screen as a picture
 dist/Echo.app/Contents/MacOS/echo --check-sound      # does the sound of the system arrive? records nothing for good
 ```
+
+The fast tests run the same way on a Mac and on Windows, and they keep to their own folders: no real library, settings, model or password. Whatever Echo would start is replaced by `crates/echo-stand-in`: one small program that behaves like ffmpeg, whisper-cli, whisper-live, Claude Code, Codex or Antigravity, depending on the name it is given. A test steers it with files next to it. `Recorder::start_made_up` gives a call of tones in the place of devices.
+
+| Where | What is tested there |
+| --- | --- |
+| `apps/echo/tests/journeys.rs` | A whole call and a whole file, from the first click to the library, with every part in its place |
+| `apps/echo/tests/screens.rs` | Every screen in both themes and four languages, as pictures |
+| `apps/echo/tests/first_run.rs` | A new computer: the model is offered, downloaded, and a failed download says why |
+| `apps/echo/tests/{files,call,list,reading,settings}.rs` | One area each, by clicking: what is taken and refused, questions before anything is lost, the small window, picking and moving, restarts |
+| `crates/echo-core/tests` | The library on disk, the queue, interrupted calls, any path |
+| `crates/echo-ai/tests` | Every service and every program of a subscription, against local stand-ins |
+| `crates/echo-capture` | Tracks, clocks and devices that disappear, with made-up sound |
+
+`.github/workflows/tests.yml` runs the fast tests on Windows after every push to main and keeps the pictures. `build.yml` builds the release and also starts the finished programs.
 
 ## Decisions
 
@@ -93,7 +107,9 @@ dist/Echo.app/Contents/MacOS/echo --check-sound      # does the sound of the sys
 ## Not there yet
 
 - Video of a call. Only its sound is recorded.
-- Backup and restore, the log viewer, onboarding and updates from the Electron app.
+- Backup and restore, the log viewer, onboarding and updates from the Electron app. A new computer gets a button for the model on the start screen and nothing else.
+- All five filters by day in one row: the last one is reached by pushing the row sideways.
+- Texts of the interface for a screen reader: buttons, lists, questions and warnings are read aloud, most other painted text is not.
 - Linux: the app should build, but it records only the microphone.
 - A real call on Windows. The recorder is tested there with a virtual sound card (`.github/workflows/sound.yml`), but nobody has recorded people with it yet.
 - ChatGPT and Gemini with a subscription are tested against programs that speak like the real ones, not yet with an account. Antigravity keeps the conversations in its own history, and there is no way to tell it not to.
