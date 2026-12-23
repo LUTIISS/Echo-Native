@@ -4,7 +4,7 @@
 
 use std::f64::consts::TAU;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,8 +14,11 @@ const RATE: u32 = 48_000;
 /// Two seconds of this tone, then one second of silence, over and over.
 const TONE: f64 = 440.0;
 
-/// A player in a process of its own, because Echo leaves itself out. Dropping it ends the sound.
-struct Player(Child);
+/// A player in a process of its own. It must not be a child of this one, because a recording of the whole computer
+/// leaves out Echo with everything that Echo has started. Dropping it ends the sound.
+struct Player {
+    process: String,
+}
 
 impl Player {
     fn start(dir: &Path) -> Self {
@@ -33,11 +36,17 @@ impl Player {
             wav.write_sample((level * (time * TONE * TAU).sin() * f64::from(i16::MAX)) as i16).unwrap();
         }
         wav.finalize().unwrap();
-        let script = format!(
-            "$player = New-Object Media.SoundPlayer '{}'; $player.PlayLooping(); Start-Sleep 60",
+        let play = format!(
+            "powershell -NoProfile -Command \"(New-Object Media.SoundPlayer '{}').PlayLooping(); Start-Sleep 60\"",
             file.display()
         );
-        let player = Self(Command::new("powershell").args(["-NoProfile", "-Command", &script]).spawn().unwrap());
+        let start = format!(
+            "(Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{{ CommandLine = '{}' }}).ProcessId",
+            play.replace('\'', "''")
+        );
+        let started = Command::new("powershell").args(["-NoProfile", "-Command", &start]).output().unwrap();
+        let player = Self { process: String::from_utf8_lossy(&started.stdout).trim().to_owned() };
+        assert!(player.process.parse::<u32>().is_ok(), "{}", String::from_utf8_lossy(&started.stderr));
         let start = Instant::now();
         while !echo_capture::apps().unwrap().iter().any(|app| app.id == "powershell.exe" && app.is_playing) {
             assert!(start.elapsed() < Duration::from_secs(30), "nothing plays: {:?}", echo_capture::apps());
@@ -49,8 +58,7 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &self.process]).output();
     }
 }
 

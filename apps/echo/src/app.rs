@@ -623,7 +623,16 @@ impl EchoApp {
                 let result = ai::service(&self.settings).map_or(Ok(()), ai::sign_in);
                 self.report(ctx, result);
             }
-            Action::OpenWebsite(address) => ctx.open_url(egui::OpenUrl::new_tab(address)),
+            Action::OpenWebsite(address) => {
+                #[cfg(windows)]
+                let result = ai::open_apart(address);
+                #[cfg(not(windows))]
+                let result = {
+                    ctx.open_url(egui::OpenUrl::new_tab(address));
+                    Ok(())
+                };
+                self.report(ctx, result);
+            }
             Action::OpenProject(id) => {
                 if let Some(folder) = self.meta.folder(&id).cloned() {
                     self.project_window = Some(ProjectWindow::open(folder, &self.library, ctx));

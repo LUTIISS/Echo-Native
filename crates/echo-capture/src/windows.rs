@@ -102,7 +102,8 @@ struct Loopback {
 
 pub(crate) fn open(source: &CallSource, sink: Sink) -> Result<Opened> {
     let (pid, only_this) = match source {
-        // Echo itself is left out, or playing an old call would end up in the new one.
+        // Echo itself is left out, or playing an old call would end up in the new one. Windows leaves out everything
+        // that Echo has started as well, so nothing that makes a sound may be started directly.
         CallSource::System => (std::process::id(), false),
         CallSource::App(id) => {
             let processes = processes()?;

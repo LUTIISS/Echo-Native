@@ -167,20 +167,24 @@ fn open_terminal(dir: &Path, program: &Path, arguments: &str) -> anyhow::Result<
 
 #[cfg(windows)]
 fn open_terminal(dir: &Path, program: &Path, arguments: &str) -> anyhow::Result<()> {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NEW_CONSOLE: u32 = 0x10;
-    // The window stays open, to show how it went.
-    prompt("/k", program, arguments).current_dir(dir).creation_flags(CREATE_NEW_CONSOLE).spawn()?;
-    Ok(())
+    let file = dir.join("sign-in.cmd");
+    std::fs::write(&file, script(program, arguments))?;
+    open_apart(file)
 }
 
-/// The outermost quotes are for `cmd`, which takes them away. The inner ones keep a path with spaces together.
+/// In UTF-8, because the path may have any letters. The window stays open, to show how it went.
 #[cfg(windows)]
-fn prompt(mode: &str, program: &Path, arguments: &str) -> std::process::Command {
-    use std::os::windows::process::CommandExt as _;
-    let mut run = std::process::Command::new("cmd");
-    run.raw_arg(format!("{mode} \"\"{}\" {arguments}\"", program.display()));
-    run
+fn script(program: &Path, arguments: &str) -> String {
+    let program = program.to_string_lossy().replace('%', "%%");
+    format!("@echo off\r\nchcp 65001 > nul\r\ncall \"{program}\" {arguments}\r\ncmd /k\r\n")
+}
+
+/// Has the desktop open a file or an address. Whatever Echo starts itself belongs to its family, and a recording of
+/// the whole computer leaves that out: a browser that was opened from here would be silent in every call.
+#[cfg(windows)]
+pub fn open_apart(target: impl AsRef<std::ffi::OsStr>) -> anyhow::Result<()> {
+    std::process::Command::new("explorer").arg(target).spawn()?;
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -204,8 +208,13 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         let program = folder.join("claude.cmd");
         std::fs::write(&program, "@echo %1 and %2\r\n").unwrap();
-        let output = prompt("/c", &program, "auth login").output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "auth and login");
+        let file = dir.path().join("sign-in.cmd");
+        std::fs::write(&file, script(&program, "auth login")).unwrap();
+        let mut run = std::process::Command::new("cmd");
+        // Without anybody at the keyboard the window closes by itself.
+        let output = run.arg("/c").arg(&file).stdin(std::process::Stdio::null()).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(said.contains("auth and login"), "{said} {}", String::from_utf8_lossy(&output.stderr));
     }
 
     #[test]
