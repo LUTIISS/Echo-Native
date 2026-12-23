@@ -682,7 +682,11 @@ impl EchoApp {
             return;
         };
         match event {
-            Event::Started => session.status = Status::Processing,
+            Event::Started => {
+                session.status = Status::Processing;
+                (session.fraction, session.eta) = (0.0, None);
+                session.live.clear();
+            }
             Event::Fraction { fraction, eta } => (session.fraction, session.eta) = (fraction, eta),
             Event::Language(language) => session.language = Some(language),
             Event::Segments(segments) => session.live.extend(segments),

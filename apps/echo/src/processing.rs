@@ -149,35 +149,47 @@ fn waiting_dots(ui: &Ui, left: egui::Pos2) {
 fn failed(app: &EchoApp, ui: &mut Ui, area: Rect, session: &Session, message: &str) -> Option<Action> {
     let t = app.t();
     let palette = colors(ui);
-    let center = area.center();
-    icon(
-        ui.painter(),
-        center - vec2(0.0, 110.0),
-        icons::WARNING_CIRCLE,
-        40.0,
-        IconStyle::Light,
-        crate::sidebar::RECORDING,
-    );
+    let width = (area.width() - 64.0).min(560.0);
+    let message_text = paragraph(ui, message, mono(12.0, Weight::Regular), palette.secondary, width - 24.0, 16.0);
+    let height = (message_text.size().y + 24.0).min(200.0);
+    let x = area.center().x;
+    let mut y = area.center().y - (54.0 + 40.0 + height + 16.0 + 36.0) / 2.0;
+
+    let warning = pos2(x, y + 20.0);
+    icon(ui.painter(), warning, icons::WARNING_CIRCLE, 40.0, IconStyle::Light, crate::sidebar::RECORDING);
+    y += 54.0;
     let name = widgets::line(ui, &session.name, font(20.0, Weight::Semibold), palette.foreground, area.width() - 64.0);
-    paint(ui.painter(), name, Align2::CENTER_CENTER, center - vec2(0.0, 66.0));
-    let details = Rect::from_center_size(center + vec2(0.0, 8.0), vec2((area.width() - 64.0).min(560.0), 96.0));
+    paint(ui.painter(), name, Align2::CENTER_TOP, pos2(x, y));
+    y += 40.0;
+
+    let details = Rect::from_min_size(pos2(x - width / 2.0, y), vec2(width, height));
     ui.painter().rect(details, radius::LG, palette.card, Stroke::new(1.0, palette.border), egui::StrokeKind::Inside);
     widgets::inside(ui, details.shrink(12.0), "error", |ui| {
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            let text = egui::RichText::new(message).font(mono(12.0, Weight::Regular)).color(palette.secondary);
-            ui.add(egui::Label::new(text).wrap().selectable(true));
+        // The reason is at the end of what a program says, so a long text opens there.
+        ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+            ui.add(egui::Label::new(message_text).selectable(true));
         });
     });
+    y += height + 16.0;
+
     let mut action = None;
-    let row = Rect::from_center_size(center + vec2(0.0, 88.0), vec2(details.width(), 36.0));
-    let buttons = [(&t.try_again, ButtonKind::Primary), (&t.choose_another_file, ButtonKind::Outline)];
+    let copied = egui::Id::unique(("copied error", &session.id));
+    let now = ui.input(|input| input.time);
+    let is_copied = ui.data(|data| data.get_temp::<f64>(copied)).is_some_and(|since| now - since < 1.5);
+    let row = Rect::from_min_size(pos2(details.left(), y), vec2(width, 36.0));
     widgets::inside(ui, row, "failed buttons", |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(8.0);
-            for (index, (label, kind)) in buttons.into_iter().enumerate() {
-                if Button::new(label, kind).show(ui).clicked() {
-                    action = Some(if index == 0 { Action::Retry(session.id.clone()) } else { Action::PickFiles });
-                }
+            if Button::new(&t.try_again, ButtonKind::Primary).show(ui).clicked() {
+                action = Some(Action::Retry(session.id.clone()));
+            }
+            if Button::new(&t.choose_another_file, ButtonKind::Outline).show(ui).clicked() {
+                action = Some(Action::PickFiles);
+            }
+            if Button::new(if is_copied { &t.copied } else { &t.copy }, ButtonKind::Quiet).show(ui).clicked() {
+                ui.ctx().copy_text(message.to_owned());
+                ui.data_mut(|data| data.insert_temp(copied, now));
+                ui.ctx().request_repaint_after_secs(1.6);
             }
         });
     });

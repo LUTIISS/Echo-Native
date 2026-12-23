@@ -43,7 +43,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: packaging/cache
-          key: tools-windows-${{ hashFiles('packaging/tools.sh') }}
+          key: tools-windows-${{ hashFiles('packaging/tools.sh', 'helpers/**') }}
       - if: steps.tools.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
@@ -53,6 +53,10 @@ jobs:
           "VULKAN_SDK=C:\VulkanSDK\$version" >> $env:GITHUB_ENV
           "C:\VulkanSDK\$version\Bin" >> $env:GITHUB_PATH
       - run: ./packaging/windows/bundle.sh
+      # The finished programs, in a folder with Russian letters in its name. No other test here starts them.
+      - run: cargo test -p echo-core --test paths -- --ignored
+        env:
+          ECHO_BUILT: dist/Echo
       # What the window looks like on a real Windows, also when a test fails.
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}

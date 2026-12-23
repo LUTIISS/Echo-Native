@@ -12,3 +12,13 @@ add_subdirectory(${WHISPER_SOURCE} whisper)
 add_executable(whisper-live main.cpp)
 target_compile_features(whisper-live PRIVATE cxx_std_17)
 target_link_libraries(whisper-live PRIVATE whisper)
+
+if(WIN32)
+    # Windows hands over the arguments in its own code page, and whisper.cpp reads the path of a model as UTF-8. A
+    # folder with Russian letters in its name made whisper-cli crash, so the manifest asks Windows for UTF-8.
+    target_sources(whisper-cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/utf8.manifest)
+    if(GGML_VULKAN)
+        target_sources(whisper-cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vulkan.c)
+        target_sources(whisper-live PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vulkan.c)
+    endif()
+endif()

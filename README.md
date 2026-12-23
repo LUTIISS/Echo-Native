@@ -41,6 +41,7 @@ To release, raise the version in `Cargo.toml`, run `bundle.sh` and attach the Ma
 | --- | --- |
 | `crates/echo-core` | The library on disk, transcription, the job queue, export. Knows nothing about the interface. |
 | `crates/echo-capture` | Two-track recording: the microphone and the sound of an app or the whole system. `macos.rs` and `windows.rs` do the same job in different ways. |
+| `helpers/whisper-live` | Builds whisper-cli with what it needs on Windows, and whisper-live, which will write a call down while it goes on. |
 | `apps/echo` | The window. `theme.rs` has the design tokens, `widgets.rs` the UI kit, one file per screen. |
 | `assets/i18n` | Texts in four languages, with the keys of the Electron app. |
 | `fixtures` | A made-up library for tests and pictures. |
@@ -50,6 +51,7 @@ To release, raise the version in `Cargo.toml`, run `bundle.sh` and attach the Ma
 ```bash
 cargo test                                   # fast, no devices or models
 cargo test -- --include-ignored              # also plays, decodes video and runs Whisper
+cargo test -p echo-core --test paths -- --ignored    # the programs from tools.sh, in a folder with Russian letters
 ECHO_SCREENS=out cargo test -p echo --test screens   # saves every screen as a picture
 dist/Echo.app/Contents/MacOS/echo --check-sound      # does the sound of the system arrive? records nothing for good
 ```
@@ -70,4 +72,4 @@ dist/Echo.app/Contents/MacOS/echo --check-sound      # does the sound of the sys
 - Summaries, projects with documents and connections to AI services.
 - Backup and restore, the log viewer, onboarding and updates from the Electron app.
 - Linux: the app should build, but it records only the microphone.
-- The Windows code passes the compiler. It has not run on a real Windows computer.
+- Recording a call on Windows. The code is there and passes its tests, but nobody has recorded a real call with it yet.

@@ -5,7 +5,7 @@
 #
 # whisper.cpp is built from a pinned commit, together with our own whisper-live. Older releases mix up the times of
 # phrases when silence is cut out, and a call would come out in the wrong order. ffmpeg is downloaded and checked against
-# its checksum.
+# its checksum. A recording and a model without weights stay in packaging/cache, for the test that runs the programs.
 #
 # On Windows this needs Git Bash, Visual Studio with C++ and, for the graphics card, the Vulkan SDK.
 set -euo pipefail
@@ -59,6 +59,7 @@ build_whisper() { # prints the folder with the finished programs
         for name in whisper-cli whisper-live; do
             find "$work/live/bin" -type f \( -name "$name" -o -name "$name.exe" \) -exec cp {} "$built.new/" \;
         done
+        cp "$work/models/for-tests-ggml-tiny.bin" "$work/samples/jfk.wav" "$cache/"
         mv "$built.new" "$built"
     fi
     echo "$built"

@@ -33,6 +33,13 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
+/// What Whisper really said on a computer with Windows.
+const FAILURE: &str = r"Whisper could not process this recording: exit code: 0xc0000409
+main: processing 'C:\Users\sergey\AppData\Local\Temp\echo-5f0c\track.wav' (96512000 samples, 6032.0 sec), 8 threads, 1 processors, 5 beams + best of 5, lang = auto, task = transcribe, timestamps = 1 ...
+whisper_full: VAD is enabled, processing speech segments only
+whisper_vad: VAD is enabled, processing speech segments only
+whisper_vad_init_from_file_with_params: loading VAD model from 'C:\Users\sergey\OneDrive\????\Echo\models\ggml-silero-v5.1.2.bin'";
+
 impl Screen {
     fn new(dark: bool) -> Self {
         // Pretends that everything is installed. No program is run here.
@@ -238,7 +245,7 @@ fn progress_of_a_transcription() {
         }
         screen.act(Action::Show(View::Session(ids[0].clone())));
         screen.save(&format!("processing-{theme}"));
-        screen.app().on_event(&ids[0], Event::Failed("whisper-cli: exit status 1\nout of memory".into()));
+        screen.app().on_event(&ids[0], Event::Failed(FAILURE.into()));
         screen.settle();
         screen.save(&format!("failed-{theme}"));
     }

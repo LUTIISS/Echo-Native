@@ -32,6 +32,7 @@ pub struct Job {
 
 #[derive(Clone, Debug)]
 pub enum Event {
+    /// Comes again when the work has to begin anew.
     Started,
     Fraction { fraction: f32, eta: Option<u64> },
     Language(String),
@@ -207,6 +208,7 @@ fn transcribe_track(
             }
             Progress::Language(language) => Event::Language(language),
             Progress::Segments(segments) => Event::Segments(segments),
+            Progress::Restarted => Event::Started,
         });
     })
 }

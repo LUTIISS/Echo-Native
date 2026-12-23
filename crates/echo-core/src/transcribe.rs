@@ -1,5 +1,6 @@
 //! Speech to text with whisper.cpp, run as a separate program so that a crash in the model cannot take Echo down.
 
+use std::collections::VecDeque;
 use std::io::{BufRead as _, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -46,6 +47,8 @@ pub enum Progress {
     Language(String),
     /// Text that has just been recognized, before the final clean-up.
     Segments(Vec<Segment>),
+    /// Everything so far was in vain, and the work begins again.
+    Restarted,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -86,37 +89,49 @@ pub fn transcribe(
     }
 
     let output = wav.with_extension("whisper");
-    let mut run = command(whisper);
-    run.arg("-m").arg(model).arg("-f").arg(wav).arg("-of").arg(&output);
-    run.args(["-oj", "-pp", "-ml", "80", "-sow", "-mc", "64", "-et", "2.2"]);
-    run.args(["-t", &threads().to_string(), "-l", options.language.as_deref().unwrap_or("auto")]);
-    if !options.use_gpu {
-        run.arg("-ng");
-    }
-    if let Some(vad) = &tools.vad {
-        // Only long pauses are cut out, with half a second to spare on both sides. Cutting closer to the words made
-        // "Мне важно" (it matters to me) come out as "Не важно" (it does not matter).
-        run.args(["--vad", "-vp", "500", "-vsd", "1500", "-vm"]).arg(vad);
-    }
-    if let Some(dir) = whisper.parent() {
-        // The shaders and libraries of a downloaded build sit next to the program.
-        run.current_dir(dir);
-    }
-
-    let mut language = None;
-    run_to_end(run, cancel, |line| {
-        if let Some(code) = parse_language(line) {
-            language = Some(language_name(code));
-            on_progress(Progress::Language(language_name(code)));
+    let recognize = |use_gpu: bool, on_progress: &mut dyn FnMut(Progress)| {
+        let mut run = command(whisper);
+        run.arg("-m").arg(model).arg("-f").arg(wav).arg("-of").arg(&output);
+        run.args(["-oj", "-pp", "-ml", "80", "-sow", "-mc", "64", "-et", "2.2"]);
+        run.args(["-t", &threads().to_string(), "-l", options.language.as_deref().unwrap_or("auto")]);
+        if !use_gpu {
+            run.arg("-ng");
         }
-        if let Some(fraction) = parse_progress(line) {
-            on_progress(Progress::Fraction(fraction));
+        if let Some(vad) = &tools.vad {
+            // Only long pauses are cut out, with half a second to spare on both sides. Cutting closer to the words made
+            // "Мне важно" (it matters to me) come out as "Не важно" (it does not matter).
+            run.args(["--vad", "-vp", "500", "-vsd", "1500", "-vm"]).arg(vad);
         }
-        if let Some(segment) = parse_live_segment(line) {
-            on_progress(Progress::Segments(vec![segment]));
+        if let Some(dir) = whisper.parent() {
+            // The shaders and libraries of a downloaded build sit next to the program.
+            run.current_dir(dir);
         }
-    })
-    .context("Whisper could not process this recording")?;
+        let mut language = None;
+        run_to_end(run, cancel, |line| {
+            if let Some(code) = parse_language(line) {
+                language = Some(language_name(code));
+                on_progress(Progress::Language(language_name(code)));
+            }
+            if let Some(fraction) = parse_progress(line) {
+                on_progress(Progress::Fraction(fraction));
+            }
+            if let Some(segment) = parse_live_segment(line) {
+                on_progress(Progress::Segments(vec![segment]));
+            }
+        })
+        .map(|()| language)
+    };
+    let mut result = recognize(options.use_gpu, &mut on_progress);
+    if let Err(error) = &result
+        && options.use_gpu
+        && !error.is::<Cancelled>()
+    {
+        // Graphics drivers fail in many ways. The processor is slower, but it can always do the work.
+        log::warn!("Whisper failed with the graphics card and starts over without it: {error:#}");
+        on_progress(Progress::Restarted);
+        result = recognize(false, &mut on_progress);
+    }
+    let language = result.context("Whisper could not process this recording")?;
 
     let json = PathBuf::from(format!("{}.json", output.display()));
     let bytes = std::fs::read(&json).context("Whisper produced no result")?;
@@ -139,12 +154,16 @@ pub fn transcribe(
     Ok(Transcript { segments, language, audio_duration })
 }
 
-/// Runs a program, passing on every line it prints. Fails with the last lines of its error output.
+/// Runs a program, passing on every line it prints. Fails with the last lines of its error output, and leaves more of
+/// them in the log.
 pub(crate) fn run_to_end(
     mut run: std::process::Command,
     cancel: &Cancel,
     mut on_line: impl FnMut(&str),
 ) -> Result<()> {
+    const LINES_IN_LOG: usize = 60;
+    const LINES_IN_ERROR: usize = 5;
+    let program = run.get_program().to_owned();
     let mut child = run.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (sender, lines) = mpsc::channel();
     // Both pipes are drained at once, or the program would stop when one of them fills up.
@@ -167,7 +186,7 @@ pub(crate) fn run_to_end(
     read(child.stderr.take().map(|p| Box::new(p) as _), true);
     drop(sender);
 
-    let mut errors: Vec<String> = Vec::new();
+    let mut errors: VecDeque<String> = VecDeque::new();
     loop {
         if cancel.is_cancelled() {
             let _ = child.kill();
@@ -177,10 +196,10 @@ pub(crate) fn run_to_end(
         match lines.recv_timeout(Duration::from_millis(100)) {
             Ok((is_error, line)) => {
                 on_line(&line);
-                if is_error {
-                    errors.push(line);
-                    if errors.len() > 8 {
-                        errors.remove(0);
+                if is_error && !line.is_empty() {
+                    errors.push_back(line);
+                    if errors.len() > LINES_IN_LOG {
+                        errors.pop_front();
                     }
                 }
             }
@@ -190,7 +209,10 @@ pub(crate) fn run_to_end(
     }
     let status = child.wait()?;
     if !status.success() {
-        bail!("{status}: {}", errors.join("\n"));
+        let errors = errors.make_contiguous();
+        log::error!("{}: {status}\n{}", program.display(), errors.join("\n"));
+        let last = &errors[errors.len().saturating_sub(LINES_IN_ERROR)..];
+        bail!("{status}\n{}", last.join("\n"));
     }
     Ok(())
 }
@@ -454,5 +476,51 @@ mod tests {
         let merged = merge_tracks(vec![bleed, reply.clone(), short.clone()], others);
         let mine: Vec<_> = merged.iter().filter(|s| s.speaker == Some(Speaker::Me)).map(|s| &s.text).collect();
         assert_eq!(mine, [&reply.text, &short.text]);
+    }
+
+    /// Runs a stand-in for whisper-cli on a loud second of sound. `arguments` tells what it was started with.
+    #[cfg(unix)]
+    fn transcribe_with(script: &str) -> (Result<Transcript>, Vec<Progress>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, content: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            path
+        };
+        let whisper = file("whisper-cli", format!("#!/bin/sh\narguments=\" $* \"\n{script}").as_bytes());
+        std::fs::set_permissions(&whisper, PermissionsExt::from_mode(0o755)).unwrap();
+        let tools = Tools { whisper: Some(whisper), model: Some(file("model", b"")), ..Tools::default() };
+        let wav = file("track.wav", &[0x20; WAV_HEADER as usize + 2 * WHISPER_RATE as usize]);
+        let mut progress = Vec::new();
+        let options = Options { use_gpu: true, ..Options::default() };
+        let result = transcribe(&tools, &wav, &options, &Cancel::default(), |step| progress.push(step));
+        (result, progress)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_a_working_graphics_card_the_processor_does_it() {
+        let (transcript, progress) = transcribe_with(
+            r#"
+            case "$arguments" in *" -ng "*) ;; *)
+                echo '[00:00:00.000 --> 00:00:01.000]  Половина'
+                echo 'ggml_vulkan: device lost' >&2
+                exit 3 ;;
+            esac
+            while [ "$1" != -of ]; do shift; done
+            echo '{"transcription": [{"offsets": {"from": 0, "to": 1000}, "text": " Всё целиком"}]}' > "$2.json"
+            "#,
+        );
+        assert_eq!(transcript.unwrap().segments[0].text, "Всё целиком");
+        assert!(matches!(progress[..], [Progress::Segments(_), Progress::Restarted]), "{progress:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_error_tells_how_the_program_ended() {
+        let (transcript, _) = transcribe_with("seq 100 >&2; echo >&2; exit 7");
+        let error = format!("{:#}", transcript.unwrap_err());
+        assert_eq!(error, "Whisper could not process this recording: exit status: 7\n96\n97\n98\n99\n100");
     }
 }
