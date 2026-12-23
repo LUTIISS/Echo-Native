@@ -269,6 +269,7 @@ fn banner(ui: &mut Ui, message: &str) {
     let row = strip(ui, 36.0).shrink2(vec2(PAD, 0.0));
     let place = row.with_max_y(row.top() + 28.0);
     ui.painter().rect_filled(place, radius::SM, palette.surface);
+    widgets::read_aloud(ui, place, "banner", message);
     let message = line(ui, message, font(12.0, Weight::Regular), palette.secondary, place.width() - 32.0);
     paint(ui.painter(), message, Align2::LEFT_CENTER, pos2(place.left() + PAD, place.center().y));
 }
@@ -283,8 +284,8 @@ fn no_text(app: &mut EchoApp, ui: &Ui, area: Rect, entry: &Entry) {
         return;
     }
     let button = Rect::from_center_size(pos2(area.center().x, bottom + 38.0), vec2(190.0, 36.0));
-    let ready = app.missing_tools().is_none();
-    if Button::new(&t.transcribe, ButtonKind::Primary).enabled(ready).show_in(ui, button).clicked() {
+    // Always there: without the model a click says what is missing, and a dead button would say nothing.
+    if Button::new(&t.transcribe, ButtonKind::Primary).show_in(ui, button).clicked() {
         app.act(Action::Transcribe(entry.id.clone()));
     }
 }

@@ -1,0 +1,366 @@
+//! The real window without a screen, on a made-up library (`fixtures/make-library.mjs`). Shared by the tests of the app.
+#![allow(dead_code, reason = "every test file uses its own part")]
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use echo::EchoApp;
+use echo::ai::State;
+use echo::app::Action;
+use echo::record::Live;
+use echo_ai::chat::Model;
+use echo_capture::{App, TrackStatus};
+use echo_core::live::Text;
+use echo_core::settings::Settings;
+use echo_core::tools::Tools;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+
+/// What the stand-in for Claude Code answers to everything.
+pub const ANSWER: &str = "## Кратко\nВсё решили. [00:01]\n- [ ] Сделать макеты";
+
+pub struct Screen {
+    pub harness: Harness<'static, EchoApp>,
+    _library: Option<tempfile::TempDir>,
+}
+
+/// Pretends that everything is installed. None of it can be started, so a job that is begun by mistake fails at
+/// once and no real program is ever run.
+pub fn installed() -> Tools {
+    let nowhere = |name: &str| Some(Path::new("no such folder").join(name));
+    Tools {
+        ffmpeg: nowhere("ffmpeg"),
+        whisper: nowhere("whisper-cli"),
+        live: nowhere("whisper-live"),
+        model: nowhere("ggml-large-v3-turbo.bin"),
+        vad: nowhere("silero.bin"),
+    }
+}
+
+/// The made-up library, with an empty file where the sound of the first recording would be: enough for the player to
+/// show up. It is never played here.
+pub fn fill_library(dir: &Path) {
+    copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/library"), dir);
+    let media = dir.join(".echo/media");
+    std::fs::create_dir_all(&media).unwrap();
+    std::fs::write(media.join(format!("{}.m4a", id(1))), "").unwrap();
+}
+
+static REAL_TOOLS: std::sync::OnceLock<Tools> = std::sync::OnceLock::new();
+
+/// What is really installed on this computer, for the few tests that are ignored unless somebody asks for them.
+pub fn real_tools() -> Tools {
+    use_stand_ins();
+    REAL_TOOLS.get().cloned().expect("looked for before anything else")
+}
+
+/// Every test begins with this, or it would talk to the real programs of somebody's subscription.
+pub fn use_stand_ins() {
+    echo_ai::program::STAND_INS.get_or_init(|| {
+        // Looked for before Echo's own folder is moved away below: the real model is in the real one.
+        REAL_TOOLS.get_or_init(Tools::find);
+        // One folder per test file, made anew every time, so that nothing piles up in the temporary folder.
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("stand-ins").join(env!("CARGO_CRATE_NAME"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        echo_stand_in::place(&dir, "claude");
+        std::fs::write(dir.join("claude-answer"), ANSWER).unwrap();
+        // Whatever Echo keeps in its own folder stays here as well: no test writes where the real Echo works.
+        echo_core::settings::DATA_DIR.get_or_init(|| dir.join("data"));
+        dir
+    });
+}
+
+pub fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for item in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(item.file_name());
+        if item.path().is_dir() {
+            copy(&item.path(), &target);
+        } else {
+            std::fs::copy(item.path(), target).unwrap();
+        }
+    }
+}
+
+impl Screen {
+    pub fn new(dark: bool) -> Self {
+        Self::with_tools(dark, installed())
+    }
+
+    pub fn with_tools(dark: bool, tools: Tools) -> Self {
+        let library = tempfile::tempdir().unwrap();
+        fill_library(library.path());
+        let settings = Settings {
+            ui_language: Some("ru".into()),
+            dark: Some(dark),
+            library_dir: Some(library.path().to_owned()),
+            ..Settings::default()
+        };
+        Self::build(settings, None, tools, Some(library))
+    }
+
+    /// Starts Echo the way `ECHO_SANDBOX` does: the settings and the library are in `home` and stay there, so a
+    /// second start finds what the first one has left. Never the real settings, and never the real library.
+    pub fn start(home: &Path) -> Self {
+        let library = home.join("library");
+        if !library.exists() {
+            fill_library(&library);
+        }
+        let path = home.join("settings.json");
+        let settings = Settings { library_dir: Some(library), ..Settings::load(&path) };
+        Self::build(settings, Some(path), installed(), None)
+    }
+
+    fn build(settings: Settings, path: Option<PathBuf>, tools: Tools, library: Option<tempfile::TempDir>) -> Self {
+        use_stand_ins();
+        let theme = if settings.dark == Some(false) { egui::Theme::Light } else { egui::Theme::Dark };
+        let mut builder = Harness::builder().with_size([1300.0, 750.0]).with_pixels_per_point(2.0).with_theme(theme);
+        if path.is_some() {
+            // As in the real window: a letter that the fonts of Echo lack is drawn as a box, or by a font of the
+            // system. The other tests stay strict, so that no text of Echo itself ever needs that.
+            builder = builder.allow_missing_glyphs();
+        }
+        let harness = builder.with_step_dt(0.25).wgpu().build_eframe(|cc| {
+            let mut app = EchoApp::with_settings(&cc.egui_ctx, settings, path, tools);
+            app.today = Some("2026-12-22".parse().unwrap());
+            app.user = "Sergey".into();
+            app.sources.frozen = true;
+            app.sources.apps = [("Google Chrome", true), ("zoom.us", false), ("Telegram", false)]
+                .map(|(name, is_playing)| App {
+                    id: format!("/Applications/{name}.app"),
+                    name: name.into(),
+                    is_playing,
+                })
+                .to_vec();
+            app.sources.microphones = vec!["MacBook Pro Microphone".into()];
+            app
+        });
+        let mut screen = Self { harness, _library: library };
+        screen.settle();
+        screen
+    }
+
+    pub fn app(&mut self) -> &mut EchoApp {
+        self.harness.state_mut()
+    }
+
+    /// Lets animations finish. Screens with a clock or a spinner never stop on their own.
+    pub fn settle(&mut self) {
+        self.harness.run_steps(6);
+        let start = std::time::Instant::now();
+        while self.app().is_busy() {
+            assert!(start.elapsed() < Duration::from_secs(20), "the library never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.harness.run_steps(6);
+    }
+
+    pub fn act(&mut self, action: Action) {
+        self.app().act(action);
+        self.settle();
+    }
+
+    pub fn click(&mut self, label: &str) {
+        self.harness.get_by_label(label).click();
+        self.settle();
+    }
+
+    pub fn right_click(&mut self, label: &str) {
+        self.harness.get_by_label(label).click_secondary();
+        self.settle();
+    }
+
+    pub fn press(&mut self, key: egui::Key) {
+        self.harness.key_press(key);
+        self.settle();
+    }
+
+    /// Goes on drawing until something has happened on another thread.
+    pub fn wait(&mut self, what: &str, mut happened: impl FnMut(&mut EchoApp) -> bool) {
+        let start = std::time::Instant::now();
+        while !happened(self.app()) {
+            assert!(start.elapsed() < Duration::from_secs(20), "still waiting: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+            self.harness.step();
+        }
+        self.settle();
+    }
+
+    /// Whether these words can be read somewhere on the screen, also as a part of a longer text.
+    pub fn shows(&mut self, words: &str) -> bool {
+        self.harness.query_all_by_label_contains(words).next().is_some()
+    }
+
+    /// Whether there is something with exactly this name: a button, an entry, a field.
+    pub fn has(&mut self, label: &str) -> bool {
+        self.harness.query_all_by_label(label).next().is_some()
+    }
+
+    /// For a name that is on the screen more than once. Windows above the others, such as a question, come last.
+    pub fn click_last(&mut self, label: &str) {
+        self.harness.get_all_by_label(label).last().expect("nothing with this name").click();
+        self.settle();
+    }
+
+    pub fn click_first(&mut self, label: &str) {
+        self.harness.get_all_by_label(label).next().expect("nothing with this name").click();
+        self.settle();
+    }
+
+    pub fn click_with(&mut self, label: &str, modifiers: egui::Modifiers) {
+        self.harness.get_by_label(label).click_modifiers(modifiers);
+        self.settle();
+    }
+
+    pub fn type_text(&mut self, text: &str) {
+        self.harness.event(egui::Event::Text(text.into()));
+        self.settle();
+    }
+
+    /// Files arrive from the Finder or the Explorer.
+    pub fn drop_files(&mut self, files: &[PathBuf]) {
+        #[derive(Debug)]
+        struct Dropped(PathBuf);
+        impl egui::DroppedFile for Dropped {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|error| error.to_string())
+            }
+        }
+        let dropped = files.iter().map(|file| std::sync::Arc::new(Dropped(file.clone())) as egui::DroppedFileHandle);
+        self.harness.input_mut().dropped_files = dropped.collect();
+        self.settle();
+    }
+
+    fn window(&mut self) -> &mut egui::ViewportInfo {
+        self.harness.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).expect("there is a window")
+    }
+
+    /// What the system knows about the window: whether it is in front, fills the screen, and so on.
+    pub fn set_window(&mut self, change: impl FnOnce(&mut egui::ViewportInfo)) {
+        change(self.window());
+    }
+
+    /// What the window has been told to do in the last frame.
+    pub fn commands(&self) -> Vec<egui::ViewportCommand> {
+        let window = self.harness.output().viewport_output.get(&egui::ViewportId::ROOT);
+        window.map(|window| window.commands.clone()).unwrap_or_default()
+    }
+
+    /// Somebody closes the window, or the system asks it to close. Returns what the window answers.
+    pub fn close(&mut self) -> Vec<egui::ViewportCommand> {
+        self.window().events.push(egui::ViewportEvent::Close);
+        self.harness.step();
+        let commands = self.commands();
+        self.settle();
+        commands
+    }
+
+    /// Does something and returns what the window was told in the frame in which it happened.
+    pub fn commands_after(&mut self, action: impl FnOnce(&mut Self)) -> Vec<egui::ViewportCommand> {
+        action(self);
+        self.harness.step();
+        let commands = self.commands();
+        self.settle();
+        commands
+    }
+
+    /// Does something and returns what it has put on the clipboard.
+    pub fn copied_after(&mut self, action: impl FnOnce(&mut Self)) -> Option<String> {
+        action(self);
+        self.harness.step();
+        let commands = &self.harness.output().platform_output.commands;
+        let copied = commands.iter().find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        });
+        self.settle();
+        copied
+    }
+
+    /// The middle of something on the screen, to drag it or to drop something on it.
+    pub fn place_of(&mut self, label: &str) -> egui::Pos2 {
+        self.harness.get_by_label(label).rect().center()
+    }
+
+    /// Takes one thing with the mouse and lets it go above another.
+    pub fn drag(&mut self, from: &str, to: &str) {
+        let (from, to) = (self.place_of(from), self.place_of(to));
+        self.harness.hover_at(from);
+        self.harness.drag_at(from);
+        // A hand never moves in one jump, and a short twitch is not a drag yet.
+        for step in 1..=4 {
+            self.harness.hover_at(from + (to - from) * (step as f32 / 4.0));
+        }
+        self.harness.run_steps(2);
+        self.harness.drop_at(to);
+        self.settle();
+    }
+
+    /// The names of the recordings that can be seen in the list on the left, from the top.
+    pub fn listed(&mut self) -> Vec<String> {
+        let today = self.app().today();
+        let app = self.app();
+        app.sidebar.visible(&app.entries, today).iter().map(|entry| entry.file_name.clone()).collect()
+    }
+
+    pub fn names(&mut self) -> Vec<String> {
+        self.app().entries.iter().map(|entry| entry.file_name.clone()).collect()
+    }
+
+    pub fn save(&mut self, name: &str) {
+        let picture = self.save_any(name);
+        assert_eq!((picture.width(), picture.height()), (2600, 1500));
+    }
+
+    /// Also for windows of another size.
+    pub fn save_any(&mut self, name: &str) -> image::RgbaImage {
+        let picture = self.harness.render().unwrap();
+        if let Some(dir) = std::env::var_os("ECHO_SCREENS").map(PathBuf::from) {
+            std::fs::create_dir_all(&dir).unwrap();
+            picture.save(dir.join(format!("{name}.png"))).unwrap();
+        }
+        picture
+    }
+}
+
+pub fn id(number: u32) -> String {
+    format!("00000000-0000-4000-8000-{number:012}")
+}
+
+pub fn talking(elapsed: u64) -> Live {
+    let mut live = Live {
+        elapsed: Duration::from_secs(elapsed),
+        call: Some(TrackStatus { level: 0.4, heard: true, ..TrackStatus::default() }),
+        microphone: Some(TrackStatus { level: 0.1, heard: true, ..TrackStatus::default() }),
+        ..Live::default()
+    };
+    for bar in 0..64 {
+        let wave = |speed: f32, shift: f32| {
+            ((bar as f32 * speed + shift).sin().abs() * (bar as f32 * 0.31).cos().abs()).max(0.004)
+        };
+        live.history[0].push_back(if bar % 23 < 15 { wave(0.9, 0.0) } else { 0.003 });
+        live.history[1].push_back(if bar % 23 < 15 { 0.002 } else { wave(1.3, 2.0) * 0.5 });
+    }
+    live
+}
+
+pub fn connected(screen: &mut Screen) {
+    let models = [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")];
+    let app = screen.app();
+    app.settings.ai.service = Some("claude".into());
+    app.ai.state = State::Ready(models.map(|(id, name)| Model { id: id.into(), name: name.into() }).to_vec());
+}
+
+pub fn call_text(screen: &mut Screen) -> Text {
+    let mut phrases = screen.app().entry(&id(1)).unwrap().segments[..8].to_vec();
+    for (index, phrase) in phrases.iter_mut().enumerate() {
+        phrase.start_time = 690.0 + index as f64 * 8.0;
+    }
+    let drafts = [String::new(), "Тогда берём первый вариант, а второй давайте".to_owned()];
+    Text { is_ready: true, phrases, drafts, ..Text::default() }
+}

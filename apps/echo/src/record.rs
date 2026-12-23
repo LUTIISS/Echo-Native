@@ -143,11 +143,20 @@ fn idle(app: &mut EchoApp, ui: &mut Ui) {
             pos2(row.right() - 16.0, row.center().y + 16.0),
         )
     };
+    let can_write = app.tools.live.is_some() && app.tools.model.is_some();
+    // Without the model the switch cannot be turned on, and people should not have to guess why.
+    let needs_model = app.tools.model.is_none();
     for (index, label) in [&t.call_sound, &t.microphone, &t.project, &t.live_text].into_iter().enumerate() {
         let row = row(index as f32);
+        let explained = index == 3 && needs_model;
         let label =
             line(ui, label, font(15.0, Weight::Regular), palette.foreground, if index == 3 { 340.0 } else { 150.0 });
-        paint(ui.painter(), label, Align2::LEFT_CENTER, pos2(row.left() + 16.0, row.center().y));
+        let lift = if explained { 9.0 } else { 0.0 };
+        paint(ui.painter(), label, Align2::LEFT_CENTER, pos2(row.left() + 16.0, row.center().y - lift));
+        if explained {
+            let reason = line(ui, &t.live_text_needs_model, font(12.0, Weight::Regular), palette.secondary, 340.0);
+            paint(ui.painter(), reason, Align2::LEFT_CENTER, pos2(row.left() + 16.0, row.center().y + 11.0));
+        }
         if index > 0 {
             let divider = row.shrink2(vec2(16.0, 0.0)).x_range();
             ui.painter().hline(divider, row.top(), Stroke::new(1.0, palette.card_divider));
@@ -188,9 +197,11 @@ fn idle(app: &mut EchoApp, ui: &mut Ui) {
         app.settings.call_folder = chosen;
         app.act(Action::SaveSettings);
     }
-    let can_write = app.tools.live.is_some() && app.tools.model.is_some();
     let end = pos2(card.right() - 16.0, row(3.0).center().y);
-    if let Some(on) = widgets::switch(ui, end, "live text", &t.live_text, app.settings.live_text && can_write) {
+    let label = if needs_model { format!("{}. {}", t.live_text, t.live_text_needs_model) } else { t.live_text.clone() };
+    if let Some(on) = widgets::switch(ui, end, "live text", &label, app.settings.live_text && can_write)
+        && can_write
+    {
         app.settings.live_text = on;
         app.act(Action::SaveSettings);
     }
@@ -207,7 +218,9 @@ fn idle(app: &mut EchoApp, ui: &mut Ui) {
         let message = if denied { t.microphone_denied.clone() } else { format!("{}. {error}", t.recording_failed) };
         let message =
             widgets::centered(ui, &message, font(12.0, Weight::Medium), palette.destructive_text, WIDTH, 17.0);
-        let bottom = paint(ui.painter(), message, Align2::CENTER_TOP, pos2(x, y + 14.0)).bottom();
+        let place = paint(ui.painter(), message.clone(), Align2::CENTER_TOP, pos2(x, y + 14.0));
+        widgets::read_aloud(ui, place, "error", message.text());
+        let bottom = place.bottom();
         let button = Rect::from_center_size(pos2(x, bottom + 26.0), vec2(200.0, 28.0));
         let button =
             denied.then(|| Button::new(&t.open_system_settings, ButtonKind::Outline).small().show_in(ui, button));
@@ -266,6 +279,7 @@ fn running(app: &mut EchoApp, ui: &mut Ui) {
         let place = Rect::from_min_size(pos2(card.left(), y), vec2(WIDTH, height));
         ui.painter().rect_filled(place, radius::LG, RECORDING.gamma_multiply(0.14));
         paint(ui.painter(), text, Align2::LEFT_TOP, place.min + vec2(16.0, 12.0));
+        widgets::read_aloud(ui, place, "warning", warning.text);
         let button = Rect::from_min_size(pos2(place.left() + 16.0, place.bottom() - 40.0), vec2(200.0, 28.0));
         let button = (!warning.is_lost)
             .then(|| Button::new(&t.open_system_settings, ButtonKind::Outline).small().show_in(ui, button));

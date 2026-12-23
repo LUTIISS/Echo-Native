@@ -130,7 +130,8 @@ impl Sidebar {
 
     /// Entries that pass every filter, in the chosen order.
     pub fn visible(&self, entries: &[Arc<Entry>], today: jiff::civil::Date) -> Vec<Arc<Entry>> {
-        let search = self.search.trim().to_lowercase();
+        // Pasted from a file name of a Mac, a word may have its letters in pieces. The names in the library are whole.
+        let search = text::composed(self.search.trim()).to_lowercase();
         let mut visible: Vec<Arc<Entry>> = entries
             .iter()
             .filter(|entry| self.folder.is_none() || entry.folder_id == self.folder)
@@ -360,36 +361,33 @@ fn filters(app: &mut EchoApp, ui: &mut Ui) {
     let sort = Rect::from_center_size(pos2(row.right() - 25.0, row.center().y - 2.0), vec2(30.0, 22.0));
     let chips = Rect::from_min_max(pos2(row.left() + PAD, row.top() + 2.0), pos2(sort.left() - 4.0, row.top() + 24.0));
     widgets::inside(ui, chips, "chips", |ui| {
-        ScrollArea::horizontal().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (filter, label) in [
-                    (DateFilter::All, &t.filter_all),
-                    (DateFilter::Today, &t.filter_today),
-                    (DateFilter::Yesterday, &t.filter_yesterday),
-                    (DateFilter::Week, &t.filter7d),
-                    (DateFilter::Month, &t.filter30d),
-                ] {
-                    let active = app.sidebar.filter == filter;
-                    let weight = if active { Weight::Semibold } else { Weight::Regular };
-                    let color = if active { palette.background } else { palette.secondary };
-                    let label_galley = line(ui, label, font(12.0, weight), color, 200.0);
-                    let size = vec2(label_galley.size().x + 20.0, 22.0);
-                    let (chip, _) = ui.allocate_exact_size(size, Sense::hover());
-                    let response = clickable(ui, chip, ("filter", label), label);
-                    let hover = widgets::feedback(ui, &response).hover;
-                    let fill = if active {
-                        palette.foreground
-                    } else {
-                        widgets::blend(palette.surface_raised, palette.highlight, hover)
-                    };
-                    ui.painter().rect_filled(chip, 11.0, fill);
-                    paint(ui.painter(), label_galley, Align2::CENTER_CENTER, chip.center());
-                    if response.clicked() {
-                        app.sidebar.filter = filter;
-                    }
+        widgets::chip_row(ui, palette.chrome, |ui| {
+            for (filter, label) in [
+                (DateFilter::All, &t.filter_all),
+                (DateFilter::Today, &t.filter_today),
+                (DateFilter::Yesterday, &t.filter_yesterday),
+                (DateFilter::Week, &t.filter7d),
+                (DateFilter::Month, &t.filter30d),
+            ] {
+                let active = app.sidebar.filter == filter;
+                let weight = if active { Weight::Semibold } else { Weight::Regular };
+                let color = if active { palette.background } else { palette.secondary };
+                let label_galley = line(ui, label, font(12.0, weight), color, 200.0);
+                let size = vec2(label_galley.size().x + 20.0, 22.0);
+                let (chip, _) = ui.allocate_exact_size(size, Sense::hover());
+                let response = clickable(ui, chip, ("filter", label), label);
+                let hover = widgets::feedback(ui, &response).hover;
+                let fill = if active {
+                    palette.foreground
+                } else {
+                    widgets::blend(palette.surface_raised, palette.highlight, hover)
+                };
+                ui.painter().rect_filled(chip, 11.0, fill);
+                paint(ui.painter(), label_galley, Align2::CENTER_CENTER, chip.center());
+                if response.clicked() {
+                    app.sidebar.filter = filter;
                 }
-            });
+            }
         });
     });
     let response = icon_button(ui, sort, icons::SORT_ASCENDING, 14.0, &t.sort_by);
@@ -423,36 +421,33 @@ fn tag_chips(app: &mut EchoApp, ui: &mut Ui) {
     let row = strip(ui, 28.0).shrink2(vec2(PAD, 0.0));
     let mut actions = Vec::new();
     widgets::inside(ui, row.with_max_y(row.top() + 20.0), "tags", |ui| {
-        ScrollArea::horizontal().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for tag in &app.meta.tags {
-                    let active = app.sidebar.tag.as_ref() == Some(&tag.id);
-                    let color = tag_color(&tag.color);
-                    let weight = if active { Weight::Semibold } else { Weight::Regular };
-                    let name =
-                        line(ui, &tag.name, font(10.0, weight), if active { color } else { palette.secondary }, 120.0);
-                    let (chip, _) = ui.allocate_exact_size(vec2(name.size().x + 25.0, 18.0), Sense::hover());
-                    let response = clickable(ui, chip, ("tag", &tag.id), &tag.name);
-                    let (fill, border) = if active {
-                        (color.gamma_multiply(0.19), color.gamma_multiply(0.38))
-                    } else {
-                        (Color32::TRANSPARENT, palette.border)
-                    };
-                    ui.painter().rect(chip, 9.0, fill, Stroke::new(1.0, border), StrokeKind::Inside);
-                    ui.painter().circle_filled(pos2(chip.left() + 11.0, chip.center().y), 3.0, color);
-                    paint(ui.painter(), name, Align2::LEFT_CENTER, pos2(chip.left() + 17.0, chip.center().y));
-                    widgets::context_menu(&response, 160.0, |ui| {
-                        if (MenuItem { destructive: true, ..MenuItem::new(&t.remove_tag) }).show(ui) {
-                            actions.push(Action::Ask(Dialog::DeleteTag(tag.id.clone())));
-                            ui.close();
-                        }
-                    });
-                    if response.clicked() {
-                        app.sidebar.tag = (!active).then(|| tag.id.clone());
+        widgets::chip_row(ui, palette.chrome, |ui| {
+            for tag in &app.meta.tags {
+                let active = app.sidebar.tag.as_ref() == Some(&tag.id);
+                let color = tag_color(&tag.color);
+                let weight = if active { Weight::Semibold } else { Weight::Regular };
+                let name =
+                    line(ui, &tag.name, font(10.0, weight), if active { color } else { palette.secondary }, 120.0);
+                let (chip, _) = ui.allocate_exact_size(vec2(name.size().x + 25.0, 18.0), Sense::hover());
+                let response = clickable(ui, chip, ("tag", &tag.id), &tag.name);
+                let (fill, border) = if active {
+                    (color.gamma_multiply(0.19), color.gamma_multiply(0.38))
+                } else {
+                    (Color32::TRANSPARENT, palette.border)
+                };
+                ui.painter().rect(chip, 9.0, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+                ui.painter().circle_filled(pos2(chip.left() + 11.0, chip.center().y), 3.0, color);
+                paint(ui.painter(), name, Align2::LEFT_CENTER, pos2(chip.left() + 17.0, chip.center().y));
+                widgets::context_menu(&response, 160.0, |ui| {
+                    if (MenuItem { destructive: true, ..MenuItem::new(&t.remove_tag) }).show(ui) {
+                        actions.push(Action::Ask(Dialog::DeleteTag(tag.id.clone())));
+                        ui.close();
                     }
+                });
+                if response.clicked() {
+                    app.sidebar.tag = (!active).then(|| tag.id.clone());
                 }
-            });
+            }
         });
     });
     app.actions.append(&mut actions);

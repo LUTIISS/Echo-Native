@@ -427,6 +427,125 @@ mod tests {
         assert!(Hint::for_test(Kind::Now, 1.0, "", State::Writing).is_visible(), "a button must react at once");
     }
 
+    fn writing(id: u64, kind: Kind) -> Hint {
+        Hint { id, kind, answer: String::new(), at: 12.0, state: State::Writing }
+    }
+
+    fn heard(question: &str) -> Kind {
+        Kind::Heard(question.into())
+    }
+
+    fn phrase(id: &str, start: f64, speaker: Speaker) -> Segment {
+        Segment { id: id.into(), start_time: start, end_time: start + 2.0, text: id.into(), speaker: Some(speaker) }
+    }
+
+    fn answers(talk: &Talk) -> Vec<(&str, &State)> {
+        talk.hints.iter().map(|hint| (hint.answer.as_str(), &hint.state)).collect()
+    }
+
+    /// Two questions are being answered in two programs that know nothing of each other.
+    #[test]
+    fn every_piece_of_an_answer_finds_its_own_question() {
+        let mut talk =
+            Talk { hints: vec![writing(1, Kind::Now), writing(2, heard("А сроки?"))], ..Talk::default() };
+        talk.receive(Event::Text(1, "Назовите ".into()));
+        talk.receive(Event::Text(2, "Две недели".into()));
+        talk.receive(Event::Text(1, "цену".into()));
+        talk.receive(Event::Text(9, "чужое".into()));
+        talk.receive(Event::Done(1));
+        talk.receive(Event::Text(1, ", опоздало".into()));
+        assert_eq!(answers(&talk), [("Назовите цену", &State::Done), ("Две недели", &State::Writing)]);
+        assert!(talk.problem.is_none());
+    }
+
+    #[test]
+    fn silence_after_the_button_is_a_failure_and_silence_about_their_question_is_an_answer() {
+        let hints = vec![writing(1, Kind::Now), writing(2, heard("Меня слышно?")), writing(3, heard("Алло, вы тут?"))];
+        let mut talk = Talk { hints, ..Talk::default() };
+        talk.receive(Event::Done(1));
+        // The model has decided that this needs no help, in its own way and by saying nothing at all.
+        talk.receive(Event::Text(2, "-".into()));
+        talk.receive(Event::Done(2));
+        talk.receive(Event::Done(3));
+        assert_eq!(answers(&talk), [("", &State::Failed(Problem::Empty))]);
+    }
+
+    #[test]
+    fn only_a_lost_connection_ends_the_hints() {
+        let mut talk = Talk { hints: vec![writing(1, Kind::Now), writing(2, Kind::Now)], ..Talk::default() };
+        // The service is there, and has said no to this one question.
+        talk.receive(Event::Failed(1, Problem::Said("You have hit your limit".into())));
+        assert!(talk.problem.is_none());
+        assert_eq!(talk.hints[0].state, State::Failed(Problem::Said("You have hit your limit".into())));
+        talk.receive(Event::Failed(2, Problem::SignedOut));
+        assert_eq!(talk.problem, Some(Problem::SignedOut));
+        assert!(!talk.is_connected());
+
+        let mut talk = Talk::default();
+        talk.receive(Event::Closed(Problem::NotInstalled));
+        assert_eq!(talk.problem, Some(Problem::NotInstalled), "also before the first question");
+    }
+
+    #[test]
+    fn a_stopped_answer_is_kept_if_it_has_said_something() {
+        let mut started = writing(2, Kind::Now);
+        started.answer = "Начните с цены".into();
+        let mut talk = Talk { hints: vec![started], ..Talk::default() };
+        talk.stop();
+        talk.stop();
+        assert_eq!(answers(&talk), [("Начните с цены", &State::Done)]);
+        talk.receive(Event::Text(2, ", а потом".into()));
+        assert_eq!(talk.hints[0].answer, "Начните с цены", "what arrives after the stop is not wanted");
+
+        talk.hints.push(writing(3, heard("А сроки?")));
+        talk.stop();
+        assert_eq!(talk.hints.len(), 1, "an empty card would only be in the way");
+    }
+
+    #[test]
+    fn a_call_keeps_its_text_and_the_hints_that_said_something() {
+        let done = |kind: Kind, answer: &str, state: State| Hint { answer: answer.into(), state, ..writing(1, kind) };
+        let failed = State::Failed(Problem::Ended);
+        let hints = vec![
+            done(heard("Сколько это стоит?"), "От 300 тысяч", State::Done),
+            done(Kind::Now, "Спросите про сроки", State::Done),
+            done(Kind::Aside("Что с договором?".into()), "Договор обсуждали в", failed.clone()),
+            done(heard("Меня слышно?"), "-", State::Done),
+            done(Kind::Now, "", failed),
+            writing(1, Kind::Now),
+        ];
+        let text = live::Text {
+            phrases: vec![phrase("Здравствуйте", 1.0, Speaker::Others), phrase("Добрый день", 4.0, Speaker::Me)],
+            ..live::Text::default()
+        };
+        let (phrases, notes) = Talk { hints, text, ..Talk::default() }.finish(Duration::ZERO);
+        assert_eq!(phrases.len(), 2);
+        let kept: Vec<(&str, &str)> = notes.iter().map(|note| (note.question.as_str(), note.answer.as_str())).collect();
+        assert_eq!(
+            kept,
+            [
+                ("Сколько это стоит?", "От 300 тысяч"),
+                ("", "Спросите про сроки"),
+                ("Что с договором?", "Договор обсуждали в")
+            ]
+        );
+        assert!(notes.iter().all(|note| note.at == Some(12.0)), "each one remembers its moment in the call");
+    }
+
+    /// Without a model the text is written down all the same, and nothing is asked of anybody.
+    #[test]
+    fn a_call_without_a_model_only_writes_down() {
+        let mut talk = Talk::default();
+        let now = Duration::from_secs(10);
+        talk.hear(live::Event::Phrase(phrase("А сколько это будет стоить?", 5.0, Speaker::Others)), now, true);
+        talk.hear(live::Event::Phrase(phrase("эхо из колонок", 6.0, Speaker::Me)), now, true);
+        talk.hear(live::Event::Gone("эхо из колонок".into()), now, true);
+        talk.ask(Kind::Now, now);
+        assert!(talk.hints.is_empty() && !talk.is_connected());
+        assert_eq!(talk.text.phrases.len(), 1);
+        assert_eq!(talk.untold.len(), 1, "a model that is connected later is told what it has missed, and no more");
+    }
+
     #[test]
     fn earlier_calls_are_part_of_the_background() {
         let earlier = |name: &str| Earlier {

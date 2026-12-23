@@ -99,6 +99,44 @@ fn describe(ui: &Ui, response: &Response, label: &str) {
     }
 }
 
+/// A row of chips that can be pushed sideways when it is longer than its place. The scroll bar of egui would lie
+/// across the lower half of the chips and take their clicks, so there is none: a fading edge shows that there is more.
+pub fn chip_row(ui: &mut Ui, background: Color32, content: impl FnOnce(&mut Ui)) {
+    const FADE: f32 = 18.0;
+    let bars = egui::scroll_area::ScrollBarVisibility::AlwaysHidden;
+    let shown = egui::ScrollArea::horizontal().scroll_bar_visibility(bars).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            content(ui);
+        });
+    });
+    let (place, offset) = (shown.inner_rect, shown.state.clamped_offset().x);
+    let clear = Color32::TRANSPARENT;
+    let fade = |from: f32, to: f32| {
+        let mut mesh = egui::Mesh::default();
+        for (x, color) in [(from, background), (to, clear), (to, clear), (from, background)] {
+            let y = if mesh.vertices.len() < 2 { place.top() } else { place.bottom() };
+            mesh.colored_vertex(pos2(x, y), color);
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        ui.painter().with_clip_rect(place).add(Shape::mesh(mesh));
+    };
+    if offset > 0.5 {
+        fade(place.left(), place.left() + FADE);
+    }
+    if offset + place.width() < shown.content_size.x - 0.5 {
+        fade(place.right(), place.right() - FADE);
+    }
+}
+
+/// Gives a painted text a place in the tree that screen readers walk through. Painting alone is silent, and a
+/// warning that only eyes can find is no warning for everybody.
+pub fn read_aloud(ui: &Ui, rect: Rect, id: impl egui::AsIdSalt, text: &str) {
+    let response = ui.interact(rect, ui.scope_id().with(("read aloud", id)), Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+}
+
 // Buttons
 
 /// A square button with only an icon. The name appears as a tooltip.
@@ -625,10 +663,12 @@ pub fn confirm(ui: &Ui, title: &str, text: &str, back: &str, action: &str) -> Op
     let modal = egui::Modal::new(Id::unique("confirm")).frame(frame).backdrop_color(Color32::from_black_alpha(102));
     let shown = modal.show(ui.ctx(), |ui| {
         ui.set_width(300.0);
-        let title = paragraph(ui, title, font(15.0, Weight::Semibold), palette.foreground, 300.0, 20.0);
-        let text = paragraph(ui, text, font(13.0, Weight::Regular), palette.secondary, 300.0, 19.5);
-        for (galley, space) in [(title, 8.0), (text, 20.0)] {
-            let (rect, _) = ui.allocate_exact_size(vec2(300.0, galley.size().y), Sense::hover());
+        let title_text = paragraph(ui, title, font(15.0, Weight::Semibold), palette.foreground, 300.0, 20.0);
+        let body = paragraph(ui, text, font(13.0, Weight::Regular), palette.secondary, 300.0, 19.5);
+        for (galley, words, space) in [(title_text, title, 8.0), (body, text, 20.0)] {
+            let (rect, response) = ui.allocate_exact_size(vec2(300.0, galley.size().y), Sense::hover());
+            // The question is painted, so a screen reader would otherwise find two buttons and nothing to decide.
+            response.widget_info(|| WidgetInfo::labeled(Role::Label, true, words));
             paint(ui.painter(), galley, Align2::LEFT_TOP, rect.min);
             ui.add_space(space);
         }

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use echo_capture::{CallSource, Config, Denied, Microphone, Recorder};
 use echo_core::documents;
-use echo_core::download::{Download, LARGE_TURBO};
+use echo_core::download::{Download, LARGE_TURBO, Model};
 use echo_core::library::new_recording_dir;
 use echo_core::live;
 use echo_core::model::{Folder, SUPPORTED_EXTENSIONS, new_id};
@@ -172,6 +172,10 @@ pub struct EchoApp {
     pub tools: Tools,
     /// The Whisper model on its way.
     pub download: Option<Download>,
+    /// Which model is downloaded, and into which folder. Tests take a small one from this computer.
+    pub model_source: (&'static Model, PathBuf),
+    /// Why the last download did not get to its end. It stays on the screen until the next try.
+    pub download_problem: Option<String>,
     /// For paths only. Reading and writing go through `store`.
     pub library: Library,
     store: Store,
@@ -183,6 +187,8 @@ pub struct EchoApp {
     pub sessions: Vec<Session>,
     queue: Queue,
     pub call: Option<Call>,
+    /// Opens the devices of a call. Tests put made-up sound in their place.
+    pub recorder: fn(Config) -> anyhow::Result<Recorder>,
     /// Levels and time of the running call, refreshed every frame.
     pub live: Option<Live>,
     /// The text and the hints of the running call, if they are wanted.
@@ -246,6 +252,8 @@ impl EchoApp {
             language,
             tools,
             download: None,
+            model_source: (&LARGE_TURBO, models_dir()),
+            download_problem: None,
             store: open_store(ctx, &library),
             access: Access::Opening(None),
             entries: Vec::new(),
@@ -254,6 +262,7 @@ impl EchoApp {
             sessions: Vec::new(),
             queue: Queue::new(move || repaint.request_repaint()),
             call: None,
+            recorder: Recorder::start,
             live: None,
             talk: None,
             live_rows: Rows::default(),
@@ -429,6 +438,7 @@ impl EchoApp {
         let galley = widgets::paragraph(ui, message, font, palette.background, width, 19.0);
         let size = galley.size() + vec2(32.0, 20.0);
         let rect = Rect::from_center_size(pos2(content.center().x, content.bottom() - 80.0 - size.y / 2.0), size);
+        widgets::read_aloud(ui, rect, "notice", message);
         let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("notice"));
         let painter = ui.ctx().layer_painter(layer);
         painter.rect_filled(rect, crate::theme::radius::LG, palette.foreground);
@@ -546,20 +556,28 @@ impl EchoApp {
                 self.add_files(ctx, picked.unwrap_or_default());
             }
             Action::DownloadModel => {
+                // The old one first: two downloads at once would write into the same file.
+                self.download = None;
+                self.download_problem = None;
+                let (model, dir) = self.model_source.clone();
                 let ctx = ctx.clone();
-                self.download = Some(Download::start(&LARGE_TURBO, &models_dir(), move || ctx.request_repaint()));
+                self.download = Some(Download::start(model, &dir, move || ctx.request_repaint()));
             }
-            Action::CancelDownload => self.download = None,
+            Action::CancelDownload => (self.download, self.download_problem) = (None, None),
             Action::AddFiles(files) => self.add_files(ctx, files),
             Action::Retry(id) => {
-                if let Some(index) = self.sessions.iter().position(|session| session.id == id) {
+                if self.can_transcribe(ctx)
+                    && let Some(index) = self.sessions.iter().position(|session| session.id == id)
+                {
                     let session = self.sessions.remove(index);
                     let id = self.enqueue(session.name, session.source);
                     self.view = View::Session(id);
                 }
             }
             Action::Transcribe(id) => {
-                if let Some(entry) = self.entry(&id).cloned() {
+                if self.can_transcribe(ctx)
+                    && let Some(entry) = self.entry(&id).cloned()
+                {
                     let id = self.enqueue(entry.file_name.clone(), Source::Entry(Box::new(Entry::clone(&entry))));
                     self.apply(Action::Show(View::Session(id)), ctx);
                 }
@@ -770,8 +788,20 @@ impl EchoApp {
             None => ctx.request_repaint_after(Duration::from_millis(250)),
             Some(result) => {
                 self.download = None;
-                self.tools = Tools::find();
-                self.report(ctx, result);
+                let (model, dir) = &self.model_source;
+                let file = dir.join(model.file);
+                match result {
+                    // Nothing else has changed on this computer, so only the model is looked for again.
+                    Ok(()) if file.is_file() => self.tools.model = Some(file),
+                    Ok(()) => self.tools = Tools::find(),
+                    Err(error) => {
+                        log::error!("the model was not downloaded: {error:#}");
+                        // Not a message that is gone after a few seconds: a download takes minutes, and nobody
+                        // watches it all the time.
+                        self.download_problem = Some(format!("{error:#}"));
+                    }
+                }
+                ctx.request_repaint();
             }
         }
     }
@@ -797,6 +827,9 @@ impl EchoApp {
             }
             (_, false) => self.notify(ctx, fill(&t.files_skipped, &[("n", &n)])),
         }
+        if good.is_empty() || !self.can_transcribe(ctx) {
+            return;
+        }
         let mut first = None;
         for path in good {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -806,6 +839,25 @@ impl EchoApp {
         if let Some(id) = first {
             self.apply(Action::Show(View::Session(id)), ctx);
         }
+    }
+
+    /// Whether a recording can be turned into text right now. If not, says what is missing and shows the screen
+    /// where it can be had. A job that is started nevertheless would only fail, with the words of a program.
+    fn can_transcribe(&mut self, ctx: &Context) -> bool {
+        let t = self.t();
+        let installed = self.tools.ffmpeg.is_some() && self.tools.whisper.is_some();
+        let reason = if self.tools.is_ready() {
+            return true;
+        } else if self.download.is_some() {
+            t.model_on_its_way.clone()
+        } else if installed {
+            t.model_needed.clone()
+        } else {
+            self.missing_tools().unwrap_or_default()
+        };
+        self.notify(ctx, reason);
+        self.apply(Action::Show(View::Drop), ctx);
+        false
     }
 
     pub fn missing_tools(&self) -> Option<String> {
@@ -947,7 +999,7 @@ impl EchoApp {
         self.talk = self.begin_talk(ctx, folder_id.as_deref());
         let listener = self.talk.as_ref().and_then(Talk::listener);
         let (sender, receiver) = mpsc::channel();
-        let library = self.library.clone();
+        let (library, open) = (self.library.clone(), self.recorder);
         // Opening a headset takes a second, and answering the system's questions much longer.
         std::thread::spawn(move || {
             let start = || {
@@ -955,7 +1007,7 @@ impl EchoApp {
                 let recording = Recording { app, folder_id, ..Recording::new(dir, name) };
                 recording.save_note()?;
                 let config = Config { dir: recording.dir.clone(), call: Some(source), microphone, listener };
-                match Recorder::start(config) {
+                match open(config) {
                     Ok(recorder) => Ok((recording, recorder)),
                     Err(error) => {
                         // Nothing has been recorded, so the empty folder is of no use.
@@ -1127,7 +1179,8 @@ impl EchoApp {
                     talk.update(live.elapsed, self.settings.ai.auto_hints, is_watched);
                     if !talk.is_connected() {
                         self.hotkey = None;
-                    } else if self.hotkey.is_none() && !self.is_hotkey_taken {
+                    } else if self.hotkey.is_none() && !self.is_hotkey_taken && !self.sources.frozen {
+                        // Not in tests: the key belongs to the whole computer, and another program may be using it.
                         self.hotkey = Hotkey::register();
                         self.is_hotkey_taken = self.hotkey.is_none();
                     }
@@ -1300,6 +1353,8 @@ impl eframe::App for EchoApp {
     /// The last moment, whatever has ended Echo: its window, the Dock, or a computer that is being shut down.
     fn on_exit(&mut self) {
         const PATIENCE: Duration = Duration::from_secs(1);
+        // curl is stopped. What has arrived stays, and the next download goes on from there.
+        self.download = None;
         for session in &self.sessions {
             session.cancel.cancel();
         }
@@ -1308,6 +1363,7 @@ impl eframe::App for EchoApp {
             let _ = finish_call(recording, recorder, self.talk.take(), PATIENCE);
         }
         // On Windows a program that Echo has started would otherwise go on for hours, with nobody to see it.
+        self.queue.end();
         let start = Instant::now();
         while self.queue.is_busy() && start.elapsed() < PATIENCE {
             std::thread::sleep(Duration::from_millis(10));

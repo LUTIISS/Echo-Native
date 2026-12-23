@@ -2,9 +2,11 @@
 //!
 //! `ECHO_SCREENS=<folder> cargo test -p echo --test screens` also saves them as pictures.
 
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::time::Duration;
 
+use common::{ANSWER, Screen, call_text, connected, id, talking};
 use echo::ai::State;
 use echo::app::{Access, Action, Before, View};
 use echo::record::Live;
@@ -13,79 +15,12 @@ use echo::study::{Answer, Study, Tab};
 use echo::talk::{self, Hint, Talk};
 use echo::{EchoApp, i18n::Language, project_window};
 use echo_ai::chat::{Model, Problem};
-use echo_capture::{App, TrackStatus};
+use echo_capture::TrackStatus;
 use echo_core::live::Text;
 use echo_core::model::Folder;
 use echo_core::queue::{Event, Source};
-use echo_core::settings::Settings;
-use echo_core::tools::Tools;
 use echo_core::{Note, Recording, Summary};
-use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
-
-struct Screen {
-    harness: Harness<'static, EchoApp>,
-    _library: tempfile::TempDir,
-}
-
-fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for item in std::fs::read_dir(from).unwrap().flatten() {
-        let target = to.join(item.file_name());
-        if item.path().is_dir() {
-            copy(&item.path(), &target);
-        } else {
-            std::fs::copy(item.path(), target).unwrap();
-        }
-    }
-}
-
-/// Stands in for Claude Code, so that no test uses anybody's subscription. It answers every message in two pieces.
-#[cfg(unix)]
-const CLAUDE: &str = r##"#!/bin/sh
-[ "$1" = auth ] && { echo '{"loggedIn": true}'; exit; }
-say() { printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"%s"}}}\n' "$1"; }
-while read -r line; do
-    say '## Кратко\nВсё '
-    say 'решили. [00:01]\n- [ ] Сделать макеты'
-    echo '{"type":"result","is_error":false}'
-done
-"##;
-
-/// The same for Windows, where npm installs Claude Code as a .cmd file that starts the real program.
-#[cfg(windows)]
-const CLAUDE_CMD: &str = "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0claude.ps1\" %*\r\n";
-#[cfg(windows)]
-const CLAUDE: &str = r##"[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
-if ($args[0] -eq 'auth') { [Console]::Out.WriteLine('{"loggedIn": true}'); exit }
-function Say($text) {
-    [Console]::Out.WriteLine('{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"' + $text + '"}}}')
-}
-while ($null -ne [Console]::In.ReadLine()) {
-    Say '## Кратко\nВсё '
-    Say 'решили. [00:01]\n- [ ] Сделать макеты'
-    [Console]::Out.WriteLine('{"type":"result","is_error":false}')
-}
-"##;
-
-fn use_stand_ins() {
-    echo_ai::program::STAND_INS.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap().keep();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(dir.join("claude"), CLAUDE).unwrap();
-            std::fs::set_permissions(dir.join("claude"), PermissionsExt::from_mode(0o755)).unwrap();
-        }
-        #[cfg(windows)]
-        {
-            std::fs::write(dir.join("claude.cmd"), CLAUDE_CMD).unwrap();
-            // Without this mark PowerShell reads a script in the code page of the system.
-            std::fs::write(dir.join("claude.ps1"), format!("\u{feff}{CLAUDE}")).unwrap();
-        }
-        dir
-    });
-}
 
 /// What Whisper really said on a computer with Windows.
 const FAILURE: &str = r"Whisper could not process this recording: exit code: 0xc0000409
@@ -93,142 +28,6 @@ main: processing 'C:\Users\sergey\AppData\Local\Temp\echo-5f0c\track.wav' (96512
 whisper_full: VAD is enabled, processing speech segments only
 whisper_vad: VAD is enabled, processing speech segments only
 whisper_vad_init_from_file_with_params: loading VAD model from 'C:\Users\sergey\OneDrive\????\Echo\models\ggml-silero-v5.1.2.bin'";
-
-impl Screen {
-    fn new(dark: bool) -> Self {
-        // Pretends that everything is installed. No program is run here.
-        let tools = Tools {
-            ffmpeg: Some("ffmpeg".into()),
-            whisper: Some("whisper-cli".into()),
-            live: Some("whisper-live".into()),
-            model: Some("ggml-large-v3-turbo.bin".into()),
-            vad: Some("silero.bin".into()),
-        };
-        Self::with_tools(dark, tools)
-    }
-
-    fn with_tools(dark: bool, tools: Tools) -> Self {
-        use_stand_ins();
-        let library = tempfile::tempdir().unwrap();
-        copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/library"), library.path());
-        // An empty file is enough for the player to show up. It is never played here.
-        let media = library.path().join(".echo/media");
-        std::fs::create_dir_all(&media).unwrap();
-        std::fs::write(media.join(format!("{}.m4a", id(1))), "").unwrap();
-        let settings = Settings {
-            ui_language: Some("ru".into()),
-            dark: Some(dark),
-            library_dir: Some(library.path().to_owned()),
-            ..Settings::default()
-        };
-        let theme = if dark { egui::Theme::Dark } else { egui::Theme::Light };
-        let builder = Harness::builder().with_size([1300.0, 750.0]).with_pixels_per_point(2.0).with_theme(theme);
-        let harness = builder.with_step_dt(0.25).wgpu().build_eframe(|cc| {
-            let mut app = EchoApp::with_settings(&cc.egui_ctx, settings, None, tools);
-            app.today = Some("2026-12-22".parse().unwrap());
-            app.user = "Sergey".into();
-            app.sources.frozen = true;
-            app.sources.apps = [("Google Chrome", true), ("zoom.us", false), ("Telegram", false)]
-                .map(|(name, is_playing)| App {
-                    id: format!("/Applications/{name}.app"),
-                    name: name.into(),
-                    is_playing,
-                })
-                .to_vec();
-            app.sources.microphones = vec!["MacBook Pro Microphone".into()];
-            app
-        });
-        let mut screen = Self { harness, _library: library };
-        screen.settle();
-        screen
-    }
-
-    fn app(&mut self) -> &mut EchoApp {
-        self.harness.state_mut()
-    }
-
-    /// Lets animations finish. Screens with a clock or a spinner never stop on their own.
-    fn settle(&mut self) {
-        self.harness.run_steps(6);
-        let start = std::time::Instant::now();
-        while self.app().is_busy() {
-            assert!(start.elapsed() < Duration::from_secs(20), "the library never finished");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        self.harness.run_steps(6);
-    }
-
-    fn act(&mut self, action: Action) {
-        self.app().act(action);
-        self.settle();
-    }
-
-    fn click(&mut self, label: &str) {
-        self.harness.get_by_label(label).click();
-        self.settle();
-    }
-
-    fn right_click(&mut self, label: &str) {
-        self.harness.get_by_label(label).click_secondary();
-        self.settle();
-    }
-
-    fn press(&mut self, key: egui::Key) {
-        self.harness.key_press(key);
-        self.settle();
-    }
-
-    /// Goes on drawing until something has happened on another thread.
-    fn wait(&mut self, what: &str, mut happened: impl FnMut(&mut EchoApp) -> bool) {
-        let start = std::time::Instant::now();
-        while !happened(self.app()) {
-            assert!(start.elapsed() < Duration::from_secs(20), "still waiting: {what}");
-            std::thread::sleep(Duration::from_millis(5));
-            self.harness.step();
-        }
-        self.settle();
-    }
-
-    fn names(&mut self) -> Vec<String> {
-        self.app().entries.iter().map(|entry| entry.file_name.clone()).collect()
-    }
-
-    fn save(&mut self, name: &str) {
-        let picture = self.save_any(name);
-        assert_eq!((picture.width(), picture.height()), (2600, 1500));
-    }
-
-    /// Also for windows of another size.
-    fn save_any(&mut self, name: &str) -> image::RgbaImage {
-        let picture = self.harness.render().unwrap();
-        if let Some(dir) = std::env::var_os("ECHO_SCREENS").map(PathBuf::from) {
-            std::fs::create_dir_all(&dir).unwrap();
-            picture.save(dir.join(format!("{name}.png"))).unwrap();
-        }
-        picture
-    }
-}
-
-fn id(number: u32) -> String {
-    format!("00000000-0000-4000-8000-{number:012}")
-}
-
-fn talking(elapsed: u64) -> Live {
-    let mut live = Live {
-        elapsed: Duration::from_secs(elapsed),
-        call: Some(TrackStatus { level: 0.4, heard: true, ..TrackStatus::default() }),
-        microphone: Some(TrackStatus { level: 0.1, heard: true, ..TrackStatus::default() }),
-        ..Live::default()
-    };
-    for bar in 0..64 {
-        let wave = |speed: f32, shift: f32| {
-            ((bar as f32 * speed + shift).sin().abs() * (bar as f32 * 0.31).cos().abs()).max(0.004)
-        };
-        live.history[0].push_back(if bar % 23 < 15 { wave(0.9, 0.0) } else { 0.003 });
-        live.history[1].push_back(if bar % 23 < 15 { 0.002 } else { wave(1.3, 2.0) * 0.5 });
-    }
-    live
-}
 
 #[test]
 fn every_screen_in_both_themes() {
@@ -304,22 +103,6 @@ fn with_summary(screen: &mut Screen) {
         library.add_note(&id(1), Note { question: question.into(), answer: answer.into(), at }).unwrap();
     }
     screen.act(Action::OpenLibrary);
-}
-
-fn connected(screen: &mut Screen) {
-    let models = [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")];
-    let app = screen.app();
-    app.settings.ai.service = Some("claude".into());
-    app.ai.state = State::Ready(models.map(|(id, name)| Model { id: id.into(), name: name.into() }).to_vec());
-}
-
-fn call_text(screen: &mut Screen) -> Text {
-    let mut phrases = screen.app().entry(&id(1)).unwrap().segments[..8].to_vec();
-    for (index, phrase) in phrases.iter_mut().enumerate() {
-        phrase.start_time = 690.0 + index as f64 * 8.0;
-    }
-    let drafts = [String::new(), "Тогда берём первый вариант, а второй давайте".to_owned()];
-    Text { is_ready: true, phrases, drafts, ..Text::default() }
 }
 
 #[test]
@@ -501,7 +284,7 @@ fn a_click_makes_a_summary_and_a_question_gets_an_answer() {
     screen.wait("the summary", |app| app.library.entry(&id(1)).unwrap().summary.is_some());
     let entry = screen.app().library.entry(&id(1)).unwrap();
     let summary = entry.summary.unwrap();
-    assert_eq!(summary.text, "## Кратко\nВсё решили. [00:01]\n- [ ] Сделать макеты");
+    assert_eq!(summary.text, ANSWER);
     assert_eq!(summary.model, "Claude Opus");
     assert!(screen.harness.query_by_label("Собрать заново").is_some());
 
@@ -669,6 +452,21 @@ fn a_new_computer_is_offered_the_model() {
     screen.save("no-model-dark");
     // Not clicked: that would download a real file into the real folder.
     assert!(screen.harness.query_by_label("Скачать модель распознавания (1.6 ГБ)").is_some());
+
+    // A call can be recorded all the same. Only its text has to wait, and the switch says why it stays off.
+    screen.act(Action::Show(View::Record));
+    screen.save("record-no-model-dark");
+    let switch = "Живой текст и подсказки. Сначала скачайте модель распознавания";
+    for chosen in [true, false] {
+        screen.app().settings.live_text = chosen;
+        screen.click(switch);
+        assert_eq!(screen.app().settings.live_text, chosen, "a switch that cannot be turned on changes nothing");
+    }
+    screen.app().settings.live_text = true;
+    assert!(screen.harness.query_by_label("Начать запись").is_some());
+    screen.app().tools.model = Some("ggml-large-v3-turbo.bin".into());
+    screen.settle();
+    assert!(screen.harness.query_by_label("Живой текст и подсказки").is_some());
 }
 
 #[test]
@@ -698,7 +496,7 @@ fn progress_of_a_transcription() {
 #[test]
 #[ignore = "needs ffmpeg and a sound device"]
 fn the_picture_follows_the_sound() {
-    let tools = Tools::find();
+    let tools = common::real_tools();
     let mut screen = Screen::with_tools(true, tools.clone());
     let film = screen.app().library.media_dir().join(format!("{}.mov", id(5)));
     let made = std::process::Command::new(tools.ffmpeg.unwrap())
@@ -805,7 +603,7 @@ fn folders_can_be_made_and_searching_narrows_the_list() {
 #[test]
 #[ignore = "needs a Mac with ffmpeg, whisper-cli, a model and the Milena voice"]
 fn a_dropped_file_becomes_a_transcript() {
-    let mut screen = Screen::with_tools(true, Tools::find());
+    let mut screen = Screen::with_tools(true, common::real_tools());
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("Проверка.aiff");
     let phrase = "Мне важно, чтобы это работало одинаково на всех компьютерах.";

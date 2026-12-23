@@ -120,6 +120,7 @@ fn banner(app: &mut EchoApp, ui: &mut Ui, area: Rect, warning: &Warning) -> f32 
     let place = Rect::from_min_size(area.min + vec2(16.0, 12.0), vec2(width, height));
     ui.painter().rect_filled(place, radius::LG, RECORDING.gamma_multiply(0.14));
     paint(ui.painter(), text, Align2::LEFT_TOP, place.min + vec2(12.0, 10.0));
+    widgets::read_aloud(ui, place, "warning", warning.text);
     if warning.is_lost {
         return place.bottom();
     }

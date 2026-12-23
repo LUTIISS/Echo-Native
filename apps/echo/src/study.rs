@@ -251,10 +251,10 @@ pub fn summary(app: &mut EchoApp, ui: &mut Ui, entry: &Entry) {
                 // The old one is still there, only no new one.
                 let problem = ai::explain(problem, service, t);
                 let width = ui.available_width();
-                let problem =
-                    paragraph(ui, &problem, font(13.0, Weight::Regular), palette.destructive_text, width, 19.0);
-                let row = strip(ui, problem.size().y + 14.0);
-                paint(ui.painter(), problem, Align2::LEFT_TOP, row.min);
+                let words = paragraph(ui, &problem, font(13.0, Weight::Regular), palette.destructive_text, width, 19.0);
+                let row = strip(ui, words.size().y + 14.0);
+                let place = paint(ui.painter(), words, Align2::LEFT_TOP, row.min);
+                widgets::read_aloud(ui, place, "summary problem", &problem);
             }
             text(ui, entry, &summary.text, true, &mut actions);
             ui.add_space(20.0);
@@ -289,8 +289,10 @@ fn failure(ui: &Ui, failed: Option<(&Problem, String)>, entry: &str, t: &Strings
     let center = area.center();
     icon(ui.painter(), center - vec2(0.0, 66.0), icons::WARNING_CIRCLE, 30.0, IconStyle::Light, palette.secondary);
     let width = (area.width() - 48.0).min(440.0);
-    let text = widgets::centered(ui, &text, font(14.0, Weight::Regular), palette.foreground, width, 21.0);
-    let text = paint(ui.painter(), text, Align2::CENTER_TOP, center - vec2(0.0, 36.0));
+    let words = widgets::centered(ui, &text, font(14.0, Weight::Regular), palette.foreground, width, 21.0);
+    let place = paint(ui.painter(), words, Align2::CENTER_TOP, center - vec2(0.0, 36.0));
+    widgets::read_aloud(ui, place, "failure", &text);
+    let text = place;
     let is_connection =
         !matches!(problem, Problem::Said(_) | Problem::Ended | Problem::Empty | Problem::Unreachable(_));
     let shift = if is_connection { 81.0 } else { 0.0 };
@@ -334,7 +336,8 @@ pub fn questions(app: &mut EchoApp, ui: &mut Ui, entry: &Entry) {
                     let text =
                         paragraph(ui, &problem, font(13.0, Weight::Regular), palette.destructive_text, width, 19.0);
                     let row = strip(ui, text.size().y + 42.0);
-                    paint(ui.painter(), text, Align2::LEFT_TOP, row.min);
+                    let place = paint(ui.painter(), text, Align2::LEFT_TOP, row.min);
+                    widgets::read_aloud(ui, place, "answer problem", &problem);
                     let button = Rect::from_min_size(pos2(row.left(), row.bottom() - 32.0), vec2(120.0, 28.0));
                     if Button::new(&t.try_again, ButtonKind::Outline).small().show_in(ui, button).clicked() {
                         actions.push(Action::AskAbout(entry.id.clone(), answer.question.clone()));

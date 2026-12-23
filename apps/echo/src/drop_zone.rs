@@ -1,6 +1,5 @@
 //! The start screen: drop a file or choose one.
 
-use echo_core::download::LARGE_TURBO;
 use egui::{Align2, Color32, Pos2, Rect, Stroke, Ui, pos2, vec2};
 
 use crate::app::{Action, EchoApp};
@@ -32,18 +31,39 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui) {
         return;
     }
     if app.tools.model.is_none() && app.tools.ffmpeg.is_some() && app.tools.whisper.is_some() {
-        let label = i18n::fill(&t.download_model, &[("size", &gigabytes(LARGE_TURBO.bytes))]);
+        let label = i18n::fill(&t.download_model, &[("size", &gigabytes(app.model_source.0.bytes))]);
         let button = Rect::from_center_size(pos2(center.x, top + 20.0), vec2(360.0, 40.0));
         if Button::new(&label, ButtonKind::Primary).icon(icons::DOWNLOAD_SIMPLE).show_in(ui, button).clicked() {
             app.act(Action::DownloadModel);
             return;
         }
-        let once = line(ui, &t.download_hint, font(12.0, Weight::Regular), palette.secondary, area.width() - 64.0);
-        paint(ui.painter(), once, Align2::CENTER_TOP, button.center_bottom() + vec2(0.0, 10.0));
+        let below = button.center_bottom() + vec2(0.0, 10.0);
+        match &app.download_problem {
+            // The button is still there for another try.
+            Some(problem) => {
+                let (words, detail) = download_problem(problem, &gigabytes(app.model_source.0.bytes), t);
+                let width = (area.width() - 64.0).min(520.0);
+                let said = centered(ui, &words, font(13.0, Weight::Medium), palette.destructive_text, width, 19.0);
+                let place = paint(ui.painter(), said, Align2::CENTER_TOP, below);
+                widgets::read_aloud(ui, place, "download problem", &words);
+                if !detail.is_empty() {
+                    // The words of the program, for whoever is asked for help.
+                    let small = centered(ui, &detail, mono(11.0, Weight::Regular), palette.secondary, width, 16.0);
+                    let place = paint(ui.painter(), small, Align2::CENTER_TOP, place.center_bottom() + vec2(0.0, 6.0));
+                    widgets::read_aloud(ui, place, "download detail", &detail);
+                }
+            }
+            None => {
+                let once =
+                    line(ui, &t.download_hint, font(12.0, Weight::Regular), palette.secondary, area.width() - 64.0);
+                paint(ui.painter(), once, Align2::CENTER_TOP, below);
+            }
+        }
     } else if let Some(missing) = app.missing_tools() {
         let missing =
             centered(ui, &missing, font(12.0, Weight::Medium), palette.destructive_text, area.width() - 64.0, 17.0);
-        paint(ui.painter(), missing, Align2::CENTER_TOP, pos2(center.x, hint.bottom() + 14.0));
+        let place = paint(ui.painter(), missing.clone(), Align2::CENTER_TOP, pos2(center.x, hint.bottom() + 14.0));
+        widgets::read_aloud(ui, place, "missing", missing.text());
     }
     if response.clicked() {
         app.act(Action::PickFiles);
@@ -55,8 +75,9 @@ fn downloading(app: &mut EchoApp, ui: &Ui, top: Pos2) {
     let Some(download) = &app.download else { return };
     let t = app.t();
     let palette = colors(ui);
-    let (done, size) = (gigabytes(download.received()), gigabytes(LARGE_TURBO.bytes));
-    let label = if download.received() == LARGE_TURBO.bytes {
+    let whole = app.model_source.0.bytes;
+    let (done, size) = (gigabytes(download.received()), gigabytes(whole));
+    let label = if download.received() == whole {
         t.checking_model.clone()
     } else {
         i18n::fill(&t.downloading_model, &[("done", &done), ("size", &size)])
@@ -69,6 +90,23 @@ fn downloading(app: &mut EchoApp, ui: &Ui, top: Pos2) {
     if Button::new(&t.cancel, ButtonKind::Quiet).show_in(ui, cancel).clicked() {
         app.act(Action::CancelDownload);
     }
+}
+
+/// Why a download did not get to its end: a sentence for the user, and the last words of the program that did the
+/// work. curl says what happened with a number, and a few of them cover nearly everything that goes wrong at home.
+fn download_problem(problem: &str, size: &str, t: &i18n::Strings) -> (String, String) {
+    let code = problem.split("curl: (").nth(1).and_then(|rest| rest.split(')').next()?.parse::<u32>().ok());
+    let is_damaged = problem.contains("damaged");
+    let words = match code {
+        // No name for the server, no answer, a line that broke off: everything that a missing connection looks like.
+        Some(5 | 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92) => t.download_no_connection.clone(),
+        Some(22) => t.download_refused.clone(),
+        Some(23) => i18n::fill(&t.download_no_room, &[("size", size)]),
+        _ if is_damaged => t.download_damaged.clone(),
+        _ => t.download_failed.clone(),
+    };
+    let last = problem.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default().trim();
+    (words, if is_damaged { String::new() } else { last.to_owned() })
 }
 
 fn gigabytes(bytes: u64) -> String {
@@ -95,6 +133,56 @@ pub fn message(ui: &Ui, area: Rect, title: &str, text: &str) -> f32 {
     let title = centered(ui, title, font(20.0, Weight::Semibold), palette.foreground, width, 26.0);
     let text = centered(ui, text, font(15.0, Weight::Regular), palette.secondary, width, 22.0);
     let top = area.center().y - (title.size().y + text.size().y + 12.0) / 2.0;
+    let (title_words, text_words) = (title.text().to_owned(), text.text().to_owned());
     let title = paint(ui.painter(), title, Align2::CENTER_TOP, pos2(area.center().x, top));
-    paint(ui.painter(), text, Align2::CENTER_TOP, pos2(area.center().x, title.bottom() + 12.0)).bottom()
+    let text = paint(ui.painter(), text, Align2::CENTER_TOP, pos2(area.center().x, title.bottom() + 12.0));
+    // An empty screen that says nothing aloud would leave some people guessing whether anything is there at all.
+    widgets::read_aloud(ui, title, "message title", &title_words);
+    if !text_words.is_empty() {
+        widgets::read_aloud(ui, text, "message text", &text_words);
+    }
+    text.bottom()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Language;
+
+    #[test]
+    fn a_failed_download_is_told_in_the_words_of_the_user() {
+        let t = Language::Russian.strings();
+        let told = |problem: &str| download_problem(problem, "1.6", t);
+        let offline = "the download was interrupted: exit status: 6\ncurl: (6) Could not resolve host: huggingface.co";
+        assert_eq!(
+            told(offline),
+            (t.download_no_connection.clone(), "curl: (6) Could not resolve host: huggingface.co".into())
+        );
+        for code in [7, 28, 35, 56] {
+            assert_eq!(
+                told(&format!("the download was interrupted: exit status: {code}\ncurl: ({code}) something")).0,
+                t.download_no_connection
+            );
+        }
+        let refused = "the download was interrupted: exit status: 22\ncurl: (22) The requested URL returned error: 404";
+        assert_eq!(
+            told(refused),
+            (t.download_refused.clone(), "curl: (22) The requested URL returned error: 404".into())
+        );
+        let full = "the download was interrupted: exit status: 23\ncurl: (23) Failure writing output to destination";
+        assert!(told(full).0.contains("1.6 ГБ"), "{}", told(full).0);
+        // Echo's own words need no second line that says the same in English.
+        assert_eq!(
+            told("the downloaded file is damaged, please try again"),
+            (t.download_damaged.clone(), String::new())
+        );
+        assert_eq!(told("curl was not found"), (t.download_failed.clone(), "curl was not found".into()));
+        assert_eq!(told(""), (t.download_failed.clone(), String::new()));
+    }
+
+    #[test]
+    fn a_model_is_as_large_as_people_say_it_is() {
+        assert_eq!(gigabytes(1_624_555_275), "1.6");
+        assert_eq!(gigabytes(0), "0.0");
+    }
 }

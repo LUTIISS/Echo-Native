@@ -116,6 +116,14 @@ macro_rules! strings {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         pub struct Strings { $(pub $key: String),* }
+
+        #[cfg(test)]
+        impl Strings {
+            /// All of them with their names, for tests that have to look at every single one.
+            fn each(&self) -> Vec<(&'static str, &str)> {
+                vec![$((stringify!($key), self.$key.as_str())),*]
+            }
+        }
     };
 }
 
@@ -142,7 +150,9 @@ strings! {
     call_silent, microphone_silent, microphone_denied, track_lost, open_system_settings, recording_failed, recording_lost, allow_in_dialog,
     no_transcript_yet, no_transcript_hint, transcribe, nothing_heard, tools_missing, whisper_model, model, found, not_found,
     opening_library, opening_hint, library_closed, show_log, log_file,
-    download_model, download_hint, downloading_model, checking_model,
+    download_model, download_hint, downloading_model, checking_model, model_needed, model_on_its_way,
+    download_failed, download_no_connection, download_refused, download_no_room, download_damaged,
+    live_text_needs_model,
     speech_detection, show_in_finder, hide_sidebar, show_sidebar, open_library, light_mode, dark_mode, settings,
     expand, collapse, wider_video, narrower_video, back10, forward10, play, pause, position, volume, auto_detect, close, clear_search, user,
     // Language models: new in the native app.
@@ -187,6 +197,111 @@ mod tests {
         assert_eq!(Language::from_code("pt_BR"), None);
     }
 
+    /// The places that are filled in later: `{name}`, and `{plural}` with the number of its forms.
+    fn places(text: &str) -> Vec<String> {
+        let mut places: Vec<String> = text
+            .split('{')
+            .skip(1)
+            .filter_map(|rest| rest.split_once('}'))
+            .map(|(name, _)| match name.strip_prefix("plural:") {
+                Some(forms) => format!("plural of {}", forms.split('|').count()),
+                None => name.to_owned(),
+            })
+            .collect();
+        places.sort();
+        places.dedup();
+        places
+    }
+
+    /// A translation that has lost `{name}` would show a sentence with a hole, and one with a place of its own would
+    /// show the braces.
+    #[test]
+    fn every_translation_says_the_same_as_the_english_one() {
+        let english = Language::English.strings().each();
+        for (language, code, _) in Language::ALL {
+            for ((key, text), (_, original)) in language.strings().each().into_iter().zip(&english) {
+                assert!(!text.trim().is_empty(), "{code}.{key} is empty");
+                assert_eq!(text.trim(), text, "{code}.{key} begins or ends with a space");
+                let names =
+                    |text| places(text).into_iter().filter(|place| !place.starts_with("plural")).collect::<Vec<_>>();
+                assert_eq!(names(text), names(original), "{code}.{key}: {text:?} and {original:?}");
+                let forms = if language == Language::Russian { "plural of 3" } else { "plural of 2" };
+                for place in places(text).iter().filter(|place| place.starts_with("plural")) {
+                    assert_eq!(place, forms, "{code}.{key}: {text:?}");
+                }
+                // Whatever is filled in, no brace is left over.
+                let values: Vec<(String, &str)> = names(text).into_iter().map(|name| (name, "7")).collect();
+                let values: Vec<(&str, &str)> = values.iter().map(|(name, value)| (name.as_str(), *value)).collect();
+                let filled = fill(text, &values);
+                assert!(!filled.contains(['{', '}']), "{code}.{key}: {filled:?}");
+            }
+        }
+    }
+
+    /// Echo brings its own fonts along. A letter that they lack shows up as an empty box on a computer whose own
+    /// fonts cannot help out.
+    #[test]
+    fn the_fonts_of_echo_have_every_letter_of_its_texts() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        // One frame, so that the fonts are loaded. Its pictures are of no use to anybody here.
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let fonts = [
+            crate::theme::font(14.0, crate::theme::Weight::Regular),
+            crate::theme::mono(12.0, crate::theme::Weight::Regular),
+        ];
+        for (language, code, _) in Language::ALL {
+            for (key, text) in language.strings().each() {
+                for font in &fonts {
+                    let missing: String =
+                        text.chars().filter(|letter| !ctx.fonts_mut(|fonts| fonts.has_glyph(font, *letter))).collect();
+                    assert!(missing.is_empty(), "{code}.{key}: nothing can draw {missing:?} of {text:?} in {font:?}");
+                }
+            }
+        }
+        // The names of languages are written the way their speakers write them, and three of them need the fonts of
+        // the system. That is known, and it is why this list is short.
+        let names = Language::ALL.iter().map(|(.., name)| *name).chain(SPOKEN.iter().map(|(_, name)| *name));
+        let regular = &fonts[0];
+        let foreign: Vec<&str> = names.filter(|name| !ctx.fonts_mut(|fonts| fonts.has_glyphs(regular, name))).collect();
+        assert_eq!(foreign, ["日本語", "中文", "한국어"]);
+    }
+
+    #[test]
+    fn a_language_is_found_by_whatever_the_system_calls_it() {
+        for (code, language) in [
+            ("ru", Language::Russian),
+            ("ru-RU", Language::Russian),
+            ("RU_ru", Language::Russian),
+            ("de-AT", Language::German),
+            ("fr_CA.UTF-8", Language::French),
+            ("en-GB", Language::English),
+        ] {
+            assert_eq!(Language::from_code(code), Some(language), "{code}");
+        }
+        for unknown in ["", "r", "я", "ёж", "uk-UA", "zh-Hans", "C", "POSIX"] {
+            assert_eq!(Language::from_code(unknown), None, "{unknown}");
+        }
+        for (language, code, _) in Language::ALL {
+            assert_eq!(Language::from_code(language.code()), Some(language), "{code}");
+        }
+    }
+
+    /// The name of a call becomes the name of a folder and of a file, on Windows too.
+    #[test]
+    fn the_date_in_the_name_of_a_call_can_be_a_file_name() {
+        let time: jiff::ZonedDateTime = "2026-12-23T09:05:00[Europe/Moscow]".parse().unwrap();
+        for (language, code, _) in Language::ALL {
+            let date = language.file_date(&time);
+            assert!(!date.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*']), "{code}: {date}");
+            assert!(!date.ends_with(['.', ' ']), "{code}: {date}");
+            let name = fill(&language.strings().call_name, &[("date", &date)]);
+            assert!(name.contains("09.05"), "{code}: {name}");
+        }
+        assert_eq!(Language::Russian.file_date(&time), "23.12.2026 09.05");
+        assert_eq!(Language::English.file_date(&time), "2026-12-23 09.05");
+    }
+
     #[test]
     fn numbers_choose_the_right_form() {
         let folders = |n: &str| fill("{n} {plural:папка|папки|папок}", &[("n", n)]);
@@ -197,5 +312,18 @@ mod tests {
         assert_eq!(fill("{n} {plural:file|files}", &[("n", "1")]), "1 file");
         // A name may contain braces of its own.
         assert_eq!(fill("\"{name}\" {x}", &[("name", "a{b}")]), "\"a{b}\" {x}");
+        let files = |n: u64| fill("{n} {plural:файл|файла|файлов}", &[("n", &n.to_string())]);
+        for (n, form) in [(0, "файлов"), (2, "файла"), (5, "файлов"), (12, "файлов"), (21, "файл"), (22, "файла")]
+        {
+            assert!(files(n).ends_with(form), "{}", files(n));
+        }
+        for n in [101, 111, 112, 1001, 1_000_000] {
+            let form = if n % 100 == 1 || n == 1001 { "файл" } else { "файлов" };
+            assert_eq!(files(n), format!("{n} {form}"));
+        }
+        // A text that was cut off, and a number that is none, leave a readable rest.
+        assert_eq!(fill("{n} {plural:file|files", &[("n", "2")]), "2 {plural:file|files");
+        assert_eq!(fill("{plural:one}", &[("n", "x")]), "one");
+        assert_eq!(fill("", &[]), "");
     }
 }

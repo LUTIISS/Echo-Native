@@ -273,13 +273,16 @@ fn layout(
 /// Checks or unchecks the task in a line, and returns the whole text again.
 pub fn toggle_task(text: &str, number: usize) -> String {
     let toggle = |(index, line): (usize, &str)| {
-        if index != number {
-            return line.to_owned();
-        }
-        match line.find("[ ]") {
-            Some(_) => line.replacen("[ ]", "[x]", 1),
-            None => line.replacen("[x]", "[ ]", 1).replacen("[X]", "[ ]", 1),
-        }
+        // Only the box right after the list sign is the task. The same signs may stand in its text.
+        let rest = ["- ", "* ", "• "].iter().find_map(|sign| line.trim_start().strip_prefix(sign));
+        let Some(rest) = rest.filter(|_| index == number) else { return line.to_owned() };
+        let at = line.len() - rest.trim_start().len();
+        let turned = match line.get(at..at + 3) {
+            Some("[ ]") => "[x]",
+            Some("[x]" | "[X]") => "[ ]",
+            _ => return line.to_owned(),
+        };
+        format!("{}{turned}{}", &line[..at], &line[at + 3..])
     };
     text.lines().enumerate().map(toggle).collect::<Vec<_>>().join("\n")
 }
@@ -326,6 +329,88 @@ mod tests {
         assert_eq!(spans("**Важно"), [Span { bold: true, ..plain("Важно") }]);
         assert_eq!(spans("snake_case_name"), [plain("snake_case_name")]);
         assert_eq!(spans("`a*b`"), [Span { code: true, ..plain("a*b") }]);
+    }
+
+    /// A summary is whatever a model has written, and it arrives letter by letter. Nothing in it may end Echo.
+    #[test]
+    fn any_text_can_be_shown() {
+        let odd = [
+            "",
+            " ",
+            "#",
+            "####",
+            "- ",
+            "- [",
+            "- [x",
+            "- [ ]",
+            "•",
+            "1.",
+            "12)",
+            "999. ",
+            "1.б",
+            "**",
+            "***",
+            "_",
+            "`",
+            "```rust\nlet x = 1;\n```",
+            "[",
+            "[]",
+            "[:]",
+            "[1:2]",
+            "[00:10",
+            ", 12:30]",
+            "[12:34, ",
+            "[99:99:99:99]",
+            "| a | b |\n|---|---|",
+            "> цитата",
+            "\t- вложенный через табуляцию",
+            "          - очень глубоко",
+            "Привет 👋🏽 **мир** _курсив_ `код` [01:02]",
+            "مرحبا **بالعالم** [00:05]",
+            "строка\r\n- [ ] задача\r\n",
+        ];
+        for text in odd {
+            for block in blocks(text) {
+                let _ = spans(block.text);
+            }
+            for cut in (0..=text.len()).filter(|cut| text.is_char_boundary(*cut)) {
+                // As it looks while it is still being written.
+                blocks(&text[..cut]).iter().for_each(|block| drop(spans(block.text)));
+                let _ = toggle_task(&text[..cut], 0);
+            }
+        }
+        let long = "слово ".repeat(20_000);
+        assert_eq!(blocks(&long).len(), 1);
+        assert_eq!(spans(&long).len(), 1);
+    }
+
+    #[test]
+    fn lines_from_windows_and_deep_lists_are_understood() {
+        let kinds =
+            |text| blocks(text).into_iter().map(|block| (block.kind, block.depth, block.text)).collect::<Vec<_>>();
+        assert_eq!(
+            kinds("## Итог\r\n- [ ] раз\r\n\t- два\r\n"),
+            [(Kind::Heading, 0, "Итог"), (Kind::Task(false), 0, "раз"), (Kind::Bullet, 1, "два")]
+        );
+        assert_eq!(kinds("            - на дне")[0].1, 3, "there are only so many steps to the right");
+        assert_eq!(kinds("2026 год. Итоги"), [(Kind::Text, 0, "2026 год. Итоги")]);
+        assert_eq!(kinds("1) первый"), [(Kind::Number("1)"), 0, "первый")]);
+        // A moment that is no moment stays what it was.
+        let times = |text| spans(text).iter().filter_map(|span| span.time).collect::<Vec<_>>();
+        assert_eq!(times("[1:2] [::] [12:34:56:78] [12:345]"), [0.0; 0]);
+        assert_eq!(times("[75:30]"), [4530.0], "an hour and a quarter, written in minutes");
+    }
+
+    #[test]
+    fn only_the_box_of_a_task_is_checked() {
+        // The text of a task may have brackets of its own.
+        let text = "- [x] вписать [ ] в форму\n  * [X] вложенная\n- просто пункт [ ]\nНе задача [ ]";
+        assert_eq!(toggle_task(text, 0).lines().next(), Some("- [ ] вписать [ ] в форму"));
+        assert_eq!(toggle_task(text, 1).lines().nth(1), Some("  * [ ] вложенная"));
+        assert_eq!(toggle_task(text, 2), text, "a line without a box stays as it is");
+        assert_eq!(toggle_task(text, 3), text);
+        assert_eq!(toggle_task(text, 99), text, "a line that is not there changes nothing");
+        assert_eq!(toggle_task("- [ ] раз\r\n- [ ] два", 1), "- [ ] раз\n- [x] два");
     }
 
     #[test]
