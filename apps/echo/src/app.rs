@@ -1371,6 +1371,17 @@ impl EchoApp {
     }
 }
 
+/// The icon of the window, for the systems that take it from the running program.
+///
+/// Not on a Mac: there the bundle has an icon of its own, in the shape that the Dock expects. A picture set from here
+/// would take its place for as long as Echo runs, and it is square. An empty icon tells eframe to leave the Dock alone.
+pub fn window_icon() -> egui::IconData {
+    if cfg!(target_os = "macos") {
+        return egui::IconData::default();
+    }
+    eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png")).unwrap_or_default()
+}
+
 /// How large the window is at first.
 pub const SIZE: Vec2 = vec2(1300.0, 750.0);
 /// The smallest size at which every screen fits.
@@ -1497,4 +1508,20 @@ fn open_privacy_settings(ctx: &Context) {
         "ms-settings:privacy-microphone"
     };
     ctx.open_url(egui::OpenUrl::same_tab(page));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// While Echo ran, its icon in the Dock was a square picture instead of the one the bundle has.
+    #[test]
+    fn the_dock_of_a_mac_keeps_the_icon_of_the_bundle() {
+        let icon = window_icon();
+        if cfg!(target_os = "macos") {
+            assert_eq!(icon, egui::IconData::default(), "an empty icon is how eframe is told to leave the Dock alone");
+        } else {
+            assert!(icon.width > 0 && icon.rgba.len() == (icon.width * icon.height * 4) as usize);
+        }
+    }
 }

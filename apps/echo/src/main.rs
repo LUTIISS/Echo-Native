@@ -28,15 +28,12 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png")).ok();
-    let mut viewport = egui::ViewportBuilder::default()
+    let viewport = egui::ViewportBuilder::default()
         .with_title("Echo")
         .with_app_id("com.echo.native")
         .with_inner_size(echo::app::SIZE)
-        .with_min_inner_size(echo::app::MIN_SIZE);
-    if let Some(icon) = icon {
-        viewport = viewport.with_icon(icon);
-    }
+        .with_min_inner_size(echo::app::MIN_SIZE)
+        .with_icon(echo::app::window_icon());
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions { viewport, ..Default::default() };
     #[cfg(target_os = "macos")]
