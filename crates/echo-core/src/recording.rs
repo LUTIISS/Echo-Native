@@ -5,6 +5,7 @@
 //! works on a call holds a lock in its folder, so that nobody else takes a running call for an interrupted one.
 
 use std::fs::{File, TryLockError};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::library::Library;
+use crate::library::{Library, safe_name};
 use crate::model::{Entry, EntryKind, Note, Segment, new_id, now_iso};
 use crate::text;
 use crate::tools::{Tools, add_input, command};
@@ -87,10 +88,12 @@ fn is_growing(dir: &Path) -> bool {
 impl Recording {
     /// A call that begins now. From here on it belongs to this copy of Echo.
     pub fn new(dir: PathBuf, name: impl Into<String>) -> Self {
+        // The name becomes the name of a file, like the folder's own.
+        let folder = dir.file_name().map_or_else(|| "Recording".into(), |name| name.to_string_lossy().into_owned());
         Self {
             claim: Claim::take(&dir).unwrap_or_default(),
+            name: safe_name(&name.into(), &folder, 80),
             dir,
-            name: name.into(),
             created_at: now_iso(),
             app: None,
             folder_id: None,
@@ -175,7 +178,8 @@ impl Recording {
         let ffmpeg = tools.ffmpeg.as_deref().context("ffmpeg is not installed")?;
         for name in [MIC, SYSTEM] {
             let raw = self.dir.join(format!("{name}.wav"));
-            if !raw.is_file() {
+            // What is no recording stays as it is, for somebody to look at. The call is finished without it.
+            if !is_sound(&raw) {
                 continue;
             }
             let packed = self.dir.join(format!("{name}.m4a"));
@@ -199,7 +203,16 @@ impl Recording {
 
 /// A track as recorded, or as packed afterwards.
 pub(crate) fn track(dir: &Path, name: &str) -> Option<PathBuf> {
-    ["wav", "m4a"].iter().map(|extension| dir.join(format!("{name}.{extension}"))).find(|path| path.is_file())
+    let raw = dir.join(format!("{name}.wav"));
+    let packed = dir.join(format!("{name}.m4a"));
+    if is_sound(&raw) { Some(raw) } else { packed.is_file().then_some(packed) }
+}
+
+/// Whether a raw track begins the way a recording does. A computer that goes down in the first moments of a call
+/// leaves an empty file or one full of zeros. ffmpeg gives up on such a file, and on everything mixed with it.
+fn is_sound(wav: &Path) -> bool {
+    let mut start = [0u8; 4];
+    File::open(wav).and_then(|mut file| file.read_exact(&mut start)).is_ok() && &start == b"RIFF"
 }
 
 fn remove_file(file: &Path) -> std::io::Result<()> {

@@ -55,10 +55,42 @@ pub fn read_apart(path: &Path) -> Result<String> {
     }
     let status = child.wait()?;
     let Ok(printed) = printed else { bail!("this document takes too long to read") };
-    let printed = String::from_utf8_lossy(&printed);
+    understand(&String::from_utf8_lossy(&printed), status.success())
+}
+
+/// What the reader has printed: the text of the document, or what kept it from reading. A reader that was taken down
+/// by its document never got as far as the mark.
+fn understand(printed: &str, succeeded: bool) -> Result<String> {
     match printed.split_once(MARK) {
-        Some((_, text)) if status.success() => Ok(text.to_owned()),
+        Some((_, text)) if succeeded => Ok(text.to_owned()),
         Some((_, problem)) => bail!("{problem}"),
         None => bail!("this document is damaged"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_follows_the_mark_is_the_document() {
+        let text = |printed: &str, succeeded| understand(printed, succeeded).map_err(|error| error.to_string());
+        assert_eq!(text("\necho-document\nДоговор\n\nСрок 12 дней", true).as_deref(), Ok("Договор\n\nСрок 12 дней"));
+        // A library for PDFs likes to say what it thinks of a file.
+        let noisy = "warning: unknown glyph\nUnicode mismatch true fi\n\necho-document\nТекст";
+        assert_eq!(text(noisy, true).as_deref(), Ok("Текст"));
+        // A document may hold the mark itself. It still begins where the reader said so.
+        let about_echo = "\necho-document\nПервая строка\necho-document\nВторая";
+        assert_eq!(text(about_echo, true).as_deref(), Ok("Первая строка\necho-document\nВторая"));
+        assert_eq!(text("\necho-document\n", true).as_deref(), Ok(""));
+
+        assert_eq!(
+            text("\necho-document\nthere is no text in this file, only pictures", false),
+            Err("there is no text in this file, only pictures".into())
+        );
+        // The reader crashed, ran out of memory or was ended: whatever it has printed is no text.
+        assert_eq!(text("thread 'document' has overflowed its stack\n", false), Err("this document is damaged".into()));
+        assert_eq!(text("Half of a text that was never finis", true), Err("this document is damaged".into()));
+        assert_eq!(text("", true), Err("this document is damaged".into()));
     }
 }

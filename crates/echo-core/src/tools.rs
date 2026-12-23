@@ -76,14 +76,19 @@ pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
     })
 }
 
-/// Adds a file to what ffmpeg reads. A WAV file says at its beginning how long it is, and that number ends at 4 GB,
-/// after half a day of recording. Beyond that, only the end of the file counts.
+/// Adds a file to what ffmpeg reads.
 pub(crate) fn add_input(run: &mut Command, file: &Path) {
-    let is_wav = file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("wav"));
-    if is_wav && std::fs::metadata(file).is_ok_and(|file| file.len() > u64::from(u32::MAX)) {
+    if says_too_little(file, std::fs::metadata(file).map_or(0, |file| file.len())) {
         run.args(["-ignore_length", "1"]);
     }
     run.arg("-i").arg(file);
+}
+
+/// A WAV file says at its beginning how long it is, and that number ends at 4 GB, after half a day of recording.
+/// Beyond that, only the end of the file counts.
+fn says_too_little(file: &Path, bytes: u64) -> bool {
+    let is_wav = file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("wav"));
+    is_wav && bytes > u64::from(u32::MAX)
 }
 
 /// A command that does not flash a console window on Windows.
@@ -97,4 +102,49 @@ pub fn command(program: &Path) -> Command {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_a_day_of_recording_is_read_to_its_end() {
+        const GIGABYTE: u64 = 1 << 30;
+        assert!(says_too_little(Path::new("mic.wav"), 5 * GIGABYTE));
+        assert!(says_too_little(Path::new("Запись лекции.WAV"), 4 * GIGABYTE));
+        assert!(!says_too_little(Path::new("mic.wav"), 4 * GIGABYTE - 1), "as much as the number can say");
+        assert!(!says_too_little(Path::new("mic.wav"), 0));
+        // Other formats count for themselves.
+        for film in ["film.mp4", "mic.wav.m4a", "wav", "mic"] {
+            assert!(!says_too_little(Path::new(film), 50 * GIGABYTE), "{film}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let track = dir.path().join("Созвон с Мариной").join("mic.wav");
+        let arguments = |file: &Path| {
+            let mut run = command(Path::new("ffmpeg"));
+            add_input(&mut run, file);
+            run.get_args().map(|argument| argument.to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(arguments(&track), ["-i".as_ref(), track.as_os_str()], "a file that is gone is ffmpeg's to report");
+        std::fs::create_dir(track.parent().unwrap()).unwrap();
+        std::fs::write(&track, "RIFF").unwrap();
+        assert_eq!(arguments(&track), ["-i".as_ref(), track.as_os_str()]);
+    }
+
+    #[test]
+    fn echo_is_ready_when_it_has_two_programs_and_a_model() {
+        let file = || Some(PathBuf::from("found"));
+        let needed = Tools { ffmpeg: file(), whisper: file(), model: file(), ..Tools::default() };
+        assert!(needed.is_ready(), "text during a call and the search for speech are extras");
+        assert!(!Tools::default().is_ready());
+        for missing in [
+            Tools { ffmpeg: None, ..needed.clone() },
+            Tools { whisper: None, ..needed.clone() },
+            Tools { model: None, ..needed.clone() },
+        ] {
+            assert!(!Tools { live: file(), vad: file(), ..missing }.is_ready());
+        }
+    }
 }

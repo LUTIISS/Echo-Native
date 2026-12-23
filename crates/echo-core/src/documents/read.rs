@@ -45,7 +45,12 @@ fn text_of(path: &Path) -> Result<String> {
         "docx" => office(path, |name| name == "word/document.xml")?,
         "pptx" => office(path, |name| name.starts_with("ppt/slides/slide"))?,
         "xlsx" | "xls" | "ods" => table(path)?,
-        _ => plain(&std::fs::read(path)?),
+        _ => {
+            // Four bytes for a letter at the most. A log of some gigabytes must not be taken into memory to be cut.
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?.take(LONGEST as u64 * 4).read_to_end(&mut bytes)?;
+            plain(&bytes)?
+        }
     };
     let mut text = tidy(&text);
     if text.is_empty() {
@@ -143,21 +148,51 @@ fn cell(cell: &Data) -> String {
     }
 }
 
-/// UTF-8, or the encoding that Russian Windows used before it.
-fn plain(bytes: &[u8]) -> String {
+/// What the bytes from 0x80 to 0xBF mean in Windows-1251. Above them come the letters from А to я, in the order of
+/// Unicode.
+#[rustfmt::skip]
+const WINDOWS_1251: [char; 64] = [
+    'Ђ', 'Ѓ', '‚', 'ѓ', '„', '…', '†', '‡', '€', '‰', 'Љ', '‹', 'Њ', 'Ќ', 'Ћ', 'Џ',
+    'ђ', '‘', '’', '“', '”', '•', '–', '—', ' ', '™', 'љ', '›', 'њ', 'ќ', 'ћ', 'џ',
+    '\u{a0}', 'Ў', 'ў', 'Ј', '¤', 'Ґ', '¦', '§', 'Ё', '©', 'Є', '«', '¬', '\u{ad}', '®', 'Ї',
+    '°', '±', 'І', 'і', 'ґ', 'µ', '¶', '·', 'ё', '№', 'є', '»', 'ј', 'Ѕ', 'ѕ', 'ї',
+];
+
+/// UTF-8, UTF-16 with its mark in front, or the encoding that Russian Windows used before both.
+fn plain(bytes: &[u8]) -> Result<String> {
+    // What the PowerShell of Windows and the "Unicode text" of Excel write.
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| unit(*pair)).collect();
+        String::from_utf16_lossy(&units)
+    };
+    if let Some(rest) = bytes.strip_prefix(b"\xff\xfe") {
+        return Ok(utf16(rest, u16::from_le_bytes));
+    }
+    if let Some(rest) = bytes.strip_prefix(b"\xfe\xff") {
+        return Ok(utf16(rest, u16::from_be_bytes));
+    }
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    // No text has a zero in it. A picture or a program that was given the name of a text file does.
+    if bytes.contains(&0) {
+        bail!("this is not a text file");
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok(text.to_owned());
+    }
+    let text = String::from_utf8_lossy(bytes);
+    // In the old encoding nearly every letter is a mistake in UTF-8, and hardly any is right by accident. A file with
+    // more right letters than wrong ones is UTF-8 that was cut in the middle of a letter or glued together.
+    let mistakes = text.chars().filter(|letter| *letter == char::REPLACEMENT_CHARACTER).count();
+    let right = text.chars().filter(|letter| !letter.is_ascii()).count() - mistakes;
+    if right >= mistakes {
+        return Ok(text.into_owned());
+    }
     let windows_1251 = |byte: &u8| match *byte {
         byte @ 0..=0x7f => char::from(byte),
+        byte @ 0x80..=0xbf => WINDOWS_1251[usize::from(byte - 0x80)],
         byte @ 0xc0..=0xff => char::from_u32(0x410 + u32::from(byte - 0xc0)).unwrap_or(' '),
-        0xa8 => 'Ё',
-        0xb8 => 'ё',
-        0xab => '«',
-        0xbb => '»',
-        0x96 | 0x97 => '–',
-        0xb9 => '№',
-        _ => ' ',
     };
-    std::str::from_utf8(bytes).map_or_else(|_| bytes.iter().map(windows_1251).collect(), str::to_owned)
+    Ok(bytes.iter().map(windows_1251).collect())
 }
 
 /// Removes trailing spaces and more than one empty line in a row. PDFs are full of both.

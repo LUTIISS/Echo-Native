@@ -1,0 +1,194 @@
+//! The preferences on disk. People keep this file for years, so every version has to read what an earlier one wrote.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use echo_core::settings::{AiSettings, Models, Settings, default_library_dir};
+
+/// The file of a user who has changed everything, as version 0.2.0 writes it.
+const WRITTEN_BY_0_2_0: &str = r#"{
+  "uiLanguage": "ru",
+  "language": "de",
+  "dark": true,
+  "useGpu": false,
+  "libraryDir": "/Users/me/Записи Echo",
+  "callApp": "com.google.Chrome",
+  "microphone": "MacBook Pro Microphone",
+  "callFolder": "5f0c2d1e-0000-4000-8000-000000000901",
+  "liveText": false,
+  "ai": {
+    "service": "Ollama",
+    "models": {
+      "Claude": {
+        "hints": "claude-opus-5-5",
+        "summary": null
+      },
+      "Ollama": {
+        "hints": "gemma3:1b",
+        "summary": "gemma3:4b"
+      }
+    },
+    "address": "http://localhost:11434/v1",
+    "autoHints": false,
+    "autoSummary": false
+  }
+}"#;
+
+fn everything_changed() -> Settings {
+    let models =
+        |hints: &str, summary: Option<&str>| Models { hints: Some(hints.into()), summary: summary.map(Into::into) };
+    Settings {
+        ui_language: Some("ru".into()),
+        language: Some("de".into()),
+        dark: Some(true),
+        use_gpu: false,
+        library_dir: Some(PathBuf::from("/Users/me/Записи Echo")),
+        call_app: Some("com.google.Chrome".into()),
+        microphone: Some("MacBook Pro Microphone".into()),
+        call_folder: Some("5f0c2d1e-0000-4000-8000-000000000901".into()),
+        live_text: false,
+        ai: AiSettings {
+            service: Some("Ollama".into()),
+            models: BTreeMap::from([
+                ("Claude".to_owned(), models("claude-opus-5-5", None)),
+                ("Ollama".to_owned(), models("gemma3:1b", Some("gemma3:4b"))),
+            ]),
+            address: Some("http://localhost:11434/v1".into()),
+            auto_hints: false,
+            auto_summary: false,
+        },
+    }
+}
+
+/// A field with a new name would be read as if the user had never set it, and nobody would notice.
+#[test]
+fn the_file_of_version_0_2_0_is_read_field_by_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    fs::write(&file, WRITTEN_BY_0_2_0).unwrap();
+    let settings = Settings::load(&file);
+    assert_eq!(settings, everything_changed());
+
+    // And what is written now can be read by 0.2.0: every field it knows is there, under its name.
+    settings.save(&file).unwrap();
+    let before: serde_json::Value = serde_json::from_str(WRITTEN_BY_0_2_0).unwrap();
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert!(holds(&after, &before), "{after:#}");
+}
+
+/// Whether `file` has everything that `expected` has. Fields may be added, never renamed or dropped.
+fn holds(file: &serde_json::Value, expected: &serde_json::Value) -> bool {
+    match (file, expected) {
+        (serde_json::Value::Object(file), serde_json::Value::Object(expected)) => {
+            expected.iter().all(|(key, expected)| file.get(key).is_some_and(|value| holds(value, expected)))
+        }
+        _ => file == expected,
+    }
+}
+
+#[test]
+fn a_new_computer_starts_with_these() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings::load(&dir.path().join("Нет такой папки").join("settings.json"));
+    assert_eq!(settings, Settings::default());
+    assert!(settings.use_gpu && settings.live_text && settings.ai.auto_hints && settings.ai.auto_summary);
+    assert!(settings.ai.service.is_none(), "nothing is sent anywhere until the user chooses a service");
+    assert!(settings.ui_language.is_none() && settings.language.is_none() && settings.dark.is_none());
+    assert!(settings.microphone.is_none() && settings.call_app.is_none() && settings.call_folder.is_none());
+    assert_eq!(settings.library_dir(), default_library_dir());
+    assert!(default_library_dir().ends_with(PathBuf::from("Documents").join("EchoTranscripts")));
+    assert!(!dir.path().join("Нет такой папки").exists(), "reading settings makes no files");
+}
+
+#[test]
+fn damaged_settings_do_not_stop_echo_and_are_not_touched_by_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    let damaged: [&[u8]; 7] =
+        [b"", b"   \n", b"{ \"dark\": tr", b"[]", b"null", b"\"ru\"", b"\xff\xfe{\x00\"\x00d\x00a\x00r\x00k\x00"];
+    for content in damaged {
+        fs::write(&file, content).unwrap();
+        assert_eq!(Settings::load(&file), Settings::default(), "{:?}", String::from_utf8_lossy(content));
+        assert_eq!(fs::read(&file).unwrap(), content);
+    }
+    // A folder where the file should be.
+    assert_eq!(Settings::load(dir.path()), Settings::default());
+}
+
+#[test]
+fn settings_of_another_version_keep_what_they_say() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    // An older one knew less, a newer one knows more.
+    let written = r#"{"dark": false, "useGpu": false, "ai": {"service": "Claude"}, "notYetInvented": {"a": [1, 2]}}"#;
+    fs::write(&file, written).unwrap();
+    let settings = Settings::load(&file);
+    let expected = Settings {
+        dark: Some(false),
+        use_gpu: false,
+        ai: AiSettings { service: Some("Claude".into()), ..AiSettings::default() },
+        ..Settings::default()
+    };
+    assert_eq!(settings, expected);
+    assert!(
+        settings.live_text && settings.ai.auto_hints,
+        "what the file does not mention stays as a new computer has it"
+    );
+}
+
+#[test]
+fn saving_makes_the_folder_and_replaces_the_file_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Application Support").join("Эхо");
+    let file = folder.join("settings.json");
+    let mut settings = everything_changed();
+    // A path as Windows writes it, with a space and letters of two alphabets.
+    settings.library_dir = Some(PathBuf::from(r"C:\Users\Сергей\Documents\Мои записи"));
+    settings.save(&file).unwrap();
+    assert_eq!(Settings::load(&file), settings);
+    assert_eq!(settings.library_dir(), PathBuf::from(r"C:\Users\Сергей\Documents\Мои записи"));
+
+    settings.microphone = Some(String::new());
+    settings.ai.models.clear();
+    settings.save(&file).unwrap();
+    assert_eq!(Settings::load(&file), settings);
+    let files: Vec<_> = fs::read_dir(&folder).unwrap().flatten().map(|file| file.file_name()).collect();
+    assert_eq!(files, ["settings.json"], "nothing half-written is left next to it");
+
+    // No place to write to: the settings in memory are what counts, and the file stays as it was.
+    let blocked = file.join("settings.json");
+    assert!(Settings::default().save(&blocked).is_err());
+    assert_eq!(Settings::load(&file), settings);
+}
+
+/// Another version may write one choice in a way that this one cannot read. That choice falls back to what it is
+/// without anybody choosing. Everything else stays: above all the folder of the library, without which Echo would
+/// open an empty one.
+#[test]
+fn one_choice_that_cannot_be_read_does_not_cost_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let whole = everything_changed();
+    type Lost = Box<dyn Fn(&mut Settings)>;
+    let cases: [(&str, &str, Lost); 5] = [
+        ("\"dark\": true", "\"dark\": \"yes\"", Box::new(|settings| settings.dark = None)),
+        ("\"useGpu\": false", "\"useGpu\": 0", Box::new(|settings| settings.use_gpu = true)),
+        ("\"liveText\": false", "\"liveText\": {}", Box::new(|settings| settings.live_text = true)),
+        ("\"autoHints\": false", "\"autoHints\": \"never\"", Box::new(|settings| settings.ai.auto_hints = true)),
+        ("\"language\": \"de\"", "\"language\": [\"de\", \"en\"]", Box::new(|settings| settings.language = None)),
+    ];
+    for (written, odd, expected) in cases {
+        assert!(WRITTEN_BY_0_2_0.contains(written), "{written}");
+        fs::write(&path, WRITTEN_BY_0_2_0.replace(written, odd)).unwrap();
+        let mut wanted = whole.clone();
+        expected(&mut wanted);
+        assert_eq!(Settings::load(&path), wanted, "after {odd}");
+    }
+    // The whole part about models is something else by now. The rest is still there.
+    fs::write(&path, WRITTEN_BY_0_2_0.replace("\"address\": \"http://localhost:11434/v1\"", "\"address\": 11434"))
+        .unwrap();
+    let read = Settings::load(&path);
+    assert_eq!(read.ai.address, None);
+    assert_eq!((read.ai.service.as_deref(), read.library_dir), (Some("Ollama"), whole.library_dir));
+}

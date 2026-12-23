@@ -7,6 +7,7 @@ mod apart;
 mod read;
 mod search;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -83,30 +84,51 @@ impl Project {
     /// What a model should know from the beginning, in at most `room` bytes: everything, if it fits. Otherwise the
     /// beginning of every document, and [`Project::passages`] adds the rest when it is needed.
     pub fn background(&self, room: usize) -> String {
-        let mut background = format!("# Project: {}\n", self.name);
-        if !self.about.is_empty() {
-            background += &format!("\n{}\n", self.about);
-        }
-        let readable: Vec<&Document> = self.documents.iter().filter(|document| !document.text.is_empty()).collect();
+        let mut background = self.introduction();
+        let readable: Vec<&Document> = self.readable().collect();
         if readable.is_empty() {
             return background;
         }
         let whole = self.fits(room);
-        background += "\n# Documents of the project\n";
+        let mut chapters = DOCUMENTS.to_owned();
         if !whole {
-            background += "\nOnly the beginning of each. Passages that matter will come with the questions.\n";
+            chapters += "\nOnly the beginning of each. Passages that matter will come with the questions.\n";
         }
+        let nothing = chapters.len();
         let share = (room / readable.len()).min(1200);
         for document in readable {
             let text = if whole { document.text.as_str() } else { beginning(&document.text, share) };
-            background += &format!("\n## {}\n{}\n", document.name(), text.trim());
+            let chapter = chapter(&document.name(), text);
+            // Hundreds of documents for a model with a short memory. The rest is still found by its passages.
+            if !whole && background.len() + chapters.len() + chapter.len() > room {
+                break;
+            }
+            chapters += &chapter;
+        }
+        // Documents are not announced when there is no room for a single one.
+        if chapters.len() > nothing {
+            background += &chapters;
         }
         background
     }
 
     /// Whether [`Project::background`] holds all documents completely.
     pub fn fits(&self, room: usize) -> bool {
-        self.documents.iter().map(|document| document.text.len() + 100).sum::<usize>() <= room
+        let chapters: usize =
+            self.readable().map(|document| chapter(&document.name(), "").len() + document.text.trim().len()).sum();
+        self.introduction().len() + DOCUMENTS.len() + chapters <= room
+    }
+
+    fn introduction(&self) -> String {
+        let mut introduction = format!("# Project: {}\n", self.name);
+        if !self.about.is_empty() {
+            introduction += &format!("\n{}\n", self.about);
+        }
+        introduction
+    }
+
+    fn readable(&self) -> impl Iterator<Item = &Document> {
+        self.documents.iter().filter(|document| !document.text.is_empty())
     }
 
     /// The passages that have most to do with `text`, the best first, in at most `room` bytes.
@@ -129,24 +151,38 @@ impl Project {
     }
 }
 
+const DOCUMENTS: &str = "\n# Documents of the project\n";
+
+/// A document as it stands in the background.
+fn chapter(name: &str, text: &str) -> String {
+    format!("\n## {name}\n{}\n", text.trim())
+}
+
 /// All readable files behind the paths the user has chosen, folders included.
 fn collect(sources: &[PathBuf]) -> Vec<PathBuf> {
     /// Somebody may choose their home folder.
     const MOST: usize = 500;
     let mut files = Vec::new();
+    // By their real place on disk: a link may lead back into the folder it is in, and then there would be no end.
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut waiting: Vec<PathBuf> = sources.iter().rev().cloned().collect();
     while let Some(path) = waiting.pop() {
         if files.len() >= MOST {
             log::warn!("only the first {MOST} documents are read");
             break;
         }
-        if path.is_dir() {
+        let is_dir = path.is_dir();
+        let is_wanted = is_dir || (path.is_file() && read::is_readable(&path));
+        if !is_wanted || !seen.insert(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
+            continue;
+        }
+        if is_dir {
             let mut inside: Vec<PathBuf> =
                 std::fs::read_dir(&path).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
             inside.retain(|path| !is_hidden(path));
             inside.sort_by(|a, b| b.cmp(a));
             waiting.extend(inside);
-        } else if path.is_file() && read::is_readable(&path) && !files.contains(&path) {
+        } else {
             files.push(path);
         }
     }

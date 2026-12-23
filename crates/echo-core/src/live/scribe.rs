@@ -28,18 +28,7 @@ pub(crate) fn write_down(
     is_over: &AtomicBool,
     send: &dyn Fn(Event),
 ) -> Result<()> {
-    let mut scribe = Scribe {
-        recognizer,
-        language: Language { fixed: language, ..Language::default() },
-        finished: VecDeque::new(),
-        unfinished: [None, None],
-        known: [None, None],
-        has_draft: [false; 2],
-        recent: VecDeque::new(),
-        slow_since: None,
-        behind: 0,
-        send,
-    };
+    let mut scribe = Scribe::new(recognizer, language, send);
     loop {
         if !scribe.has_work() {
             // Ends together with the ears.
@@ -81,7 +70,22 @@ struct Scribe<'a> {
     send: &'a dyn Fn(Event),
 }
 
-impl Scribe<'_> {
+impl<'a> Scribe<'a> {
+    fn new(recognizer: Box<dyn Recognizer>, language: Option<String>, send: &'a dyn Fn(Event)) -> Self {
+        Self {
+            recognizer,
+            language: Language { fixed: language, ..Language::default() },
+            finished: VecDeque::new(),
+            unfinished: [None, None],
+            known: [None, None],
+            has_draft: [false; 2],
+            recent: VecDeque::new(),
+            slow_since: None,
+            behind: 0,
+            send,
+        }
+    }
+
     fn has_work(&self) -> bool {
         !self.finished.is_empty() || self.unfinished.iter().any(Option::is_some)
     }
@@ -242,5 +246,304 @@ impl Language {
             // One short word is not enough to change one's mind.
             (self.last, self.times) = (Some(language), 1);
         }
+    }
+}
+
+/// The scribe alone: jobs are handed to it one by one, and a made-up model answers with what the test wants to hear.
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    /// What the model was asked: the language, whether it had to be quick, and how many samples it got.
+    type Asked = (Option<String>, bool, usize);
+
+    /// Answers with its lines in turn, and with "тест" in Russian when they are used up.
+    #[derive(Clone, Default)]
+    struct Script {
+        answers: Arc<Mutex<VecDeque<(&'static str, &'static str)>>>,
+        asked: Arc<Mutex<Vec<Asked>>>,
+    }
+
+    impl Script {
+        fn of(answers: &[(&'static str, &'static str)]) -> Self {
+            Self { answers: Arc::new(Mutex::new(answers.iter().copied().collect())), ..Self::default() }
+        }
+
+        fn asked(&self) -> Vec<Asked> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl Recognizer for Script {
+        fn recognize(&mut self, samples: &[f32], language: Option<&str>, quick: bool) -> Result<(String, String)> {
+            self.asked.lock().unwrap().push((language.map(str::to_owned), quick, samples.len()));
+            let (language, text) = self.answers.lock().unwrap().pop_front().unwrap_or(("ru", "тест"));
+            Ok((language.to_owned(), text.to_owned()))
+        }
+    }
+
+    fn job(speaker: Speaker, kind: Kind, phrase: u64, start: f64, end: f64) -> Job {
+        let spoken = ((end - start) * 31.25) as usize;
+        Job {
+            speaker,
+            kind,
+            phrase,
+            spoken,
+            start,
+            end,
+            samples: vec![0.1; ((end - start) * f64::from(RATE)) as usize],
+        }
+    }
+
+    fn phrases(events: &RefCell<Vec<Event>>) -> Vec<Segment> {
+        let phrase = |event: &Event| if let Event::Phrase(phrase) = event { Some(phrase.clone()) } else { None };
+        events.borrow().iter().filter_map(phrase).collect()
+    }
+
+    /// Works until nothing is left to do.
+    fn work(scribe: &mut Scribe) {
+        while scribe.has_work() {
+            scribe.work().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_others_are_written_down_first_and_my_echo_of_them_not_at_all() {
+        let events = RefCell::new(Vec::new());
+        let send = |event| events.borrow_mut().push(event);
+        let script =
+            Script::of(&[("ru", "Давайте начнём с главного вопроса"), ("ru", "давайте начнем с главного вопроса")]);
+        let mut scribe = Scribe::new(Box::new(script.clone()), None, &send);
+        // The microphone has heard the speakers, and its phrase was the first to end.
+        scribe.sort_in(job(Speaker::Me, Kind::Finished, 1, 1.1, 3.0));
+        scribe.sort_in(job(Speaker::Others, Kind::Finished, 1, 1.0, 3.1));
+        work(&mut scribe);
+        let written = phrases(&events);
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(
+            (written[0].speaker, written[0].text.as_str()),
+            (Some(Speaker::Others), "Давайте начнём с главного вопроса")
+        );
+        assert_eq!(script.asked().len(), 2);
+    }
+
+    #[test]
+    fn an_echo_that_was_written_down_too_early_is_taken_back() {
+        let events = RefCell::new(Vec::new());
+        let send = |event| events.borrow_mut().push(event);
+        let script = Script::of(&[
+            ("ru", "Сколько времени займёт редизайн карточки"),
+            ("ru", "А сколько времени займёт редизайн карточки?"),
+            ("ru", "Думаю, недели две, если без сюрпризов"),
+        ]);
+        let mut scribe = Scribe::new(Box::new(script), None, &send);
+        // The others are still talking when the microphone has its copy of their first words.
+        scribe.sort_in(job(Speaker::Me, Kind::Finished, 1, 10.2, 12.0));
+        work(&mut scribe);
+        let mine = phrases(&events);
+        assert_eq!(mine.len(), 1);
+        scribe.sort_in(job(Speaker::Others, Kind::Finished, 1, 10.0, 12.6));
+        scribe.sort_in(job(Speaker::Me, Kind::Finished, 2, 13.5, 15.5));
+        work(&mut scribe);
+        assert!(events.borrow().contains(&Event::Gone(mine[0].id.clone())), "{:?}", events.borrow());
+        // What goes on the screen: the question of the others, and my own answer.
+        let mut text = crate::live::Text::default();
+        events.borrow().iter().cloned().for_each(|event| text.apply(event));
+        let said: Vec<_> = text.phrases.iter().map(|phrase| (phrase.speaker.unwrap(), phrase.text.as_str())).collect();
+        assert_eq!(
+            said,
+            [
+                (Speaker::Others, "А сколько времени займёт редизайн карточки?"),
+                (Speaker::Me, "Думаю, недели две, если без сюрпризов")
+            ]
+        );
+    }
+
+    #[test]
+    fn what_whisper_makes_up_for_noise_never_reaches_the_screen() {
+        let events = RefCell::new(Vec::new());
+        let send = |event| events.borrow_mut().push(event);
+        let script = Script::of(&[
+            ("ru", "Продолжение следует"),
+            ("ru", "Субтитры сделал DimaTorzok"),
+            ("en", "Okay. Okay. Okay. Okay. Okay. Okay."),
+            ("ru", "..."),
+            ("ru", ""),
+        ]);
+        let mut scribe = Scribe::new(Box::new(script), None, &send);
+        // A draft is on the screen when the whole phrase turns out to be nothing.
+        scribe.sort_in(job(Speaker::Others, Kind::Draft, 1, 1.0, 2.5));
+        work(&mut scribe);
+        assert_eq!(*events.borrow(), [Event::Draft(Speaker::Others, "Продолжение следует".into())]);
+        scribe.sort_in(job(Speaker::Others, Kind::Finished, 1, 1.0, 4.0));
+        work(&mut scribe);
+        assert_eq!(
+            events.borrow().last(),
+            Some(&Event::Draft(Speaker::Others, String::new())),
+            "the draft is taken back"
+        );
+        for phrase in 2..5 {
+            scribe.sort_in(job(Speaker::Me, Kind::Finished, phrase, phrase as f64 * 5.0, phrase as f64 * 5.0 + 2.0));
+        }
+        work(&mut scribe);
+        assert_eq!(phrases(&events), [], "{:?}", events.borrow());
+        assert_eq!(events.borrow().len(), 2, "and nothing is taken back that was never shown");
+    }
+
+    #[test]
+    fn a_guess_that_was_right_is_the_phrase_and_one_that_was_wrong_is_read_again() {
+        let events = RefCell::new(Vec::new());
+        let send = |event| events.borrow_mut().push(event);
+        let script = Script::of(&[("ru", "Привет всем"), ("ru", "Начнём"), ("ru", "Начнём с плана на неделю")]);
+        let mut scribe = Scribe::new(Box::new(script.clone()), None, &send);
+        let guess = Job { spoken: 40, ..job(Speaker::Others, Kind::Guess, 1, 1.0, 2.3) };
+        scribe.sort_in(guess);
+        work(&mut scribe);
+        scribe.sort_in(Job { spoken: 40, ..job(Speaker::Others, Kind::Finished, 1, 1.0, 2.3) });
+        work(&mut scribe);
+        assert_eq!(script.asked().len(), 1, "the same words are not read twice");
+        // The second time the speaker went on after a pause for thought.
+        scribe.sort_in(Job { spoken: 30, ..job(Speaker::Others, Kind::Guess, 2, 5.0, 6.0) });
+        work(&mut scribe);
+        scribe.sort_in(Job { spoken: 90, ..job(Speaker::Others, Kind::Finished, 2, 5.0, 8.0) });
+        work(&mut scribe);
+        assert_eq!(script.asked().len(), 3);
+        let texts: Vec<String> = phrases(&events).into_iter().map(|phrase| phrase.text).collect();
+        assert_eq!(texts, ["Привет всем", "Начнём с плана на неделю"]);
+        // Each phrase was on the screen as a draft before, and took the place of that draft.
+        let mut text = crate::live::Text::default();
+        events.borrow().iter().cloned().for_each(|event| text.apply(event));
+        assert_eq!(text.drafts, ["", ""]);
+    }
+
+    #[test]
+    fn only_the_newest_look_at_an_unfinished_phrase_is_worth_reading() {
+        let events = RefCell::new(Vec::new());
+        let send = |event| events.borrow_mut().push(event);
+        let script = Script::default();
+        let mut scribe = Scribe::new(Box::new(script.clone()), None, &send);
+        // Three drafts of one phrase have piled up while the model was busy.
+        for end in [2.5, 4.0, 5.5] {
+            scribe.sort_in(job(Speaker::Others, Kind::Draft, 1, 1.0, end));
+        }
+        work(&mut scribe);
+        assert_eq!(script.asked(), [(None, true, (4.5 * f64::from(RATE)) as usize)]);
+
+        // A computer that needs too long for drafts leaves them out, but never a phrase.
+        scribe.slow_since = Some(Instant::now());
+        scribe.sort_in(job(Speaker::Others, Kind::Draft, 1, 1.0, 7.0));
+        work(&mut scribe);
+        assert_eq!(script.asked().len(), 1);
+        scribe.sort_in(job(Speaker::Others, Kind::Guess, 1, 1.0, 8.0));
+        work(&mut scribe);
+        scribe.sort_in(job(Speaker::Me, Kind::Finished, 1, 9.0, 10.0));
+        work(&mut scribe);
+        let quick: Vec<bool> = script.asked().iter().map(|(_, quick, _)| *quick).collect();
+        assert_eq!(quick, [true, false, false]);
+    }
+
+    #[test]
+    fn the_microphone_that_only_heard_the_speakers_leaves_no_draft_behind() {
+        let events = RefCell::new(Vec::new());
+        let send = |event| events.borrow_mut().push(event);
+        let script = Script::of(&[("ru", "Всем привет")]);
+        let mut scribe = Scribe::new(Box::new(script.clone()), None, &send);
+        scribe.sort_in(job(Speaker::Me, Kind::Draft, 1, 1.0, 2.5));
+        work(&mut scribe);
+        // A newer draft is waiting when the ears find out that it was the others all along.
+        scribe.sort_in(job(Speaker::Me, Kind::Draft, 1, 1.0, 4.0));
+        scribe.sort_in(Job { samples: Vec::new(), ..job(Speaker::Me, Kind::Echo, 1, 1.0, 4.5) });
+        work(&mut scribe);
+        assert_eq!(
+            *events.borrow(),
+            [Event::Draft(Speaker::Me, "Всем привет".into()), Event::Draft(Speaker::Me, String::new())]
+        );
+        assert_eq!(script.asked().len(), 1, "nothing is read for an echo");
+    }
+
+    #[test]
+    fn phrases_that_have_waited_are_read_together_but_each_side_for_itself() {
+        let events = RefCell::new(Vec::new());
+        let send = |event| events.borrow_mut().push(event);
+        let script = Script::of(&[("ru", "раз"), ("ru", "два"), ("ru", "три"), ("ru", "четыре")]);
+        let mut scribe = Scribe::new(Box::new(script.clone()), None, &send);
+        let second = RATE as usize;
+        // Ten phrases of the others, three seconds each. Between the eighth and the ninth I said something.
+        for phrase in 0..10u64 {
+            let start = phrase as f64 * 4.0;
+            scribe.sort_in(job(Speaker::Others, Kind::Finished, phrase, start, start + 3.0));
+        }
+        scribe.sort_in(job(Speaker::Me, Kind::Finished, 1, 31.5, 33.0));
+        scribe.report_delay();
+        assert_eq!(events.borrow().last(), Some(&Event::Behind(31)), "half a minute of talk is waiting");
+        work(&mut scribe);
+        scribe.report_delay();
+        assert_eq!(events.borrow().last(), Some(&Event::Behind(0)));
+
+        let asked: Vec<usize> = script.asked().iter().map(|(_, _, samples)| *samples).collect();
+        // Eight phrases with a third of a second between them, which is as much as the model can look at. Then
+        // mine, then the last two of the others.
+        let together = |count: usize| count * 3 * second + (count - 1) * (second / 3);
+        assert_eq!(asked, [together(8), second * 3 / 2, together(2)], "in samples");
+        let written: Vec<_> = phrases(&events).iter().map(|p| (p.speaker.unwrap(), p.start_time, p.end_time)).collect();
+        assert_eq!(written, [(Speaker::Others, 0.0, 31.0), (Speaker::Me, 31.5, 33.0), (Speaker::Others, 32.0, 39.0)]);
+    }
+
+    #[test]
+    fn the_language_is_found_out_once_and_looked_at_again_after_a_minute() {
+        let events = RefCell::new(Vec::new());
+        let send = |event| events.borrow_mut().push(event);
+        let answers = [("ru", "раз"), ("ru", "дв"), ("ru", "два"), ("ru", "три"), ("en", "four"), ("ru", "пять")];
+        let script = Script::of(&answers);
+        let mut scribe = Scribe::new(Box::new(script.clone()), None, &send);
+        let say = |scribe: &mut Scribe, kind: Kind, phrase: u64| {
+            scribe.sort_in(job(Speaker::Others, kind, phrase, phrase as f64 * 10.0, phrase as f64 * 10.0 + 3.0));
+            work(scribe);
+        };
+        say(&mut scribe, Kind::Finished, 1);
+        // A draft has no time to find out the language. It takes the one of the phrase before.
+        say(&mut scribe, Kind::Draft, 2);
+        say(&mut scribe, Kind::Finished, 2);
+        say(&mut scribe, Kind::Finished, 3);
+        let languages = || script.asked().into_iter().map(|(language, ..)| language).collect::<Vec<_>>();
+        let russian = Some("ru".to_owned());
+        assert_eq!(languages(), [None, russian.clone(), None, russian.clone()], "twice in a row is enough");
+
+        // A minute later somebody may have switched to English. If this computer has been running for a minute.
+        if let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(61)) {
+            scribe.language.checked = Some(long_ago);
+            say(&mut scribe, Kind::Finished, 4);
+            say(&mut scribe, Kind::Finished, 5);
+            assert_eq!(languages()[4..], [None, None], "English was heard, so the next phrase is looked at as well");
+        }
+    }
+
+    #[test]
+    fn one_short_word_does_not_change_the_language_and_the_users_choice_is_never_doubted() {
+        let mut language = Language::default();
+        language.heard("ru".into(), 3 * RATE as usize);
+        // "Okay", said by somebody who speaks Russian.
+        language.heard("en".into(), RATE as usize / 2);
+        assert_eq!(language.expected(true).as_deref(), Some("ru"));
+        assert_eq!(language.expected(false), None, "one phrase is not enough to be sure");
+        language.heard("ru".into(), 3 * RATE as usize);
+        assert_eq!(language.expected(false).as_deref(), Some("ru"));
+        // A long English phrase is different, once the language is looked at again.
+        language.times = 1;
+        language.heard("en".into(), 5 * RATE as usize);
+        assert_eq!(language.expected(true).as_deref(), Some("en"));
+
+        let events = RefCell::new(Vec::new());
+        let send = |event| events.borrow_mut().push(event);
+        let script = Script::of(&[("en", "one"), ("en", "two"), ("en", "three")]);
+        let mut scribe = Scribe::new(Box::new(script.clone()), Some("de".into()), &send);
+        for (phrase, kind) in [Kind::Finished, Kind::Draft, Kind::Guess].into_iter().enumerate() {
+            scribe.sort_in(job(Speaker::Me, kind, phrase as u64, phrase as f64 * 10.0, phrase as f64 * 10.0 + 3.0));
+            work(&mut scribe);
+        }
+        assert!(script.asked().iter().all(|(language, ..)| language.as_deref() == Some("de")), "{:?}", script.asked());
     }
 }

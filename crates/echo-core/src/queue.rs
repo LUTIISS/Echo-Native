@@ -54,6 +54,7 @@ pub struct Queue {
     jobs: Sender<Job>,
     pub events: Receiver<(String, Event)>,
     is_busy: Arc<AtomicBool>,
+    ending: Cancel,
 }
 
 impl Queue {
@@ -63,17 +64,22 @@ impl Queue {
         let (outbox, events) = mpsc::channel();
         let is_busy = Arc::new(AtomicBool::new(false));
         let busy = is_busy.clone();
+        let ending = Cancel::default();
+        let end = ending.clone();
         std::thread::Builder::new()
             .name("transcription".into())
             .spawn(move || {
                 for job in inbox {
+                    if end.is_cancelled() {
+                        break;
+                    }
                     busy.store(true, Ordering::Relaxed);
                     let send = |event| {
                         let _ = outbox.send((job.id.clone(), event));
                         wake();
                     };
                     send(Event::Started);
-                    send(match run(&job, &send) {
+                    send(match run(&job, &end, &send) {
                         Ok(entry) => Event::Done(Box::new(entry)),
                         Err(error) if error.is::<Cancelled>() => Event::Cancelled,
                         Err(error) => {
@@ -85,7 +91,14 @@ impl Queue {
                 }
             })
             .expect("the system allows one more thread");
-        Self { jobs, events, is_busy }
+        Self { jobs, events, is_busy, ending }
+    }
+
+    /// Echo is being closed. The program that is running now is stopped, and no other job begins. This also stops
+    /// what a job does not let its user stop: the sound of a call is saved even when nobody wants its text any
+    /// more, but a program that goes on without Echo would write into files that the next start takes up again.
+    pub fn end(&self) {
+        self.ending.cancel();
     }
 
     /// Whether ffmpeg or Whisper may be running at this moment.
@@ -99,7 +112,7 @@ impl Queue {
     }
 }
 
-fn run(job: &Job, send: &dyn Fn(Event)) -> Result<Entry> {
+fn run(job: &Job, ending: &Cancel, send: &dyn Fn(Event)) -> Result<Entry> {
     // Cancelled while it was still waiting. A call gets into the library all the same, only without its exact text.
     if job.cancel.is_cancelled() && !matches!(job.source, Source::Call(_)) {
         return Err(Cancelled.into());
@@ -107,7 +120,7 @@ fn run(job: &Job, send: &dyn Fn(Event)) -> Result<Entry> {
     let scratch = Scratch::new()?;
     match &job.source {
         Source::File(path) => transcribe_file(job, path, &scratch, send),
-        Source::Call(recording) => transcribe_call(job, recording, &scratch, send),
+        Source::Call(recording) => transcribe_call(job, recording, &scratch, ending, send),
         Source::Entry(entry) => transcribe_again(job, entry, &scratch, send),
     }
 }
@@ -117,7 +130,7 @@ fn transcribe_file(job: &Job, path: &Path, scratch: &Scratch, send: &dyn Fn(Even
     let transcript = transcribe_track(job, path, scratch, started, (0.0, 1.0), send)?;
     let mut entry = Entry {
         id: new_id(),
-        file_name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        file_name: text::composed(&path.file_name().unwrap_or_default().to_string_lossy()),
         file_extension: path.extension().map(|e| e.to_string_lossy().to_lowercase()),
         source_file_path: Some(path.to_string_lossy().into_owned()),
         created_at: now_iso(),
@@ -144,14 +157,21 @@ fn transcribe_file(job: &Job, path: &Path, scratch: &Scratch, send: &dyn Fn(Even
     Ok(entry)
 }
 
-fn transcribe_call(job: &Job, recording: &Recording, scratch: &Scratch, send: &dyn Fn(Event)) -> Result<Entry> {
+fn transcribe_call(
+    job: &Job,
+    recording: &Recording,
+    scratch: &Scratch,
+    ending: &Cancel,
+    send: &dyn Fn(Event),
+) -> Result<Entry> {
     // After a crash or a second try the call may be in the library already, with changes the user has made since then.
     let known = job.library.entry_of(&recording.dir);
     let is_done = known.as_ref().is_some_and(|entry| entry.transcription_duration.is_some());
     let entry = known.unwrap_or_else(|| recording.entry());
     if !is_done {
         // The sound comes first: whatever happens to the transcript, the call itself is already in the library.
-        recording.mix(&job.tools, &Cancel::default())?;
+        // Not to be stopped by the user, who may have given up on the text. Only by the end of Echo itself.
+        recording.mix(&job.tools, ending)?;
         if !job.library.contains(&entry.id) {
             job.library.add(&entry)?;
         }
@@ -169,7 +189,7 @@ fn transcribe_call(job: &Job, recording: &Recording, scratch: &Scratch, send: &d
     };
     // This also happens after a failure, or the raw tracks would take the space of a film. If it goes wrong, the call
     // and its text are safe, and the next start tries again.
-    if let Err(error) = recording.pack(&job.tools, &Cancel::default()) {
+    if let Err(error) = recording.pack(&job.tools, ending) {
         log::error!("cannot pack the tracks in {}: {error:#}", recording.dir.display());
     }
     result

@@ -130,10 +130,17 @@ impl Entry {
     }
 }
 
-/// Drops the last extension: `talk.final.mp4` becomes `talk.final`.
+/// Drops the last extension: `talk.final.mp4` becomes `talk.final`. What follows the last dot is an extension only
+/// if it looks like one. A call is named after its time, and renamed without `.m4a` it ends in `12.30`: those
+/// minutes belong to the name.
 pub fn base_name(file_name: &str) -> &str {
+    let looks_like_one = |ending: &str| {
+        (1..=5).contains(&ending.len())
+            && ending.bytes().all(|sign| sign.is_ascii_alphanumeric())
+            && ending.bytes().any(|sign| sign.is_ascii_alphabetic())
+    };
     match file_name.rsplit_once('.') {
-        Some((base, ext)) if !base.is_empty() && !ext.is_empty() => base,
+        Some((base, ending)) if !base.is_empty() && looks_like_one(ending) => base,
         _ => file_name,
     }
 }
@@ -225,4 +232,162 @@ pub fn new_id() -> String {
 /// The current moment the way JavaScript's `toISOString` writes it.
 pub fn now_iso() -> String {
     format!("{:.3}", jiff::Timestamp::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(file_name: &str, extension: Option<&str>) -> Entry {
+        Entry {
+            id: "a".into(),
+            file_name: file_name.into(),
+            file_extension: extension.map(str::to_owned),
+            source_file_path: None,
+            created_at: "2026-12-22T09:30:00.000Z".into(),
+            detected_language: None,
+            audio_duration: None,
+            transcription_duration: None,
+            word_count: None,
+            character_count: None,
+            segments: Vec::new(),
+            folder_id: None,
+            tag_ids: Vec::new(),
+            kind: None,
+            summary: None,
+            notes: Vec::new(),
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn a_name_loses_only_its_last_ending() {
+        for (file, base) in [
+            ("talk.final.mp4", "talk.final"),
+            ("Созвон с Мариной.m4a", "Созвон с Мариной"),
+            ("README", "README"),
+            (".hidden", ".hidden"),
+            ("name.", "name."),
+            ("", ""),
+            (".", "."),
+            ("🎧.wav", "🎧"),
+            ("Лекция. Сетки и ритм.mov", "Лекция. Сетки и ритм"),
+            ("old.3gp", "old"),
+            ("Interview.MP3", "Interview"),
+        ] {
+            assert_eq!(base_name(file), base, "{file:?}");
+            assert_eq!(entry(file, None).base_name(), base);
+        }
+    }
+
+    /// Renamed by hand, a recording may have no ending at all. Its name is not cut at the first dot that comes along.
+    #[test]
+    fn a_time_a_date_or_a_sentence_at_the_end_of_a_name_is_no_ending() {
+        for whole in [
+            "Созвон 22.12.2026 12.30",
+            "Планёрка 9.05",
+            "Версия 2.0",
+            "Что решили. Итог",
+            "Итоги встречи.",
+            "Запись №3. часть вторая",
+        ] {
+            assert_eq!(base_name(whole), whole);
+        }
+        assert_eq!(base_name("Созвон 22.12.2026 12.30.m4a"), "Созвон 22.12.2026 12.30");
+    }
+
+    #[test]
+    fn what_an_entry_is_follows_from_its_fields() {
+        for video in ["mp4", "MOV", "WebM", "mkv", "m4v"] {
+            assert!(entry("x", Some(video)).is_video(), "{video}");
+        }
+        for sound in ["m4a", "mp3", "wav", "", "mp4 "] {
+            assert!(!entry("x", Some(sound)).is_video(), "{sound:?}");
+        }
+        assert!(!entry("x.mp4", None).is_video(), "the name alone does not say it");
+        for known in VIDEO_EXTENSIONS {
+            assert!(SUPPORTED_EXTENSIONS.contains(&known), "{known} can be shown but not opened");
+        }
+        assert!(!entry("x", None).is_meeting());
+        assert!(Entry { kind: Some(EntryKind::Meeting), ..entry("x", None) }.is_meeting());
+
+        let speed = |audio, took| {
+            Entry { audio_duration: audio, transcription_duration: took, ..entry("x", None) }.speed_ratio()
+        };
+        assert_eq!(speed(Some(600.0), Some(60.0)), 10.0);
+        assert_eq!(speed(Some(600.0), Some(0.0)), 0.0, "nothing is divided by zero");
+        assert_eq!((speed(None, Some(60.0)), speed(Some(600.0), None), speed(None, None)), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_note_is_deleted_by_what_it_says() {
+        let note = |question: &str| Note { question: question.into(), answer: "Да".into(), at: None };
+        let mut asked = Entry { notes: vec![note("раз"), note("два"), note("раз")], ..entry("x", None) };
+        asked.delete_note(&note("раз"));
+        assert_eq!(asked.notes, [note("два"), note("раз")], "of two that say the same, one goes");
+        asked.delete_note(&Note { at: Some(1.0), ..note("два") });
+        assert_eq!(asked.notes.len(), 2, "a hint given at another moment is another note");
+        asked.delete_note(&note("нет такой"));
+        assert_eq!(asked.notes.len(), 2);
+    }
+
+    fn folder(id: &str, parent: Option<&str>, order: i64) -> Folder {
+        Folder {
+            id: id.into(),
+            name: id.to_uppercase(),
+            parent_id: parent.map(str::to_owned),
+            color: None,
+            created_at: String::new(),
+            order,
+            about: String::new(),
+            documents: Vec::new(),
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn folders_know_their_children_also_in_a_damaged_file() {
+        let meta = Metadata {
+            folders: vec![
+                folder("work", None, 1),
+                folder("home", None, 0),
+                folder("calls", Some("work"), 0),
+                folder("old", Some("calls"), 0),
+                folder("lost", Some("no such folder"), 0),
+            ],
+            ..Metadata::default()
+        };
+        let ids = |folders: Vec<&Folder>| folders.iter().map(|folder| folder.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(meta.children(None)), ["home", "work"], "in the order the user gave them");
+        assert_eq!(ids(meta.children(Some("work"))), ["calls"]);
+        assert_eq!(meta.subtree("work"), ["work", "calls", "old"]);
+        assert_eq!(meta.subtree("old"), ["old"]);
+        assert_eq!(meta.subtree("no such folder"), ["no such folder", "lost"]);
+        assert!(meta.folder("calls").is_some() && meta.folder("CALLS").is_none());
+
+        // Each the parent of the other: the walk through them still ends.
+        let circle =
+            Metadata { folders: vec![folder("a", Some("b"), 0), folder("b", Some("a"), 0)], ..Metadata::default() };
+        assert_eq!(circle.subtree("a"), ["a", "b"]);
+        let itself = Metadata { folders: vec![folder("a", Some("a"), 0)], ..Metadata::default() };
+        assert_eq!(itself.subtree("a"), ["a"]);
+    }
+
+    #[test]
+    fn a_folder_is_a_project_once_it_says_what_it_is_about() {
+        assert!(!folder("a", None, 0).is_project());
+        assert!(Folder { about: "Приложение для пекарни".into(), ..folder("a", None, 0) }.is_project());
+        assert!(Folder { documents: vec!["offer.pdf".into()], ..folder("a", None, 0) }.is_project());
+    }
+
+    #[test]
+    fn new_things_get_their_own_number_and_the_time_of_the_old_app() {
+        assert_ne!(new_id(), new_id());
+        assert_eq!(new_id().len(), 36);
+        let now = now_iso();
+        // 2026-12-22T09:30:00.000Z: what JavaScript writes, and what sorts by time when sorted by letters.
+        assert_eq!(now.len(), 24, "{now}");
+        assert!(now.ends_with('Z') && &now[10..11] == "T" && &now[19..20] == ".", "{now}");
+        assert!(now.as_str() > "2026-12-22T09:30:00.000Z" && now.as_str() < "2100", "{now}");
+    }
 }

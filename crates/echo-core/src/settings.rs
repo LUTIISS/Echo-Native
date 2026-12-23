@@ -79,8 +79,19 @@ impl Settings {
         let Ok(bytes) = std::fs::read(path) else { return Self::default() };
         serde_json::from_slice(&bytes).unwrap_or_else(|error| {
             log::warn!("cannot read settings: {error}");
-            Self::default()
+            Self::rescued(&bytes)
         })
+    }
+
+    /// What can still be read of settings that are not right as a whole. One choice written in a way that this
+    /// version does not understand must not cost all the others: without the folder of the library Echo would open
+    /// an empty one, and the user would take their recordings for lost.
+    fn rescued(bytes: &[u8]) -> Self {
+        let Ok(serde_json::Value::Object(mut written)) = serde_json::from_slice(bytes) else { return Self::default() };
+        if let Some(serde_json::Value::Object(ai)) = written.remove("ai") {
+            written.insert("ai".into(), readable::<AiSettings>(ai).into());
+        }
+        serde_json::from_value(readable::<Self>(written).into()).unwrap_or_default()
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -93,6 +104,21 @@ impl Settings {
     pub fn library_dir(&self) -> PathBuf {
         self.library_dir.clone().unwrap_or_else(default_library_dir)
     }
+}
+
+/// The fields that `T` can be read from, one tried after the other. The rest is left out, and `T` fills it in.
+fn readable<T: serde::de::DeserializeOwned>(
+    written: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut kept = serde_json::Map::new();
+    for (key, value) in written {
+        kept.insert(key.clone(), value);
+        if serde_json::from_value::<T>(kept.clone().into()).is_err() {
+            log::warn!("the setting {key} cannot be read and is left out");
+            kept.remove(&key);
+        }
+    }
+    kept
 }
 
 pub fn home_dir() -> PathBuf {
@@ -116,8 +142,13 @@ fn app_data_root() -> PathBuf {
     }
 }
 
+/// Tests keep what Echo would put into its own folder in a folder of theirs: models, and the files that the
+/// programs of the subscriptions are started with.
+#[doc(hidden)]
+pub static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 pub fn data_dir() -> PathBuf {
-    app_data_root().join("Echo")
+    DATA_DIR.get().cloned().unwrap_or_else(|| app_data_root().join("Echo"))
 }
 
 /// Where the Electron app keeps its data. Read only: its models are large, so there is no point in a second copy.

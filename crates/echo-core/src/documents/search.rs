@@ -67,7 +67,7 @@ impl Index {
 }
 
 /// Cuts a text into passages of about a thousand letters, between paragraphs where that is possible.
-fn passages(text: &str) -> Vec<Range<usize>> {
+pub(super) fn passages(text: &str) -> Vec<Range<usize>> {
     const SIZE: usize = 1600;
     let mut places = Vec::new();
     let mut start = 0;

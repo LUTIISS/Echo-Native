@@ -5,9 +5,10 @@
 //! here is `<name>_summary.md` next to the transcript.
 
 use std::fs;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Write as _};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 
@@ -84,8 +85,14 @@ impl Library {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 name.ends_with(".json") && !name.starts_with(['_', '.'])
             })
-            .filter_map(|path| match read_json(&path) {
-                Ok(entry) => Some(entry),
+            .filter_map(|path| match read_json::<Entry>(&path) {
+                // A copy made by hand or by a service that keeps two computers in step has another name than the
+                // entry in it. Shown as a second entry, it could be neither opened nor deleted.
+                Ok(entry) if path.file_stem().is_some_and(|stem| stem == entry.id.as_str()) => Some(whole(entry)),
+                Ok(entry) => {
+                    log::warn!("skipping {}: it holds the entry {}", path.display(), entry.id);
+                    None
+                }
                 Err(error) => {
                     log::warn!("skipping {}: {error:#}", path.display());
                     None
@@ -97,7 +104,7 @@ impl Library {
     }
 
     pub fn entry(&self, id: &str) -> Result<Entry> {
-        read_json(&self.entry_path(id))
+        read_json(&self.entry_path(id)).map(whole)
     }
 
     /// Also `true` for a damaged entry, which must not be written over.
@@ -142,8 +149,11 @@ impl Library {
     }
 
     /// Two entries with one name in one folder share their copies, so neither may take them away from the other.
+    /// `Talk` and `talk` are one name: neither a Mac nor Windows tells their files apart.
     fn are_copies_shared(&self, id: &str, copies: &[PathBuf; 2], meta: &Metadata) -> bool {
-        self.entries().iter().any(|other| other.id != id && self.copies(other, meta) == *copies)
+        let folded = |copies: &[PathBuf; 2]| copies[0].to_string_lossy().to_lowercase();
+        let mine = folded(copies);
+        self.entries().iter().any(|other| other.id != id && folded(&self.copies(other, meta)) == mine)
     }
 
     fn write_copies(&self, entry: &Entry) -> Result<()> {
@@ -162,7 +172,9 @@ impl Library {
     fn copies(&self, entry: &Entry, meta: &Metadata) -> [PathBuf; 2] {
         let dir =
             entry.folder_id.as_deref().and_then(|id| self.folder_dir(id, meta)).unwrap_or_else(|| self.root.clone());
-        ["transcript.txt", "summary.md"].map(|kind| dir.join(format!("{}_{kind}", entry.base_name())))
+        // With its ending the name of a copy has to fit into the 255 letters that a folder allows.
+        let name = shorten(entry.base_name(), 240);
+        ["transcript.txt", "summary.md"].map(|kind| dir.join(format!("{name}_{kind}")))
     }
 
     /// Renames the entry and its copies. Characters that Windows forbids are dropped on every system.
@@ -207,13 +219,15 @@ impl Library {
     pub fn delete(&self, id: &str) -> Result<()> {
         let entry = self.entry(id)?;
         let meta = self.metadata();
-        let mut files = vec![self.media_dir().join(format!("{id}_fast.mp4")), self.thumbnail_path(id)];
+        // The Electron app kept copies of some files in the media folder.
+        let media = |name: String| self.media_dir().join(name);
+        let mut files = vec![media(format!("{id}_fast.mp4")), media(format!("{id}.mp4")), self.thumbnail_path(id)];
         let copies = self.copies(&entry, &meta);
         if !self.are_copies_shared(id, &copies, &meta) {
             files.extend(copies);
         }
         if let Some(extension) = &entry.file_extension {
-            files.push(self.media_dir().join(format!("{id}.{extension}")));
+            files.push(media(format!("{id}.{extension}")));
         }
         for file in files {
             remove_file(&file);
@@ -229,26 +243,30 @@ impl Library {
         Ok(())
     }
 
-    /// The folder of a call recorded by Echo. `None` for anything outside `Recordings`, so that a path edited by
-    /// hand can never make Echo delete someone's own folder.
+    /// The folder of a call recorded by Echo. Always one in `Recordings`, wherever the entry says the call is, so
+    /// that a path edited by hand can never make Echo delete someone's own folder.
     pub fn recording_dir(&self, entry: &Entry) -> Option<PathBuf> {
         if !entry.is_meeting() {
             return None;
         }
-        let dir = Path::new(entry.source_file_path.as_deref()?).parent()?.to_path_buf();
-        (dir.parent() == Some(self.recordings_dir().as_path()) && dir.is_dir()).then_some(dir)
+        let written = Path::new(entry.source_file_path.as_deref()?).parent()?;
+        // The entry remembers where the library was when the call was recorded. Moved or copied to another place,
+        // the library still has the call in a folder of the same name.
+        let dir = self.recordings_dir().join(written.file_name()?);
+        dir.is_dir().then_some(dir)
     }
 
     /// The best playable file for an entry: the original first, then copies made by the Electron app.
     pub fn media_path(&self, entry: &Entry) -> Option<PathBuf> {
         let copy = |suffix: String| self.media_dir().join(format!("{}{suffix}", entry.id));
         let original = entry.source_file_path.as_deref().map(PathBuf::from);
+        let recorded = original.as_ref().and_then(|file| Some(self.recording_dir(entry)?.join(file.file_name()?)));
         let copies = [
             Some(copy("_fast.mp4".into())),
             Some(copy(".mp4".into())),
             entry.file_extension.as_ref().map(|extension| copy(format!(".{extension}"))),
         ];
-        original.into_iter().chain(copies.into_iter().flatten()).find(|path| path.is_file())
+        recorded.into_iter().chain(original).chain(copies.into_iter().flatten()).find(|path| path.is_file())
     }
 
     pub fn thumbnail_path(&self, id: &str) -> PathBuf {
@@ -304,6 +322,10 @@ impl Library {
         let mut current = Some(id.to_owned());
         while let Some(id) = current {
             let folder = meta.folder(&id)?;
+            // Echo never gives such a name. A file changed by hand must not lead out of the library.
+            if !is_plain_name(&folder.name) {
+                return None;
+            }
             names.push(folder.name.clone());
             if names.len() > meta.folders.len() {
                 return None;
@@ -405,26 +427,68 @@ impl Library {
     }
 }
 
+/// An entry as everybody else gets it. Its name may have come from a Mac in pieces (see `text::composed`), also
+/// in a library that an earlier version has written.
+fn whole(mut entry: Entry) -> Entry {
+    if !entry.file_name.is_ascii() {
+        entry.file_name = crate::text::composed(&entry.file_name);
+    }
+    entry
+}
+
 /// Removes characters that Windows does not allow in file names, and dots and spaces around the name.
 pub fn clean_name(name: &str) -> String {
+    let name = crate::text::composed(name);
     let allowed: String = name.chars().filter(|c| !r#"<>:"/\|?*"#.contains(*c) && !c.is_control()).collect();
     allowed.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_owned()
+}
+
+/// A name that a Mac and Windows both take for a file or a folder: clean, not empty, not longer than `longest`
+/// letters, and not one of those that Windows keeps for its devices.
+pub(crate) fn safe_name(name: &str, fallback: &str, longest: usize) -> String {
+    let mut name = shorten(&clean_name(name), longest).to_owned();
+    if name.is_empty() {
+        name = fallback.to_owned();
+    }
+    if is_device(&name) {
+        name.insert(0, '_');
+    }
+    name
+}
+
+/// The beginning of a name, as long as `longest` letters of the kind that file systems count in (UTF-16).
+fn shorten(name: &str, longest: usize) -> &str {
+    let mut length = 0;
+    let end = name.char_indices().find(|(_, letter)| {
+        length += letter.len_utf16();
+        length > longest
+    });
+    match end {
+        Some((end, _)) => name[..end].trim_end_matches(|c: char| c == '.' || c.is_whitespace()),
+        None => name,
+    }
+}
+
+/// `CON`, `nul.txt`, `COM1` and their like open a device on Windows, whatever follows the first dot.
+fn is_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
+    let numbered = |device: &str| {
+        let mut rest = stem.strip_prefix(device).unwrap_or_default().chars();
+        matches!((rest.next(), rest.next()), (Some('0'..='9' | '¹' | '²' | '³'), None))
+    };
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
+}
+
+/// Whether a name only leads further into a folder: no `..`, and no beginning at the root of a disk.
+fn is_plain_name(name: &str) -> bool {
+    let mut steps = Path::new(name).components().peekable();
+    steps.peek().is_some() && steps.all(|step| matches!(step, Component::Normal(_)))
 }
 
 /// A folder name that is valid everywhere and not taken by a sibling. Two siblings with one name would share one
 /// directory, and deleting the first would take the second one's files with it.
 fn unique_name(name: &str, parent: Option<&str>, meta: &Metadata, except: Option<&str>) -> String {
-    let mut base = clean_name(name);
-    if base.is_empty() {
-        base = "Folder".into();
-    }
-    let upper = base.to_uppercase();
-    let numbered_device = (upper.starts_with("COM") || upper.starts_with("LPT"))
-        && upper.len() == 4
-        && upper.ends_with(|c: char| ('1'..='9').contains(&c));
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered_device {
-        base.insert(0, '_');
-    }
+    let base = safe_name(name, "Folder", 100);
     let taken = |candidate: &str| {
         // The top level also holds Echo's own `Recordings` folder.
         (parent.is_none() && candidate.eq_ignore_ascii_case("recordings"))
@@ -440,16 +504,22 @@ fn unique_name(name: &str, parent: Option<&str>, meta: &Metadata, except: Option
     (2..).map(|n| format!("{base} {n}")).find(|name| !taken(name)).unwrap_or(base)
 }
 
-/// A free path for a new call: `Recordings/<name>`, with a number when the name is taken.
+/// A new folder for a call: `Recordings/<name>`, with a number when the name is taken.
 pub fn new_recording_dir(library: &Library, name: &str) -> Result<PathBuf> {
-    let name = clean_name(name);
+    // The name comes back in the files of the call, so it is kept well below what a path may hold on Windows.
+    let name = safe_name(name, "Recording", 80);
     let dir = library.recordings_dir();
-    let path = std::iter::once(dir.join(&name))
-        .chain((2..1000).map(|n| dir.join(format!("{name} {n}"))))
-        .find(|path| !path.exists())
-        .context("no free name for the recording")?;
-    fs::create_dir_all(&path).with_context(|| format!("cannot create {}", path.display()))?;
-    Ok(path)
+    fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    for candidate in std::iter::once(name.clone()).chain((2..1000).map(|n| format!("{name} {n}"))) {
+        let path = dir.join(candidate);
+        // Making the folder is the test: of two calls that begin in the same moment only one can win.
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).with_context(|| format!("cannot create {}", path.display())),
+        }
+    }
+    bail!("no free name for the recording")
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
@@ -463,17 +533,38 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 
 /// Writes next to the target and renames over it, so a crash leaves either the old file or the new one.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let name = path.file_name().context("no file name")?.to_string_lossy();
-    let temporary = path.with_file_name(format!(".{name}.{}.tmp", new_id()));
+    path.file_name().context("no file name")?;
+    // Short, so that a long name of the target is no longer than the folder allows with this in front of it.
+    let temporary = path.with_file_name(format!(".echo-{}.tmp", new_id()));
     let written = fs::File::create(&temporary).and_then(|mut file| {
         file.write_all(bytes)?;
         file.sync_all()
     });
-    let result = written.and_then(|()| fs::rename(&temporary, path));
+    let result = written.and_then(|()| replace(&temporary, path));
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     result.with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Puts one file in the place of another. Windows refuses for as long as some program reads the old one: a virus
+/// scanner, the search, a service that copies the folder to another computer. They are done within a moment, and a
+/// text that took an hour to make is worth waiting that moment for.
+fn replace(new: &Path, old: &Path) -> std::io::Result<()> {
+    /// "Access is denied" and "The process cannot access the file because it is being used by another process".
+    const IN_USE: [i32; 2] = [5, 32];
+    let mut tries = 0;
+    loop {
+        match fs::rename(new, old) {
+            Err(error)
+                if cfg!(windows) && tries < 10 && error.raw_os_error().is_some_and(|code| IN_USE.contains(&code)) =>
+            {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(5 * tries));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn move_file(from: &Path, to: &Path) {

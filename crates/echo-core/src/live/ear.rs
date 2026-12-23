@@ -231,7 +231,8 @@ impl Track {
         if quiet >= PAUSE {
             return self.finish();
         }
-        if quiet == GUESS && phrase.guessed != phrase.spoken {
+        // A click is never finished as a phrase, so nobody would take back what was written down for it.
+        if quiet == GUESS && phrase.guessed != phrase.spoken && phrase.spoken - phrase.first >= SHORTEST {
             (phrase.guessed, phrase.drafted) = (phrase.spoken, length);
             return self.job(Kind::Guess);
         }
@@ -442,7 +443,301 @@ impl Resampler {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::{self, Receiver};
+
     use super::*;
+    use crate::live::tests::Loud;
+
+    /// The ears alone, without threads and without a clock: only what goes in decides what comes out.
+    struct Listening {
+        ears: Ears,
+        jobs: Receiver<Job>,
+        /// How many samples the model was asked about.
+        judged: Arc<AtomicUsize>,
+        rate: u32,
+        /// How many samples go in at once.
+        piece: usize,
+        /// Seconds that have been sent, for "me" and "others".
+        time: [f64; 2],
+    }
+
+    impl Listening {
+        fn new(rate: u32, watched: bool) -> Self {
+            let speech = Loud::default();
+            let judged = speech.judged.clone();
+            let (sender, jobs) = mpsc::channel();
+            let ears = Ears::new(Box::new(speech), sender, Arc::new(AtomicBool::new(watched)));
+            Self { ears, jobs, judged, rate, piece: rate as usize / 25, time: [0.0; 2] }
+        }
+
+        /// A tone of 300 Hz for so many seconds. A level of zero is the silence of a muted app.
+        fn hear(&mut self, speaker: Speaker, seconds: f64, level: f32) {
+            self.hear_shaped(speaker, seconds, |_| level);
+        }
+
+        /// The same, as loud as `level` says for every moment of the call.
+        fn hear_shaped(&mut self, speaker: Speaker, seconds: f64, level: impl Fn(f64) -> f32) {
+            let (from, rate) = (self.time[speaker as usize], f64::from(self.rate));
+            let samples: Vec<f32> = (0..(seconds * rate).round() as usize)
+                .map(|index| from + index as f64 / rate)
+                .map(|time| level(time) * (time * 300.0 * std::f64::consts::TAU).sin() as f32)
+                .collect();
+            let mut sent = 0;
+            for piece in samples.chunks(self.piece) {
+                let start = from + sent as f64 / rate;
+                self.ears.hear(&Sound { speaker, samples: piece.to_vec(), rate: self.rate, start }).unwrap();
+                sent += piece.len();
+            }
+            self.time[speaker as usize] = from + samples.len() as f64 / rate;
+        }
+
+        /// Nothing arrives for a while, not even silence.
+        fn skip(&mut self, speaker: Speaker, seconds: f64) {
+            self.time[speaker as usize] += seconds;
+        }
+
+        fn jobs(&mut self) -> Vec<Job> {
+            self.jobs.try_iter().collect()
+        }
+
+        fn phrases(&mut self) -> Vec<Job> {
+            self.jobs().into_iter().filter(|job| job.kind == Kind::Finished).collect()
+        }
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 0.07
+    }
+
+    fn times(phrases: &[Job]) -> Vec<(f64, f64)> {
+        phrases.iter().map(|phrase| (phrase.start, phrase.end)).collect()
+    }
+
+    #[test]
+    fn a_phrase_is_found_at_the_same_place_whatever_the_device_delivers() {
+        for rate in [8_000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 96_000, 192_000] {
+            let mut call = Listening::new(rate, false);
+            call.hear(Speaker::Others, 1.0, 0.0);
+            call.hear(Speaker::Others, 2.0, 0.8);
+            call.hear(Speaker::Others, 1.5, 0.0);
+            let phrases = call.phrases();
+            assert_eq!(phrases.len(), 1, "{rate} Hz");
+            let phrase = &phrases[0];
+            assert!(close(phrase.start, 1.0) && close(phrase.end, 3.0), "{rate} Hz: {:?}", times(&phrases));
+            // The model gets the words with a little before and after them, at its own rate.
+            let seconds = phrase.samples.len() as f64 / f64::from(RATE);
+            assert!((seconds - (0.32 + 2.0 + 0.26)).abs() < 0.1, "{rate} Hz: {seconds} s for the model");
+            let loudest = phrase.samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+            assert!((loudest - 0.8).abs() < 0.1, "{rate} Hz: as loud as {loudest}");
+        }
+    }
+
+    #[test]
+    fn the_size_of_the_pieces_does_not_change_what_is_heard() {
+        let heard = |piece: usize| {
+            let mut call = Listening::new(48_000, false);
+            call.piece = piece;
+            call.hear(Speaker::Me, 0.5, 0.0);
+            // A piece with nothing in it, as a device may send one.
+            call.ears.hear(&Sound { speaker: Speaker::Me, samples: Vec::new(), rate: 48_000, start: 0.5 }).unwrap();
+            call.hear(Speaker::Me, 1.0, 0.8);
+            call.hear(Speaker::Me, 1.0, 0.0);
+            let phrases = call.phrases();
+            assert_eq!(phrases.len(), 1, "in pieces of {piece}");
+            (phrases[0].start, phrases[0].end, phrases[0].samples.len())
+        };
+        let usual = heard(1920);
+        assert!(close(usual.0, 0.5) && close(usual.1, 1.5), "{usual:?}");
+        // One sample at a time, odd numbers, a second at once, everything at once.
+        for piece in [1, 7, 479, 48_000, usize::MAX] {
+            let (start, end, samples) = heard(piece);
+            // Within the length of a sample or two of the device.
+            assert!((start - usual.0).abs() < 0.0001 && (end - usual.1).abs() < 0.0001, "in pieces of {piece}");
+            assert_eq!(samples, usual.2, "in pieces of {piece}");
+        }
+    }
+
+    /// A muted app sends zeros for hours. They must not keep a model busy.
+    #[test]
+    fn silence_never_reaches_the_model() {
+        let mut call = Listening::new(48_000, true);
+        call.hear(Speaker::Others, 30.0, 0.0);
+        assert_eq!(call.judged.load(Ordering::Relaxed), 0);
+        // The hiss of a microphone is not silence, and somebody has to decide whether it is speech.
+        call.hear(Speaker::Others, 1.0, 0.002);
+        assert!(call.judged.load(Ordering::Relaxed) > 15_000);
+        assert!(call.jobs().is_empty());
+    }
+
+    #[test]
+    fn a_short_gap_is_a_breath_and_a_long_one_ends_the_phrase() {
+        // An app sends nothing at all while it is quiet. Four tenths of a second are missing in the middle of a phrase.
+        let mut call = Listening::new(48_000, false);
+        call.hear(Speaker::Others, 0.5, 0.0);
+        call.hear(Speaker::Others, 1.0, 0.8);
+        call.skip(Speaker::Others, 0.4);
+        call.hear(Speaker::Others, 1.0, 0.8);
+        call.hear(Speaker::Others, 1.0, 0.0);
+        let phrases = call.phrases();
+        assert_eq!(phrases.len(), 1, "{:?}", times(&phrases));
+        assert!(close(phrases[0].start, 0.5) && close(phrases[0].end, 2.9), "{:?}", times(&phrases));
+        assert!((phrases[0].samples.len() as f64 / f64::from(RATE) - (0.32 + 2.4 + 0.26)).abs() < 0.1, "with the gap");
+
+        // Two seconds are missing: the phrase has ended, and the next one begins where the sound comes back.
+        let mut call = Listening::new(48_000, false);
+        call.hear(Speaker::Others, 0.5, 0.0);
+        call.hear(Speaker::Others, 1.0, 0.8);
+        call.skip(Speaker::Others, 2.0);
+        call.hear(Speaker::Others, 1.0, 0.8);
+        call.hear(Speaker::Others, 1.0, 0.0);
+        let phrases = call.phrases();
+        assert_eq!(phrases.len(), 2, "{:?}", times(&phrases));
+        assert!(close(phrases[0].start, 0.5) && close(phrases[0].end, 1.5), "{:?}", times(&phrases));
+        assert!(close(phrases[1].start, 3.5) && close(phrases[1].end, 4.5), "{:?}", times(&phrases));
+        assert!(phrases[0].phrase < phrases[1].phrase);
+    }
+
+    #[test]
+    fn somebody_who_talks_for_a_minute_without_a_breath_is_written_down_in_pieces() {
+        let mut call = Listening::new(RATE, false);
+        call.hear(Speaker::Me, 0.5, 0.0);
+        call.hear(Speaker::Me, 60.0, 0.8);
+        call.hear(Speaker::Me, 1.0, 0.0);
+        let phrases = call.phrases();
+        assert!(phrases.len() >= 5, "{:?}", times(&phrases));
+        assert!(close(phrases[0].start, 0.5) && close(phrases.last().unwrap().end, 60.5), "{:?}", times(&phrases));
+        for pair in phrases.windows(2) {
+            assert!((pair[1].start - pair[0].end).abs() < 0.001, "not a word is lost between {:?}", times(&phrases));
+            assert!(pair[0].phrase < pair[1].phrase, "every piece is a phrase of its own");
+        }
+        for phrase in &phrases {
+            let seconds = phrase.samples.len() as f64 / f64::from(RATE);
+            assert!(phrase.end - phrase.start < 14.1 && seconds < 15.0, "one look of the model: {seconds} s");
+        }
+    }
+
+    #[test]
+    fn a_click_is_no_phrase_and_a_short_word_is_one() {
+        let mut call = Listening::new(48_000, true);
+        for _ in 0..5 {
+            call.hear(Speaker::Me, 0.72, 0.0);
+            call.hear(Speaker::Me, 0.08, 0.9);
+        }
+        call.hear(Speaker::Me, 1.0, 0.0);
+        let kinds: Vec<Kind> = call.jobs().iter().map(|job| job.kind).collect();
+        assert_eq!(kinds, [], "nothing to write down, not even to try");
+        // "Да."
+        call.hear(Speaker::Me, 0.3, 0.9);
+        call.hear(Speaker::Me, 1.0, 0.0);
+        let phrases = call.phrases();
+        assert_eq!(phrases.len(), 1);
+        assert!(close(phrases[0].start, 5.0) && close(phrases[0].end, 5.3), "{:?}", times(&phrases));
+    }
+
+    #[test]
+    fn words_at_the_very_beginning_of_a_call_are_not_before_it() {
+        let mut call = Listening::new(48_000, false);
+        call.hear(Speaker::Others, 1.0, 0.8);
+        call.hear(Speaker::Others, 1.0, 0.0);
+        let phrases = call.phrases();
+        assert_eq!(phrases.len(), 1);
+        assert!(
+            phrases[0].start >= 0.0 && phrases[0].start < 0.04 && close(phrases[0].end, 1.0),
+            "{:?}",
+            times(&phrases)
+        );
+    }
+
+    #[test]
+    fn a_pause_for_thought_is_guessed_to_be_the_end_but_the_phrase_goes_on() {
+        let mut call = Listening::new(48_000, false);
+        call.hear(Speaker::Me, 0.5, 0.0);
+        call.hear(Speaker::Me, 1.0, 0.8);
+        call.hear(Speaker::Me, 0.4, 0.0);
+        call.hear(Speaker::Me, 1.0, 0.8);
+        call.hear(Speaker::Me, 1.0, 0.0);
+        let jobs = call.jobs();
+        let kinds: Vec<Kind> = jobs.iter().map(|job| job.kind).collect();
+        assert_eq!(kinds, [Kind::Guess, Kind::Guess, Kind::Finished]);
+        assert!(jobs.iter().all(|job| job.phrase == jobs[0].phrase), "one phrase all along");
+        assert!(close(jobs[0].end, 1.5) && jobs[0].spoken < jobs[1].spoken);
+        // The second guess was right, and whoever has its text can tell by these two numbers.
+        assert_eq!((jobs[1].phrase, jobs[1].spoken), (jobs[2].phrase, jobs[2].spoken));
+        assert_eq!(jobs[1].samples, jobs[2].samples);
+        assert!(close(jobs[2].start, 0.5) && close(jobs[2].end, 2.9));
+    }
+
+    #[test]
+    fn drafts_come_every_second_and_a_half_and_only_for_those_who_look() {
+        let kinds = |watched: bool| {
+            let mut call = Listening::new(48_000, watched);
+            call.hear(Speaker::Others, 0.5, 0.0);
+            call.hear(Speaker::Others, 5.0, 0.8);
+            call.hear(Speaker::Others, 1.0, 0.0);
+            let jobs = call.jobs();
+            let lengths: Vec<usize> = jobs.iter().map(|job| job.samples.len()).collect();
+            assert!(lengths.is_sorted(), "every look has more of the phrase: {lengths:?}");
+            jobs.iter().map(|job| job.kind).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(true), [Kind::Draft, Kind::Draft, Kind::Draft, Kind::Guess, Kind::Finished]);
+        assert_eq!(kinds(false), [Kind::Guess, Kind::Finished]);
+    }
+
+    /// Each says a phrase of a second and a half, and begins a quarter of a second before the other has ended. This is
+    /// also how the made-up recorder of `echo-capture` talks, which the tests of the app listen to.
+    #[test]
+    fn two_people_who_take_turns_and_fall_into_each_others_words_are_both_written_down() {
+        let turn = |time: f64, begins: f64| if time >= begins && (time - begins) % 2.5 < 1.5 { 0.5 } else { 0.0 };
+        let mut call = Listening::new(RATE, true);
+        for _ in 0..500 {
+            call.hear_shaped(Speaker::Others, 0.04, |time| turn(time, 0.0));
+            call.hear_shaped(Speaker::Me, 0.04, |time| turn(time, 1.25));
+        }
+        let jobs = call.jobs();
+        assert!(!jobs.iter().any(|job| job.kind == Kind::Echo), "nobody is taken for the echo of the other");
+        let phrases = |speaker| -> Vec<(f64, f64)> {
+            let said = jobs.iter().filter(|job| job.speaker == speaker && job.kind == Kind::Finished);
+            said.map(|job| (job.start, job.end)).collect()
+        };
+        let (theirs, mine) = (phrases(Speaker::Others), phrases(Speaker::Me));
+        assert_eq!((theirs.len(), mine.len()), (8, 7), "twenty seconds: {theirs:?} and {mine:?}");
+        for (turn, (start, end)) in theirs.iter().enumerate() {
+            assert!(close(*start, turn as f64 * 2.5) && close(*end, turn as f64 * 2.5 + 1.5), "{theirs:?}");
+        }
+        for (turn, (start, end)) in mine.iter().enumerate() {
+            assert!(close(*start, turn as f64 * 2.5 + 1.25) && close(*end, turn as f64 * 2.5 + 2.75), "{mine:?}");
+        }
+    }
+
+    #[test]
+    fn loudness_is_compared_by_its_shape() {
+        let rising: Vec<f32> = (0..20).map(|step| -40.0 + step as f32).collect();
+        let louder: Vec<f32> = rising.iter().map(|level| level * 0.5 + 10.0).collect();
+        let falling: Vec<f32> = rising.iter().rev().copied().collect();
+        assert!((likeness(&rising, &louder) - 1.0).abs() < 0.001);
+        assert!((likeness(&rising, &falling) + 1.0).abs() < 0.001);
+        // A steady tone has no shape. That must come out as "nothing in common", not as something that is no number.
+        assert_eq!(likeness(&[-9.0; 20], &rising), 0.0);
+        assert_eq!(likeness(&[-9.0; 20], &[-9.0; 20]), 0.0);
+
+        let mut loudness = Loudness::default();
+        let (quiet, loud) = ([0.0f32; WINDOW], [0.5f32; WINDOW]);
+        loudness.push(0.0, &quiet);
+        loudness.push(SECONDS, &loud);
+        // Nothing arrived for a second: that was silence.
+        loudness.push(SECONDS + 1.0, &loud);
+        assert_eq!(loudness.at(0.0), Loudness::SILENCE);
+        assert!((loudness.at(SECONDS) + 6.0).abs() < 0.1 && (loudness.at(SECONDS + 1.0) + 6.0).abs() < 0.1);
+        assert_eq!(loudness.at(SECONDS + 0.5), Loudness::SILENCE);
+        // What has not been heard yet, and what was too long ago to be remembered.
+        assert_eq!(loudness.at(5.0), Loudness::SILENCE);
+        for step in 0..2 * Loudness::KEPT {
+            loudness.push(2.0 + step as f64 * SECONDS, &loud);
+        }
+        assert_eq!(loudness.levels.len(), Loudness::KEPT);
+        assert_eq!(loudness.at(SECONDS), Loudness::SILENCE);
+    }
 
     #[test]
     fn a_voice_passes_and_a_whistle_does_not_come_back_as_noise() {
@@ -458,10 +753,12 @@ mod tests {
             let middle = &output[2000..14_000];
             (middle.iter().map(|sample| sample * sample).sum::<f32>() / middle.len() as f32).sqrt() * 2f32.sqrt()
         };
-        for rate in [24_000, 44_100, 48_000, 96_000] {
+        // Telephone sound, headsets, old and new sound cards, studio gear.
+        for rate in [8_000, 11_025, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000, 192_000] {
             assert!((loudness(rate, 1000.0) - 1.0).abs() < 0.02, "{rate}: a voice keeps its strength");
         }
         // 13 kHz would turn into 3 kHz.
         assert!(loudness(48_000, 13_000.0) < 0.01);
+        assert!(loudness(192_000, 13_000.0) < 0.01);
     }
 }

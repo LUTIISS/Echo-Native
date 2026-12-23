@@ -1,15 +1,29 @@
 //! A call made of tones. A fake model hears speech wherever there is sound, and "recognizes" how long it was.
 
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
+use anyhow::bail;
+
 use super::ear::{RATE, WINDOW};
+use super::helper::tests::Stage;
 use super::*;
 
-struct Loud;
+/// Hears speech wherever there is sound, and counts the samples it was asked about.
+#[derive(Clone, Default)]
+pub(super) struct Loud {
+    pub judged: Arc<AtomicUsize>,
+    /// Gives up after so many samples, like a program that has ended.
+    pub fails_after: Option<usize>,
+}
 
 impl Speech for Loud {
     fn judge(&mut self, _: Speaker, samples: &[f32]) -> Result<Vec<f32>> {
+        let judged = self.judged.fetch_add(samples.len(), Ordering::Relaxed);
+        if self.fails_after.is_some_and(|limit| judged >= limit) {
+            bail!("the speech model has ended");
+        }
         let level = |window: &[f32]| window.iter().map(|sample| sample.abs()).fold(0.0, f32::max);
         Ok(samples.chunks(WINDOW).map(|window| (level(window) * 2.0).min(1.0)).collect())
     }
@@ -23,18 +37,26 @@ type Asked = (Option<String>, bool);
 struct Recorded {
     asked: Arc<Mutex<Vec<Asked>>>,
     takes: Duration,
+    /// Gives up after so many answers.
+    fails_after: Option<usize>,
 }
 
 impl Recognizer for Recorded {
     fn recognize(&mut self, samples: &[f32], language: Option<&str>, quick: bool) -> Result<(String, String)> {
         std::thread::sleep(self.takes);
-        self.asked.lock().unwrap().push((language.map(str::to_owned), quick));
+        let mut asked = self.asked.lock().unwrap();
+        if self.fails_after.is_some_and(|limit| asked.len() >= limit) {
+            bail!("the Whisper model has ended");
+        }
+        asked.push((language.map(str::to_owned), quick));
         Ok(("ru".into(), format!("{:.1} seconds", samples.len() as f64 / f64::from(RATE))))
     }
 }
 
 struct Call {
     live: Live,
+    /// The ears may have left. The recorder does not know and goes on sending, and so does the test.
+    in_vain: bool,
     rate: u32,
     /// Seconds that have been sent, for "me" and "others".
     time: [f64; 2],
@@ -43,9 +65,41 @@ struct Call {
 
 impl Call {
     fn new(recognizer: &Recorded) -> Self {
+        Self::with(Loud::default(), recognizer, 0)
+    }
+
+    /// The Whisper model is not ready before the ears have judged `late` samples: a computer that needs its time.
+    /// There is no clock in it, so the test does not depend on how busy this computer is.
+    fn with(speech: Loud, recognizer: &Recorded, late: usize) -> Self {
         let recognizer = recognizer.clone();
-        let live = Live::with(|| Ok(Box::new(Loud)), move || Ok(Box::new(recognizer)), None, || {});
-        Self { live, rate: 48_000, time: [0.0; 2], events: Vec::new() }
+        let judged = speech.judged.clone();
+        let open = move || {
+            let start = Instant::now();
+            while judged.load(Ordering::Relaxed) < late && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(Box::new(recognizer) as Box<dyn Recognizer>)
+        };
+        Self::of(Live::with(move || Ok(Box::new(speech)), open, None, || {}))
+    }
+
+    fn of(live: Live) -> Self {
+        Self { live, in_vain: false, rate: 48_000, time: [0.0; 2], events: Vec::new() }
+    }
+
+    /// Waits for something to happen, but not forever.
+    fn until(&mut self, what: &str, mut happened: impl FnMut(&[Event]) -> bool) {
+        let start = Instant::now();
+        loop {
+            while let Some(event) = self.live.event() {
+                self.events.push(event);
+            }
+            if happened(&self.events) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "{what} did not happen: {:?}", self.events);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Sends sound in pieces of 40 ms, as the recorder does. `level` is asked for every moment.
@@ -60,7 +114,8 @@ impl Call {
                 })
                 .collect();
             let start = self.time[speaker as usize];
-            self.live.input().send(Sound { speaker, samples, rate: self.rate, start }).unwrap();
+            let sent = self.live.input().send(Sound { speaker, samples, rate: self.rate, start });
+            assert!(sent.is_ok() || self.in_vain, "nobody listens any more");
             self.time[speaker as usize] += PIECE;
         }
     }
@@ -130,14 +185,17 @@ fn drafts_appear_only_while_somebody_is_looking() {
         let mut call = Call::new(&recognizer);
         call.live.set_watched(watched);
         call.hear(Speaker::Me, 0.4, |_| 0.0);
-        for _ in 0..5 {
-            call.hear(Speaker::Me, 1.0, |_| 0.8);
-            std::thread::sleep(Duration::from_millis(20));
+        call.hear(Speaker::Me, 2.0, |_| 0.8);
+        let quick = || recognizer.asked.lock().unwrap().iter().filter(|(_, quick)| *quick).count();
+        if watched {
+            // The draft of the first second and a half, before the rest of the phrase takes its place.
+            call.until("a draft", |events| events.iter().any(|event| matches!(event, Event::Draft(Speaker::Me, _))));
+            assert_eq!(quick(), 1);
         }
+        call.hear(Speaker::Me, 3.0, |_| 0.8);
         call.hear(Speaker::Me, 1.0, |_| 0.0);
         assert_eq!(call.phrases(1).len(), 1);
-        let quick = recognizer.asked.lock().unwrap().iter().filter(|(_, quick)| *quick).count();
-        assert_eq!(quick > 0, watched);
+        assert_eq!(quick() > 0, watched);
     }
 }
 
@@ -206,13 +264,17 @@ fn nothing_is_written_down_for_nobody() {
 
 #[test]
 fn clicks_are_not_words() {
-    let mut call = Call::new(&Recorded::default());
+    let recognizer = Recorded::default();
+    let mut call = Call::new(&recognizer);
     for _ in 0..3 {
         call.hear(Speaker::Me, 0.8, |_| 0.0);
         call.hear(Speaker::Me, 0.08, |_| 0.9);
     }
     call.hear(Speaker::Me, 1.0, |_| 0.0);
     assert_eq!(call.phrases(0), []);
+    // Somebody types during the call. No text appears for that, and the model stays free for what is said.
+    assert_eq!(call.events, [Event::Ready]);
+    assert_eq!(*recognizer.asked.lock().unwrap(), []);
 }
 
 /// Syllables: loudness that rises and falls in a rhythm of its own.
@@ -254,24 +316,258 @@ fn the_others_heard_through_the_speakers_are_not_me() {
 
 #[test]
 fn a_slow_computer_reads_several_phrases_at_once() {
-    let recognizer = Recorded { takes: Duration::from_millis(300), ..Recorded::default() };
-    let mut call = Call::new(&recognizer);
-    // Without a conversion, so that everything has been heard before the first phrase is written down.
+    // The model is in memory when the eighth phrase is being said, so seven have piled up by then.
+    let recognizer = Recorded::default();
+    let mut call = Call::with(Loud::default(), &recognizer, 7 * 3 * RATE as usize + RATE as usize);
     call.rate = RATE;
     for _ in 0..8 {
         call.hear(Speaker::Others, 0.8, |_| 0.0);
         call.hear(Speaker::Others, 3.0, |_| 0.8);
     }
     call.hear(Speaker::Others, 1.0, |_| 0.0);
-    let start = Instant::now();
-    while !call.events.contains(&Event::Behind(0)) {
-        assert!(start.elapsed() < Duration::from_secs(5));
-        call.phrases(0);
-    }
+    call.until("catching up", |events| events.contains(&Event::Behind(0)));
     let phrases = call.phrases(2);
     assert!(phrases.len() < 6, "{} phrases one by one", phrases.len());
     assert!(close(phrases.last().unwrap().end_time, 8.0 * 3.8), "everything has been written down");
     assert!(call.events.iter().any(|event| matches!(event, Event::Behind(seconds) if *seconds > 12)));
+}
+
+#[test]
+fn what_is_on_the_screen_follows_the_events() {
+    let phrase = |id: &str, start: f64, speaker| Segment {
+        id: id.into(),
+        start_time: start,
+        end_time: start + 1.0,
+        text: id.into(),
+        speaker,
+    };
+    let mut text = Text::default();
+    text.apply(Event::Ready);
+    text.apply(Event::Draft(Speaker::Me, "Прив".into()));
+    text.apply(Event::Draft(Speaker::Others, "Добрый".into()));
+    assert!(text.is_ready && text.drafts == ["Прив", "Добрый"] && text.phrases.is_empty());
+
+    // A phrase takes the place of the draft of the one who said it, and of nobody else.
+    text.apply(Event::Phrase(phrase("c", 5.0, Some(Speaker::Me))));
+    assert_eq!(text.drafts, ["", "Добрый"]);
+    // Two people talk at once, and the one who began first is written down last.
+    text.apply(Event::Phrase(phrase("a", 1.0, Some(Speaker::Others))));
+    text.apply(Event::Phrase(phrase("b", 5.0, Some(Speaker::Others))));
+    // A file has no speakers. Nothing of the sort comes from a call, but it must not shake the text either.
+    text.apply(Event::Phrase(phrase("d", 3.0, None)));
+    let order: Vec<&str> = text.phrases.iter().map(|phrase| phrase.id.as_str()).collect();
+    assert_eq!(order, ["a", "d", "c", "b"], "by time, and at the same moment in the order of arrival");
+
+    text.apply(Event::Gone("c".into()));
+    text.apply(Event::Gone("never there".into()));
+    assert_eq!(text.phrases.len(), 3);
+    text.apply(Event::Behind(14));
+    text.apply(Event::Failed("the model has ended".into()));
+    assert_eq!((text.behind, text.problem.as_deref()), (14, Some("the model has ended")));
+    assert_eq!(text.phrases.len(), 3, "what has been written down stays");
+}
+
+#[test]
+fn a_model_that_cannot_be_opened_is_a_problem_of_the_text_and_not_of_the_call() {
+    let no_speech = || Live::with(|| bail!("no speech model"), || Ok(Box::new(Recorded::default())), None, || {});
+    let no_text = || Live::with(|| Ok(Box::new(Loud::default())), || bail!("no Whisper model"), None, || {});
+    for (live, problem) in [(no_speech(), "no speech model"), (no_text(), "no Whisper model")] {
+        let mut call = Call::of(live);
+        call.until("the bad news", |events| events.contains(&Event::Failed(problem.into())));
+        call.in_vain = true;
+        call.hear(Speaker::Me, 2.0, |_| 0.8);
+        let mut text = Text::default();
+        call.events.drain(..).for_each(|event| text.apply(event));
+        let start = Instant::now();
+        call.live.finish(&mut text, Duration::from_secs(30));
+        assert!(start.elapsed() < Duration::from_secs(10), "nobody waits for a text that cannot come");
+        assert_eq!(text.problem.as_deref(), Some(problem));
+        assert!(text.phrases.is_empty());
+    }
+}
+
+#[test]
+fn a_model_that_ends_in_the_middle_of_a_call_leaves_what_was_written() {
+    let recognizer = Recorded { fails_after: Some(1), ..Recorded::default() };
+    let mut call = Call::new(&recognizer);
+    call.live.set_watched(false);
+    for _ in 0..3 {
+        call.hear(Speaker::Others, 0.8, |_| 0.0);
+        call.hear(Speaker::Others, 1.0, |_| 0.8);
+    }
+    call.hear(Speaker::Others, 1.0, |_| 0.0);
+    call.until("the bad news", |events| events.iter().any(|event| matches!(event, Event::Failed(_))));
+    let mut text = Text::default();
+    call.events.drain(..).for_each(|event| text.apply(event));
+    // More is said, and then the call ends.
+    call.hear(Speaker::Me, 1.0, |_| 0.8);
+    let start = Instant::now();
+    call.live.finish(&mut text, Duration::from_secs(30));
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(text.phrases.len(), 1, "{text:?}");
+    assert_eq!(text.problem.as_deref(), Some("the Whisper model has ended"));
+
+    // The same for the model that finds speech.
+    let speech = Loud { fails_after: Some(RATE as usize), ..Loud::default() };
+    let mut call = Call::with(speech, &Recorded::default(), 0);
+    call.in_vain = true;
+    call.hear(Speaker::Others, 3.0, |_| 0.8);
+    call.until("the bad news", |events| events.contains(&Event::Failed("the speech model has ended".into())));
+    call.hear(Speaker::Others, 1.0, |_| 0.8);
+    let start = Instant::now();
+    call.live.finish(&mut Text::default(), Duration::from_secs(30));
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+/// A model that hangs must not keep the user from getting the recording.
+#[test]
+fn the_end_of_a_call_does_not_wait_for_a_model_that_never_answers() {
+    let stuck = Recorded { takes: Duration::from_secs(20), ..Recorded::default() };
+    let mut call = Call::new(&stuck);
+    call.hear(Speaker::Others, 0.5, |_| 0.0);
+    call.hear(Speaker::Others, 1.0, |_| 0.8);
+    call.hear(Speaker::Others, 1.0, |_| 0.0);
+    let mut text = Text::default();
+    let start = Instant::now();
+    call.live.finish(&mut text, Duration::from_millis(300));
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_millis(300) && waited < Duration::from_secs(5), "{waited:?}");
+    assert!(text.phrases.is_empty() && text.problem.is_none());
+}
+
+fn stand_in(stage: &Stage) -> Tools {
+    let model = Some(stage.model.clone());
+    Tools { live: Some(stage.program.clone()), vad: model.clone(), model, ..Tools::default() }
+}
+
+/// The same as above, but nothing is made up inside Echo: `echo-stand-in` plays whisper-live in two processes.
+#[test]
+fn a_call_is_written_down_by_programs_at_the_other_end_of_real_pipes() {
+    let stage = Stage::new();
+    stage.tell("whisper-live-says", "Всем привет, давайте начнём.\nПривет, я готов.\n");
+    let woken = Arc::new(AtomicUsize::new(0));
+    let wake = {
+        let woken = woken.clone();
+        move || {
+            woken.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    let options = Options { language: Some("ru".into()), use_gpu: true };
+    let live = Live::start(&stand_in(&stage), options, wake).unwrap();
+    live.names().expect("Пекарня, Марина.".into());
+    let mut call = Call::of(live);
+    call.live.set_watched(false);
+    call.hear(Speaker::Others, 0.5, |_| 0.0);
+    call.hear(Speaker::Others, 1.5, |_| 0.8);
+    call.hear(Speaker::Others, 1.0, |_| 0.0);
+    call.time[Speaker::Me as usize] = 3.0;
+    call.hear(Speaker::Me, 1.2, |_| 0.8);
+    call.hear(Speaker::Me, 1.0, |_| 0.0);
+
+    let phrases = call.phrases(2);
+    let said: Vec<_> = phrases.iter().map(|phrase| (phrase.speaker.unwrap(), phrase.text.as_str())).collect();
+    assert_eq!(said, [(Speaker::Others, "Всем привет, давайте начнём."), (Speaker::Me, "Привет, я готов.")]);
+    assert!(close(phrases[0].start_time, 0.5) && close(phrases[0].end_time, 2.0), "{phrases:?}");
+    assert!(close(phrases[1].start_time, 3.0) && close(phrases[1].end_time, 4.2), "{phrases:?}");
+    assert!(call.events.contains(&Event::Ready));
+    assert!(woken.load(Ordering::Relaxed) >= call.events.len(), "the window is woken for everything that happens");
+
+    let heard = stage.heard();
+    let model = stage.model.display();
+    assert!(heard.contains(&format!("speech ready {model}")) && heard.contains(&format!("text gpu ready {model}")));
+    assert!(heard.contains(&"prompt Пекарня, Марина.".to_owned()), "{heard:?}");
+    let phrases: Vec<&String> = heard.iter().filter(|line| line.starts_with("text ru 0 ")).collect();
+    assert_eq!(phrases.len(), 2, "every phrase is read once, in the language of the user's choice: {heard:?}");
+}
+
+#[test]
+fn without_a_working_graphics_card_the_text_comes_from_the_processor() {
+    let stage = Stage::new();
+    stage.tell("whisper-live-text-fails", "no gpu");
+    let mut call = Call::of(Live::start(&stand_in(&stage), Options { language: None, use_gpu: true }, || {}).unwrap());
+    call.hear(Speaker::Others, 1.0, |_| 0.8);
+    call.hear(Speaker::Others, 1.0, |_| 0.0);
+    assert_eq!(call.phrases(1)[0].text, "1.3 seconds");
+    assert!(!call.events.iter().any(|event| matches!(event, Event::Failed(_))), "{:?}", call.events);
+    let heard = stage.heard();
+    assert!(heard.contains(&format!("text cpu ready {}", stage.model.display())), "{heard:?}");
+    assert!(!heard.iter().any(|line| line.starts_with("text gpu")), "{heard:?}");
+}
+
+#[test]
+fn what_is_missing_for_the_text_is_told_before_the_call() {
+    let stage = Stage::new();
+    let start = |tools: &Tools| Live::start(tools, Options::default(), || {}).err().map(|error| error.to_string());
+    let mut tools = Tools::default();
+    assert_eq!(start(&tools).as_deref(), Some("whisper-live is not installed"));
+    tools.live = Some(stage.program.clone());
+    assert_eq!(start(&tools).as_deref(), Some("the speech model is missing"));
+    tools.vad = Some(stage.model.clone());
+    assert_eq!(start(&tools).as_deref(), Some("the Whisper model is not downloaded"));
+    tools.model = Some(stage.model.clone());
+    assert_eq!(start(&tools), None);
+}
+
+#[test]
+fn programs_that_cannot_start_or_never_get_ready_do_not_stop_a_call() {
+    // Deleted by a virus scanner, for example.
+    let stage = Stage::new();
+    let gone = Tools { live: Some(stage.folder.join("gone")), ..stand_in(&stage) };
+    let mut call = Call::of(Live::start(&gone, Options::default(), || {}).unwrap());
+    call.until("the bad news", |events| events.iter().any(|event| matches!(event, Event::Failed(_))));
+    let problem =
+        call.events.iter().find_map(|event| if let Event::Failed(problem) = event { Some(problem) } else { None });
+    assert!(problem.unwrap().contains("cannot start"), "{problem:?}");
+    call.in_vain = true;
+    call.hear(Speaker::Me, 1.0, |_| 0.8);
+    let start = Instant::now();
+    call.live.finish(&mut Text::default(), Duration::from_secs(30));
+    assert!(start.elapsed() < Duration::from_secs(10));
+
+    // A model that never finishes loading.
+    let stage = Stage::new();
+    stage.tell("whisper-live-text-fails", "mute");
+    let mut call = Call::of(Live::start(&stand_in(&stage), Options::default(), || {}).unwrap());
+    call.hear(Speaker::Others, 1.0, |_| 0.8);
+    call.hear(Speaker::Others, 1.0, |_| 0.0);
+    let mut text = Text::default();
+    let start = Instant::now();
+    call.live.finish(&mut text, Duration::from_millis(300));
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert!(!text.is_ready && text.phrases.is_empty());
+}
+
+#[test]
+fn a_program_that_ends_in_the_middle_of_a_call_costs_the_text_and_nothing_else() {
+    let stage = Stage::new();
+    stage.tell("whisper-live-text-fails", "stops after 1");
+    let mut call = Call::of(Live::start(&stand_in(&stage), Options::default(), || {}).unwrap());
+    call.live.set_watched(false);
+    for _ in 0..3 {
+        call.hear(Speaker::Others, 0.8, |_| 0.0);
+        call.hear(Speaker::Others, 1.0, |_| 0.8);
+    }
+    call.hear(Speaker::Others, 1.0, |_| 0.0);
+    call.until("the bad news", |events| events.iter().any(|event| matches!(event, Event::Failed(_))));
+    let mut text = Text::default();
+    call.events.drain(..).for_each(|event| text.apply(event));
+    assert_eq!(text.phrases.len(), 1, "{text:?}");
+    assert!(text.problem.as_deref().is_some_and(|problem| problem.contains("whisper-live")), "{text:?}");
+    call.hear(Speaker::Me, 1.0, |_| 0.8);
+    let start = Instant::now();
+    call.live.finish(&mut text, Duration::from_secs(30));
+    assert!(start.elapsed() < Duration::from_secs(10));
+
+    let stage = Stage::new();
+    stage.tell("whisper-live-speech-fails", "stops after 20");
+    let mut call = Call::of(Live::start(&stand_in(&stage), Options::default(), || {}).unwrap());
+    call.in_vain = true;
+    call.hear(Speaker::Others, 3.0, |_| 0.8);
+    call.until("the bad news", |events| events.contains(&Event::Failed("whisper-live has ended".into())));
+    call.hear(Speaker::Others, 1.0, |_| 0.8);
+    let start = Instant::now();
+    call.live.finish(&mut Text::default(), Duration::from_secs(30));
+    assert!(start.elapsed() < Duration::from_secs(10));
 }
 
 /// A call as in `tests/call.rs`, but at the speed of life: how long after the last word does the text appear?

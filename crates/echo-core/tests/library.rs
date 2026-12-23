@@ -1,10 +1,16 @@
 use std::fs;
+use std::io::{BufRead as _, BufReader};
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use echo_core::library::{Library, new_recording_dir};
+use echo_core::library::{Library, clean_name, new_recording_dir, write_atomic};
 use echo_core::model::EntryKind;
 use echo_core::recording::Claim;
-use echo_core::{Entry, Note, Recording, Segment, Speaker, Summary};
+use echo_core::{Entry, Metadata, Note, Recording, Segment, Speaker, Summary};
+
+mod common;
+use common::raw_track;
 
 fn library() -> (tempfile::TempDir, Library) {
     let dir = tempfile::tempdir().unwrap();
@@ -162,7 +168,7 @@ fn an_interrupted_call_is_found_at_the_next_start() {
     let recording =
         Recording { segments: vec![words], notes: vec![hint], ..Recording::new(dir.clone(), "Созвон") };
     recording.save_note().unwrap();
-    fs::write(dir.join("system.wav"), "sound").unwrap();
+    fs::write(dir.join("system.wav"), raw_track()).unwrap();
     // Another Echo is started, or the library is opened once more, while the call goes on.
     assert!(Recording::unfinished(&library).is_empty(), "nobody else may touch a running call");
 
@@ -251,4 +257,787 @@ fn a_call_keeps_its_sound_until_its_last_entry_is_gone() {
     assert!(call.mix_path().exists());
     library.delete(&second.id).unwrap();
     assert!(!dir.exists());
+}
+
+// Names
+
+#[test]
+fn names_are_made_fit_for_a_mac_and_for_windows() {
+    for (given, clean) in [
+        ("Разговор: итоги?", "Разговор итоги"),
+        ("  отчёт.  ", "отчёт"),
+        ("a<b>c\"d/e\\f|g*h", "abcdefgh"),
+        ("таб\tи\nстрока", "табистрока"),
+        ("План 🎧 v1.2", "План 🎧 v1.2"),
+        (".скрытый", "скрытый"),
+        ("...", ""),
+        ("?", ""),
+    ] {
+        assert_eq!(clean_name(given), clean, "{given:?}");
+    }
+
+    // A name of which nothing is left is no name, and the entry keeps the one it has.
+    let (_dir, library) = library();
+    add(&library, "a", "talk.m4a");
+    for nothing in ["", "   ", "???", "..."] {
+        assert!(library.rename("a", nothing).is_err(), "{nothing:?}");
+    }
+    assert_eq!(library.entry("a").unwrap().file_name, "talk.m4a");
+    assert_eq!(text_files(library.root()), ["talk_transcript.txt"]);
+}
+
+#[test]
+fn a_folder_can_be_given_any_name() {
+    let (_dir, library) = library();
+    for (given, made) in [
+        // Windows keeps these for its devices, with or without something behind a dot.
+        ("nul", "_nul"),
+        ("Com1", "_Com1"),
+        ("LPT9.old", "_LPT9.old"),
+        ("aux.2026.zip", "_aux.2026.zip"),
+        ("PRN ", "_PRN"),
+        // And these only look like them.
+        ("Console", "Console"),
+        ("COM10", "COM10"),
+        ("Отчёты: 2026/Q4?", "Отчёты 2026Q4"),
+        ("🎧 Подкасты.", "🎧 Подкасты"),
+        ("..", "Folder"),
+        ("   ", "Folder 2"),
+    ] {
+        let folder = library.create_folder(given, None).unwrap();
+        assert_eq!(folder.name, made, "{given:?}");
+        assert!(library.root().join(made).is_dir(), "{made:?}");
+    }
+
+    let long = library.create_folder(&"Очень длинное название папки ".repeat(20), None).unwrap();
+    assert!(long.name.starts_with("Очень длинное") && long.name.chars().count() <= 100, "{:?}", long.name);
+    assert!(!long.name.ends_with(' '));
+    let inside = library.create_folder(&"И внутри такое же ".repeat(20), Some(&long.id)).unwrap();
+    assert!(library.folder_dir(&inside.id, &library.metadata()).unwrap().is_dir());
+}
+
+#[test]
+fn a_folder_keeps_its_name_apart_from_its_siblings_when_it_is_renamed() {
+    let (_dir, library) = library();
+    let work = library.create_folder("Работа", None).unwrap();
+    let home = library.create_folder("Дом", None).unwrap();
+    let name = |id: &str| library.metadata().folder(id).unwrap().name.clone();
+
+    library.rename_folder(&home.id, "работа").unwrap();
+    assert_eq!(name(&home.id), "работа 2", "one directory cannot serve two folders");
+    library.rename_folder(&home.id, "Recordings").unwrap();
+    assert_eq!(name(&home.id), "Recordings 2", "that directory is Echo's own");
+
+    // Its own name in other letters is still its own name, and the directory follows.
+    library.rename_folder(&work.id, "РАБОТА").unwrap();
+    assert_eq!(name(&work.id), "РАБОТА");
+    let directories: Vec<String> =
+        fs::read_dir(library.root()).unwrap().flatten().map(|d| d.file_name().to_string_lossy().into_owned()).collect();
+    assert!(
+        directories.contains(&"РАБОТА".to_owned()) && !directories.contains(&"Работа".to_owned()),
+        "{directories:?}"
+    );
+
+    // Inside another folder the same name is free again.
+    assert_eq!(library.create_folder("Работа", Some(&home.id)).unwrap().name, "Работа");
+    assert!(library.rename_folder("no such folder", "x").is_err());
+}
+
+/// Neither a Mac nor Windows tells `Talk` from `talk`: both entries have one text copy.
+#[test]
+fn deleting_one_of_two_entries_whose_names_differ_only_in_case_leaves_the_other_text() {
+    let (_dir, library) = library();
+    add(&library, "a", "Talk.m4a");
+    add(&library, "b", "talk.mp3");
+    library.delete("a").unwrap();
+    assert!(library.root().join("talk_transcript.txt").exists());
+    library.delete("b").unwrap();
+    assert!(!library.root().join("talk_transcript.txt").exists());
+}
+
+// What lies in the folder of the library
+
+#[test]
+fn a_copy_of_an_entry_file_is_not_a_second_entry() {
+    let (_dir, library) = library();
+    add(&library, "a", "talk.m4a");
+    let echo = library.root().join(".echo");
+    // Made in the Finder, and by a service that keeps two computers in step.
+    fs::copy(echo.join("a.json"), echo.join("a copy.json")).unwrap();
+    fs::copy(echo.join("a.json"), echo.join("a (conflicted copy 2026-12-22).json")).unwrap();
+    // An entry that names a place outside the library is none: its name would say where to delete.
+    let forged = r#"{"id":"../../Documents/important","fileName":"x.pdf","fileExtension":"pdf",
+        "createdAt":"2027-01-01T00:00:00.000Z"}"#;
+    fs::write(echo.join("forged.json"), forged).unwrap();
+
+    let ids: Vec<String> = library.entries().into_iter().map(|entry| entry.id).collect();
+    assert_eq!(ids, ["a"]);
+    library.delete("a").unwrap();
+    assert!(library.entries().is_empty());
+    assert!(echo.join("a copy.json").exists() && echo.join("forged.json").exists(), "what is skipped is not deleted");
+}
+
+#[test]
+fn whatever_else_lies_in_the_library_is_left_alone() {
+    let (_dir, library) = library();
+    add(&library, "a", "talk.m4a");
+    let echo = library.root().join(".echo");
+    let own = [
+        library.root().join("Мои заметки.txt"),
+        echo.join(".DS_Store"),
+        echo.join("Thumbs.db"),
+        echo.join("notes.txt"),
+        echo.join("_backup.json"),
+    ];
+    for file in &own {
+        fs::write(file, "mine").unwrap();
+    }
+    // Left behind by a crash in the middle of saving.
+    fs::write(echo.join(".a.json.5f0c.tmp"), r#"{"id":"a","fileName":"half"#).unwrap();
+    // A folder with the name of an entry.
+    fs::create_dir(echo.join("b.json")).unwrap();
+
+    assert_eq!(library.entries().len(), 1);
+    library.rename("a", "Итоги.m4a").unwrap();
+    library.delete("a").unwrap();
+    assert!(library.entries().is_empty());
+    for file in &own {
+        assert_eq!(fs::read_to_string(file).unwrap(), "mine", "{}", file.display());
+    }
+    assert!(echo.join(".a.json.5f0c.tmp").exists() && echo.join("b.json").is_dir());
+}
+
+#[test]
+fn an_entry_that_cannot_be_read_is_never_changed() {
+    let (_dir, library) = library();
+    add(&library, "good", "talk.m4a");
+    let damaged = [
+        ("empty", ""),
+        (
+            "half",
+            r#"{"id":"half","fileName":"x.m4a","createdAt":"2026-12-22T09:30:00.000Z","segments":[{"id":"1","sta"#,
+        ),
+        ("list", "[]"),
+        ("nameless", r#"{"id":"nameless","createdAt":"2026-12-22T09:30:00.000Z"}"#),
+        ("mistyped", r#"{"id":"mistyped","fileName":7,"createdAt":"2026-12-22T09:30:00.000Z"}"#),
+    ];
+    let file = |id: &str| library.root().join(".echo").join(format!("{id}.json"));
+    for (id, content) in damaged {
+        fs::write(file(id), content).unwrap();
+    }
+    let ids: Vec<String> = library.entries().into_iter().map(|entry| entry.id).collect();
+    assert_eq!(ids, ["good"]);
+
+    let summary = Summary { text: "Итоги".into(), model: "Claude".into(), created_at: "2026-12-22".into() };
+    let note = Note { question: "?".into(), answer: "!".into(), at: None };
+    for (id, content) in damaged {
+        assert!(format!("{:#}", library.entry(id).unwrap_err()).contains("is damaged"), "{id}");
+        assert!(library.rename(id, "new.m4a").is_err(), "{id}");
+        assert!(library.move_to_folder(id, None).is_err(), "{id}");
+        assert!(library.set_tags(id, vec!["tag".into()]).is_err(), "{id}");
+        assert!(library.set_summary(id, summary.clone()).is_err(), "{id}");
+        assert!(library.add_note(id, note.clone()).is_err(), "{id}");
+        assert!(library.delete(id).is_err(), "{id}");
+        assert_eq!(fs::read_to_string(file(id)).unwrap(), content, "{id}");
+    }
+    assert!(library.entry("no such entry").is_err() && library.delete("no such entry").is_err());
+    assert_eq!(text_files(library.root()), ["talk_transcript.txt"], "and nothing was written next to the library");
+}
+
+#[test]
+fn folders_and_tags_that_cannot_be_read_are_never_written_over() {
+    let (_dir, library) = library();
+    let folder = library.create_folder("Работа", None).unwrap();
+    let tag = library.create_tag("важное", "#ff0000").unwrap();
+    add(&library, "a", "talk.m4a");
+    let metadata = library.root().join(".echo").join("_metadata.json");
+    for damage in ["", "{ \"folders\": [", "[]", r#"{"folders": 5}"#] {
+        fs::write(&metadata, damage).unwrap();
+        assert_eq!(library.metadata(), Metadata::default(), "{damage:?}");
+        assert!(library.create_folder("Новая", None).is_err(), "{damage:?}");
+        assert!(library.rename_folder(&folder.id, "Дела").is_err(), "{damage:?}");
+        assert!(library.set_project(&folder.id, "О чём".into(), Vec::new()).is_err(), "{damage:?}");
+        assert!(library.delete_folder(&folder.id).is_err(), "{damage:?}");
+        assert!(library.create_tag("срочное", "#00ff00").is_err(), "{damage:?}");
+        assert!(library.delete_tag(&tag.id).is_err(), "{damage:?}");
+        assert_eq!(fs::read_to_string(&metadata).unwrap(), damage);
+    }
+    // The entries do not depend on that file.
+    assert_eq!(library.rename("a", "Итоги.m4a").unwrap().file_name, "Итоги.m4a");
+    assert!(library.root().join("Работа").is_dir(), "the directory of the folder is still there");
+}
+
+#[test]
+fn a_folder_name_changed_by_hand_does_not_lead_out_of_the_library() {
+    let (dir, library) = library();
+    let folder = library.create_folder("Работа", None).unwrap();
+    add(&library, "a", "talk.m4a");
+    library.move_to_folder("a", Some(&folder.id)).unwrap();
+    // Next to the library, and empty: `delete_folder` removes empty directories.
+    let outside = dir.path().join("Чужое");
+    fs::create_dir(&outside).unwrap();
+
+    let file = library.root().join(".echo").join("_metadata.json");
+    let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for name in ["../Чужое", "..", ".", "", "Работа/../../Чужое", outside.to_str().unwrap()] {
+        raw["folders"][0]["name"] = name.into();
+        fs::write(&file, raw.to_string()).unwrap();
+        assert_eq!(library.folder_dir(&folder.id, &library.metadata()), None, "{name:?}");
+    }
+    raw["folders"][0]["name"] = "../Чужое".into();
+    fs::write(&file, raw.to_string()).unwrap();
+
+    let summary = Summary { text: "Итоги".into(), model: "Claude".into(), created_at: "2026-12-22".into() };
+    library.set_summary("a", summary).unwrap();
+    library.rename("a", "Итоги.m4a").unwrap();
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "nothing is written out there");
+    library.delete_folder(&folder.id).unwrap();
+    assert!(outside.is_dir(), "and nothing is removed there");
+    assert_eq!(library.entry("a").unwrap().folder_id, None);
+}
+
+#[test]
+fn text_copies_that_somebody_removed_by_hand_are_not_missed() {
+    let (_dir, library) = library();
+    add(&library, "a", "talk.m4a");
+    let folder = library.create_folder("Работа", None).unwrap();
+    fs::remove_file(library.root().join("talk_transcript.txt")).unwrap();
+    library.rename("a", "Итоги.m4a").unwrap();
+    library.move_to_folder("a", Some(&folder.id)).unwrap();
+    fs::remove_dir_all(library.root().join("Работа")).unwrap();
+    library.move_to_folder("a", None).unwrap();
+    library.delete_folder(&folder.id).unwrap();
+    library.delete("a").unwrap();
+    assert!(library.entries().is_empty() && library.metadata().folders.is_empty());
+}
+
+#[test]
+fn a_file_is_replaced_whole_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let names = |dir: &Path| {
+        let mut names: Vec<String> =
+            fs::read_dir(dir).unwrap().flatten().map(|file| file.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    let file = dir.path().join("Заметки к созвону.json");
+    write_atomic(&file, b"first").unwrap();
+    write_atomic(&file, "второй".as_bytes()).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "второй");
+    write_atomic(&file, b"").unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"");
+    assert_eq!(names(dir.path()), ["Заметки к созвону.json"], "what was written on the way is gone");
+
+    // A folder stands where the file should be, and a folder that should hold the file is missing.
+    let folder = dir.path().join("Папка");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("inside.txt"), "mine").unwrap();
+    assert!(write_atomic(&folder, b"x").is_err());
+    assert!(write_atomic(&dir.path().join("Нет такой").join("x.json"), b"x").is_err());
+    assert_eq!(names(dir.path()), ["Заметки к созвону.json", "Папка"]);
+    assert_eq!(names(&folder), ["inside.txt"]);
+}
+
+// The library as a whole
+
+#[test]
+fn a_library_is_only_made_when_it_is_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let nowhere = dir.path().join("Нет такой папки");
+    let named = Library::at(&nowhere);
+    assert!(named.entries().is_empty() && named.metadata() == Metadata::default() && named.size() == 0);
+    assert!(Recording::unfinished(&named).is_empty());
+    assert!(!nowhere.exists(), "looking at a library does not make one");
+
+    Library::open(nowhere.join("Глубже").join("Echo")).unwrap();
+    assert!(nowhere.join("Глубже").join("Echo").join(".echo").join("media").is_dir());
+
+    // A file stands where the library should be.
+    let file = dir.path().join("Echo.txt");
+    fs::write(&file, "not a folder").unwrap();
+    let error = format!("{:#}", Library::open(&file).unwrap_err());
+    assert!(error.contains("Echo.txt"), "{error}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "not a folder");
+}
+
+/// Windows has no folders that cannot be written to in this sense: its read-only mark on a folder is only a hint.
+#[cfg(unix)]
+#[test]
+fn a_library_that_cannot_be_written_to_says_so_and_keeps_what_it_has() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_dir, library) = library();
+    add(&library, "a", "talk.m4a");
+    let echo = library.root().join(".echo");
+    let before = fs::read(echo.join("a.json")).unwrap();
+    fs::set_permissions(&echo, fs::Permissions::from_mode(0o555)).unwrap();
+    // Whoever runs the tests as root may write everywhere, and has nothing to see here.
+    if fs::write(echo.join("probe"), "").is_err() {
+        let error = format!("{:#}", library.rename("a", "Итоги.m4a").unwrap_err());
+        assert!(error.contains("cannot write"), "{error}");
+        assert!(library.create_folder("Работа", None).is_err());
+        assert_eq!(fs::read(echo.join("a.json")).unwrap(), before);
+        assert_eq!(library.entry("a").unwrap().file_name, "talk.m4a");
+        assert_eq!(fs::read_dir(&echo).unwrap().count(), 2, "no half-written file stays behind");
+    }
+    fs::set_permissions(&echo, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn the_newest_entry_comes_first_and_the_size_counts_everything() {
+    let (_dir, library) = library();
+    for (id, day) in [("b", "21"), ("c", "23"), ("a", "22")] {
+        let json = format!(r#"{{"id":"{id}","fileName":"{id}.m4a","createdAt":"2026-12-{day}T09:30:00.000Z"}}"#);
+        library.add(&serde_json::from_str(&json).unwrap()).unwrap();
+    }
+    let ids: Vec<String> = library.entries().into_iter().map(|entry| entry.id).collect();
+    assert_eq!(ids, ["c", "a", "b"]);
+
+    let before = library.size();
+    assert!(before > 0);
+    let call = new_recording_dir(&library, "Созвон").unwrap();
+    fs::write(call.join("mic.wav"), vec![0u8; 1000]).unwrap();
+    fs::write(library.root().join("Мой файл.pdf"), vec![0u8; 10]).unwrap();
+    assert_eq!(library.size(), before + 1010);
+}
+
+#[test]
+fn sound_is_looked_for_where_it_may_be() {
+    let (dir, library) = library();
+    let mut entry = add(&library, "a", "Вебинар.mov");
+    entry.file_extension = Some("mov".into());
+    assert_eq!(library.media_path(&entry), None, "an entry of the old app without its file");
+
+    // Copies that the old app made, the worst first.
+    let media = library.media_dir();
+    for copy in ["a.mov", "a.mp4", "a_fast.mp4"] {
+        fs::write(media.join(copy), "copy").unwrap();
+        assert_eq!(library.media_path(&entry), Some(media.join(copy)));
+    }
+    // The file itself is the best, for as long as it is where it was.
+    let original = dir.path().join("Вебинар.mov");
+    fs::write(&original, "sound").unwrap();
+    entry.source_file_path = Some(original.to_string_lossy().into_owned());
+    assert_eq!(library.media_path(&entry), Some(original.clone()));
+    fs::remove_file(&original).unwrap();
+    assert_eq!(library.media_path(&entry), Some(media.join("a_fast.mp4")));
+
+    // All of that goes with the entry, and the thumbnail too. Videos are large.
+    fs::write(library.thumbnail_path("a"), "picture").unwrap();
+    library.add(&entry).unwrap();
+    library.delete("a").unwrap();
+    assert_eq!(fs::read_dir(&media).unwrap().count(), 0);
+    assert!(!library.thumbnail_path("a").exists());
+}
+
+#[test]
+fn a_library_that_was_moved_keeps_its_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = Library::open(dir.path().join("Старое место")).unwrap();
+    let call = Recording::new(new_recording_dir(&first, "Созвон").unwrap(), "Созвон");
+    fs::write(call.mix_path(), "sound").unwrap();
+    fs::write(call.dir.join("system.m4a"), "sound").unwrap();
+    let entry = call.entry();
+    first.add(&entry).unwrap();
+    // Windows moves no folder in which a file is open.
+    drop(call);
+
+    // A copy for another user of the computer, while the first library is still in its place.
+    let copy = Library::open(dir.path().join("Копия")).unwrap();
+    copy_folder(first.root(), copy.root());
+    let there = copy.root().join("Recordings").join("Созвон");
+    assert_eq!(copy.recording_dir(&entry), Some(there.clone()));
+    assert_eq!(copy.media_path(&entry), Some(there.join("Созвон.m4a")), "each library plays its own file");
+    copy.delete(&entry.id).unwrap();
+    assert!(!there.exists() && first.media_path(&entry).is_some(), "and deletes only its own");
+
+    let root = dir.path().join("Новое место");
+    fs::rename(first.root(), &root).unwrap();
+    let library = Library::open(&root).unwrap();
+    let here = root.join("Recordings").join("Созвон");
+    assert_eq!(library.entries(), std::slice::from_ref(&entry));
+    assert_eq!(library.recording_dir(&entry), Some(here.clone()));
+    assert_eq!(library.media_path(&entry), Some(here.join("Созвон.m4a")));
+    assert_eq!(library.entry_of(&here).map(|found| found.id), Some(entry.id.clone()));
+    library.delete(&entry.id).unwrap();
+    assert!(!here.exists());
+}
+
+fn copy_folder(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for file in fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(file.file_name());
+        if file.file_type().unwrap().is_dir() {
+            copy_folder(&file.path(), &target);
+        } else {
+            fs::copy(file.path(), target).unwrap();
+        }
+    }
+}
+
+// Tags
+
+#[test]
+fn a_deleted_tag_leaves_its_entries() {
+    let (_dir, library) = library();
+    let urgent = library.create_tag("  срочное ", "#ff0000").unwrap();
+    let work = library.create_tag("работа", "#00ff00").unwrap();
+    assert_eq!(urgent.name, "срочное");
+    add(&library, "a", "a.m4a");
+    add(&library, "b", "b.m4a");
+    library.set_tags("a", vec![urgent.id.clone(), work.id.clone()]).unwrap();
+    library.set_tags("b", vec![urgent.id.clone()]).unwrap();
+
+    library.delete_tag(&urgent.id).unwrap();
+    assert_eq!(library.entry("a").unwrap().tag_ids, std::slice::from_ref(&work.id));
+    assert!(library.entry("b").unwrap().tag_ids.is_empty());
+    assert_eq!(library.metadata().tags, [work]);
+    library.delete_tag("no such tag").unwrap();
+    // The fields of another version are still in the entries.
+    let stored = fs::read_to_string(library.root().join(".echo").join("a.json")).unwrap();
+    assert!(stored.contains("futureField"));
+}
+
+// Many things at once
+
+#[test]
+fn everything_that_happens_to_an_entry_at_once_arrives() {
+    let (_dir, library) = library();
+    add(&library, "a", "talk.m4a");
+    let folder = library.create_folder("Работа", None).unwrap();
+    let summary = Summary { text: "Итоги".into(), model: "Claude".into(), created_at: "2026-12-22".into() };
+    std::thread::scope(|scope| {
+        let library = &library;
+        scope.spawn(|| library.rename("a", "Итоги.m4a").unwrap());
+        scope.spawn(|| library.set_tags("a", vec!["tag".into()]).unwrap());
+        scope.spawn(|| library.set_summary("a", summary.clone()).unwrap());
+        scope.spawn(|| library.move_to_folder("a", Some(&folder.id)).unwrap());
+        for note in 0..10 {
+            scope.spawn(move || {
+                let note = Note { question: format!("{note}"), answer: String::new(), at: None };
+                library.add_note("a", note).unwrap()
+            });
+        }
+        for name in 0..10 {
+            scope.spawn(move || library.create_folder(&format!("Папка {name}"), None).unwrap());
+        }
+    });
+    let entry = library.entry("a").unwrap();
+    assert_eq!((entry.file_name.as_str(), entry.folder_id.as_ref()), ("Итоги.m4a", Some(&folder.id)));
+    assert_eq!((entry.tag_ids.len(), entry.notes.len(), entry.summary), (1, 10, Some(summary)));
+    assert_eq!(library.metadata().folders.len(), 11);
+}
+
+/// Ten hours of talking are twenty thousand phrases.
+#[test]
+fn a_very_long_call_is_stored_like_any_other() {
+    let (_dir, library) = library();
+    let segments: Vec<Segment> = (0..20_000)
+        .map(|index| Segment {
+            id: index.to_string(),
+            start_time: f64::from(index) * 1.8,
+            end_time: f64::from(index) * 1.8 + 1.5,
+            text: format!("Фраза номер {index}, и ещё несколько слов для веса."),
+            speaker: Some(if index % 2 == 0 { Speaker::Me } else { Speaker::Others }),
+        })
+        .collect();
+    let entry = Entry { segments, ..add(&library, "a", "День.m4a") };
+    library.add(&entry).unwrap();
+    let stored = library.entry("a").unwrap();
+    assert_eq!(stored.segments.len(), 20_000);
+    let same = stored.segments.iter().zip(&entry.segments).all(|(stored, given)| {
+        (&stored.text, stored.speaker) == (&given.text, given.speaker)
+            && (stored.end_time - given.end_time).abs() < 1e-6
+    });
+    assert!(same, "every phrase is there, in its place and with its speaker");
+    library.rename("a", "Долгий день.m4a").unwrap();
+    let text = fs::read_to_string(library.root().join("Долгий день_transcript.txt")).unwrap();
+    assert_eq!(text.lines().count(), 20_000);
+    assert!(text.ends_with("[599:58] Фраза номер 19999, и ещё несколько слов для веса."), "{:?}", text.lines().last());
+}
+
+// The format on disk
+
+/// What the Electron app wrote, and what this app wrote in version 0.2.0. Both have to be read by every later
+/// version, and an edit must give every field back.
+#[test]
+fn entries_of_earlier_versions_are_understood_and_keep_their_fields() {
+    let electron = r#"{
+        "id": "5f0c2d1e-0000-4000-8000-000000000001",
+        "fileName": "Вебинар по аналитике.mp4",
+        "fileExtension": "mp4",
+        "sourceFilePath": "/Users/me/Downloads/Вебинар по аналитике.mp4",
+        "createdAt": "2026-11-20T09:00:00.000Z",
+        "detectedLanguage": "Russian",
+        "audioDuration": 1892,
+        "transcriptionDuration": 129.6,
+        "wordCount": 173,
+        "characterCount": 977,
+        "segments": [{"id": "s1", "startTime": 0, "endTime": 106.4, "text": "Всем привет"}],
+        "folderId": null,
+        "tagIds": ["t1"]
+    }"#;
+    let call = r###"{
+        "id": "5f0c2d1e-0000-4000-8000-000000000002",
+        "fileName": "Созвон 22.12.2026 12.30.m4a",
+        "fileExtension": "m4a",
+        "sourceFilePath": "/Users/me/Documents/EchoTranscripts/Recordings/Созвон 22.12.2026 12.30/Созвон 22.12.2026 12.30.m4a",
+        "createdAt": "2026-12-22T09:30:00.000Z",
+        "detectedLanguage": null,
+        "audioDuration": 61.5,
+        "transcriptionDuration": null,
+        "wordCount": 2,
+        "characterCount": 10,
+        "segments": [
+            {"id": "s1", "startTime": 0.5, "endTime": 2.0, "text": "Когда релиз?", "speaker": "others"},
+            {"id": "s2", "startTime": 2.5, "endTime": 3.0, "text": "В пятницу", "speaker": "me"}
+        ],
+        "folderId": "f1",
+        "tagIds": [],
+        "kind": "meeting",
+        "summary": {"text": "## Кратко\nРелиз в пятницу", "model": "Claude", "createdAt": "2026-12-22T09:40:00.000Z"},
+        "notes": [{"question": "Когда релиз?", "answer": "В пятницу", "at": 1.0}, {"question": "А что ещё?", "answer": "-"}]
+    }"###;
+    let (_dir, library) = library();
+    let file = |id: &str| library.root().join(".echo").join(format!("{id}.json"));
+    for written in [electron, call] {
+        let before: serde_json::Value = serde_json::from_str(written).unwrap();
+        let id = before["id"].as_str().unwrap();
+        fs::write(file(id), written).unwrap();
+        library.set_tags(id, vec!["t2".into()]).unwrap();
+        let mut after: serde_json::Value = serde_json::from_slice(&fs::read(file(id)).unwrap()).unwrap();
+        assert_eq!(after["tagIds"], serde_json::json!(["t2"]));
+        after["tagIds"] = before["tagIds"].clone();
+        assert!(says_the_same(&after, &before), "nothing but the tags has changed:\n{after:#}\n{before:#}");
+    }
+
+    let entries = library.entries();
+    let [call, electron] = &entries[..] else { panic!("{entries:?}") };
+    assert_eq!((electron.file_name.as_str(), electron.audio_duration), ("Вебинар по аналитике.mp4", Some(1892.0)));
+    assert_eq!(
+        (electron.word_count, electron.character_count, electron.transcription_duration),
+        (Some(173), Some(977), Some(129.6))
+    );
+    assert!(electron.is_video() && !electron.is_meeting() && electron.segments[0].speaker.is_none());
+    assert!(call.is_meeting() && call.folder_id.as_deref() == Some("f1"));
+    assert_eq!(call.segments.iter().map(|s| s.speaker).collect::<Vec<_>>(), [Some(Speaker::Others), Some(Speaker::Me)]);
+    assert_eq!(call.summary.as_ref().map(|summary| summary.model.as_str()), Some("Claude"));
+    assert_eq!(call.notes.iter().map(|note| note.at).collect::<Vec<_>>(), [Some(1.0), None]);
+}
+
+#[test]
+fn folders_of_earlier_versions_are_understood_and_keep_their_fields() {
+    let written = r##"{
+        "folders": [
+            {"id": "f1", "name": "Работа", "parentId": null, "color": null, "createdAt": "2026-11-20T09:00:00.000Z",
+             "order": 0, "about": "Приложение для пекарни", "documents": ["/Users/me/Documents/Договор.pdf"]},
+            {"id": "f2", "name": "Созвоны", "parentId": "f1", "color": "#ff0000", "createdAt": "2026-11-20T09:01:00.000Z",
+             "order": 0}
+        ],
+        "tags": [{"id": "t1", "name": "важное", "color": "#ff0000"}]
+    }"##;
+    let (_dir, library) = library();
+    let file = library.root().join(".echo").join("_metadata.json");
+    fs::write(&file, written).unwrap();
+    let meta = library.metadata();
+    let work = meta.folder("f1").unwrap();
+    assert!(work.is_project() && work.about == "Приложение для пекарни" && work.documents.len() == 1);
+    let calls = meta.folder("f2").unwrap();
+    assert_eq!(
+        (calls.parent_id.as_deref(), calls.color.as_deref(), calls.is_project()),
+        (Some("f1"), Some("#ff0000"), false)
+    );
+    assert_eq!(library.folder_dir("f2", &meta), Some(library.root().join("Работа").join("Созвоны")));
+    assert_eq!(meta.tags[0].name, "важное");
+
+    let tag = library.create_tag("срочное", "#00ff00").unwrap();
+    library.delete_tag(&tag.id).unwrap();
+    let before: serde_json::Value = serde_json::from_str(written).unwrap();
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert!(says_the_same(&after, &before), "{after:#}\n{before:#}");
+}
+
+/// Two files that hold the same for whoever reads them: `1892` and `1892.0` are one number.
+fn says_the_same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value::{Array, Number, Object};
+    match (a, b) {
+        (Number(a), Number(b)) => a.as_f64() == b.as_f64(),
+        (Array(a), Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| says_the_same(a, b)),
+        (Object(a), Object(b)) => {
+            a.len() == b.len() && a.iter().all(|(key, a)| b.get(key).is_some_and(|b| says_the_same(a, b)))
+        }
+        _ => a == b,
+    }
+}
+
+// Recorded calls
+
+/// What version 0.2.0 leaves next to the tracks of a call, and what 0.1 left there.
+#[test]
+fn calls_interrupted_under_an_earlier_version_are_found() {
+    let (_dir, library) = library();
+    let notes = [
+        (
+            "Новый",
+            r#"{"name": "Созвон 22.12.2026 12.30", "createdAt": "2026-12-22T09:30:00.000Z", "app": "Google Chrome",
+                "folderId": "f1", "duration": 61.5,
+                "segments": [{"id": "s1", "startTime": 0.5, "endTime": 2.0, "text": "Когда релиз?", "speaker": "others"}],
+                "notes": [{"question": "Когда релиз?", "answer": "В пятницу", "at": 1.0}]}"#,
+        ),
+        ("Старый", r#"{"name": "Созвон 01.12.2026 10.00", "createdAt": "2026-12-01T07:00:00.000Z", "app": null}"#),
+        // And what is no call: a note that cannot be read, one without a track, and a file among the folders.
+        ("Битый", r#"{"name": "Созвон", "createdAt": "#),
+        ("Пустой", r#"{"name": "Пустой", "createdAt": "2026-12-01T07:00:00.000Z", "app": null}"#),
+    ];
+    for (folder, note) in notes {
+        let dir = library.recordings_dir().join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("recording.json"), note).unwrap();
+        if folder != "Пустой" {
+            fs::write(dir.join("mic.wav"), raw_track()).unwrap();
+        }
+    }
+    fs::write(library.recordings_dir().join("Заметка.txt"), "mine").unwrap();
+    fs::create_dir(library.recordings_dir().join("Без записки")).unwrap();
+
+    let mut found = Recording::unfinished(&library);
+    found.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    let [new, old] = &found[..] else { panic!("{found:?}") };
+    assert_eq!(
+        (new.name.as_str(), new.app.as_deref(), new.folder_id.as_deref()),
+        ("Созвон 22.12.2026 12.30", Some("Google Chrome"), Some("f1"))
+    );
+    assert_eq!((new.duration, new.segments.len(), new.notes.len()), (Some(61.5), 1, 1));
+    assert_eq!(new.dir, library.recordings_dir().join("Новый"));
+    assert_eq!((old.name.as_str(), old.app.as_deref(), old.duration), ("Созвон 01.12.2026 10.00", None, None));
+    assert!(old.segments.is_empty() && old.notes.is_empty() && old.folder_id.is_none());
+
+    let entry = new.entry();
+    assert_eq!(
+        (entry.file_name.as_str(), entry.created_at.as_str()),
+        ("Созвон 22.12.2026 12.30.m4a", "2026-12-22T09:30:00.000Z")
+    );
+    assert_eq!((entry.audio_duration, entry.word_count, entry.character_count), (Some(61.5), Some(2), Some(11)));
+    assert!(entry.is_meeting() && entry.folder_id.as_deref() == Some("f1") && entry.transcription_duration.is_none());
+    assert_eq!(Path::new(entry.source_file_path.as_deref().unwrap()), new.mix_path());
+    assert_eq!((old.entry().word_count, old.entry().audio_duration), (None, None), "nothing is known yet");
+}
+
+/// Not a test of its own: the other copy of Echo that the next test starts. It records a call until it is ended from
+/// outside.
+#[test]
+fn another_echo() {
+    let Some(dir) = std::env::var_os("ECHO_TEST_CALL") else { return };
+    let call = Recording::new(dir.into(), "Созвон");
+    call.save_note().unwrap();
+    fs::write(call.dir.join("mic.wav"), raw_track()).unwrap();
+    println!("recording");
+    loop {
+        std::thread::park();
+    }
+}
+
+#[test]
+fn a_call_belongs_to_the_echo_that_records_it_until_that_echo_is_gone() {
+    let (_dir, library) = library();
+    let dir = new_recording_dir(&library, "Созвон").unwrap();
+    let mut other = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "another_echo", "--nocapture", "--test-threads=1"])
+        .env("ECHO_TEST_CALL", &dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(other.stdout.take().unwrap()).lines();
+    assert!(said.any(|line| line.unwrap().contains("recording")), "the other Echo has begun its call");
+
+    assert!(Recording::unfinished(&library).is_empty(), "a running call is nobody else's to finish");
+    assert!(Claim::take(&dir).is_none());
+
+    // It crashes, or the computer is switched off.
+    other.kill().unwrap();
+    other.wait().unwrap();
+    // Windows gives the locks of a dead program back when it finds the time.
+    let since = Instant::now();
+    let found = loop {
+        let found = Recording::unfinished(&library);
+        if !found.is_empty() {
+            break found;
+        }
+        assert!(since.elapsed() < Duration::from_secs(30), "now the call needs somebody");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(found.len(), 1);
+    assert!(Claim::take(&dir).is_none(), "and it is ours");
+    drop(found);
+    assert!(Claim::take(&dir).is_some());
+}
+
+/// Some network drives know no locks. There, a track that is still growing tells that a call is running.
+#[test]
+fn where_nothing_can_be_locked_a_growing_track_shows_a_running_call() {
+    let (_dir, library) = library();
+    let dir = new_recording_dir(&library, "Созвон").unwrap();
+    // A folder in the place of the lock: no file can be made there.
+    fs::create_dir(dir.join(".lock")).unwrap();
+    let call = Recording::new(dir.clone(), "Созвон");
+    call.save_note().unwrap();
+    fs::write(dir.join("system.wav"), raw_track()).unwrap();
+    assert!(Claim::take(&dir).is_none() && Recording::unfinished(&library).is_empty(), "written to a moment ago");
+
+    let a_minute_ago = std::time::SystemTime::now() - Duration::from_secs(60);
+    fs::File::options().write(true).open(dir.join("system.wav")).unwrap().set_modified(a_minute_ago).unwrap();
+    assert_eq!(Recording::unfinished(&library).len(), 1, "nobody has written to it for a minute");
+}
+
+#[test]
+fn a_call_gets_a_folder_of_its_own() {
+    let (_dir, library) = library();
+    let recordings = library.recordings_dir();
+    let name = |dir: std::path::PathBuf| dir.strip_prefix(&recordings).unwrap().to_str().unwrap().to_owned();
+    let first = new_recording_dir(&library, "Созвон").unwrap();
+    fs::write(first.join("mic.wav"), raw_track()).unwrap();
+    assert_eq!(name(first), "Созвон");
+    assert_eq!(name(new_recording_dir(&library, "Созвон").unwrap()), "Созвон 2");
+    // A Mac and Windows take these letters for the same name. The call must not land in the folder of the first.
+    let shouted = new_recording_dir(&library, "СОЗВОН").unwrap();
+    assert_eq!(fs::read_dir(&shouted).unwrap().count(), 0);
+    assert!(["СОЗВОН", "СОЗВОН 3"].contains(&name(shouted).as_str()));
+    // A file is in the way.
+    fs::write(recordings.join("Планёрка"), "mine").unwrap();
+    assert_eq!(name(new_recording_dir(&library, "Планёрка").unwrap()), "Планёрка 2");
+    assert_eq!(name(new_recording_dir(&library, "").unwrap()), "Recording");
+    assert_eq!(name(new_recording_dir(&library, "con").unwrap()), "_con");
+
+    // The file to listen to lies in that folder, whatever the call is called.
+    for called in ["Клиент: итоги 23/12?", "..", "", "nul", "Созвон."] {
+        let dir = new_recording_dir(&library, called).unwrap();
+        let call = Recording::new(dir.clone(), called);
+        assert_eq!(call.mix_path().parent(), Some(dir.as_path()), "{called:?}");
+        let file = call.mix_path().file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(file.len() > ".m4a".len() && !file.starts_with('.') && !file.contains([':', '?', '/']), "{file:?}");
+        assert_eq!(call.entry().file_name, file);
+    }
+}
+
+/// "й" as one letter and "й" as "и" with a sign after it look the same. A Mac hands out the second kind in file
+/// names, and a keyboard the first.
+#[test]
+fn a_name_is_the_same_name_however_its_letters_were_put_together() {
+    let (_dir, library) = library();
+    let apart = |name: &str| name.replace('й', "и\u{306}").replace('ё', "е\u{308}");
+    assert_ne!(apart("Сергей"), "Сергей");
+    assert_eq!(clean_name(&apart("Сергей и ёж")), "Сергей и ёж");
+
+    // An entry that an earlier version has stored in pieces is handed out whole.
+    add(&library, "a", &apart("Сергей.m4a"));
+    assert_eq!(library.entry("a").unwrap().file_name, "Сергей.m4a");
+    assert_eq!(library.entries()[0].file_name, "Сергей.m4a");
+    library.rename("a", &apart("Ёлка у Сергея.m4a")).unwrap();
+    assert_eq!(library.entry("a").unwrap().file_name, "Ёлка у Сергея.m4a");
+
+    // Two folders that look the same are one name, so the second gets a number.
+    let first = library.create_folder("Сергей", None).unwrap();
+    let second = library.create_folder(&apart("Сергей"), None).unwrap();
+    assert_eq!(first.name, "Сергей");
+    assert_eq!(second.name, "Сергей 2");
 }

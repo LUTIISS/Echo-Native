@@ -2,6 +2,14 @@
 
 use crate::model::{Segment, Speaker};
 
+/// The same text with every letter in one piece. A Mac hands out file names in which "й" is "и" and a sign that
+/// follows it. Such a name looks the same, but it is not found by a search for "й", it sorts differently, and
+/// Windows keeps a file with it next to its twin.
+pub fn composed(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    text.nfc().collect()
+}
+
 /// `MM:SS`. Minutes keep growing past an hour, as in the current app.
 pub fn timestamp(seconds: f64) -> String {
     let total = seconds.max(0.0) as u64;
@@ -98,5 +106,42 @@ mod tests {
         assert_eq!(timestamped(&segments, names), "[00:00] Я: Привет\n[01:02] Да");
         assert_eq!(plain(&segments, None), "Привет\nДа");
         assert!(srt(&segments, names).contains("2\n00:01:02,250 --> 00:01:03,750\nДа"));
+    }
+
+    #[test]
+    fn subtitles_are_numbered_and_timed_as_players_expect() {
+        let names = Some(SpeakerNames { me: "Я", others: "Собеседники" });
+        let segments = [
+            segment(0.0, "Привет", Some(Speaker::Others)),
+            // The end of a minute and of an hour, rounded up to them.
+            segment(3598.4996, "Час прошёл", Some(Speaker::Me)),
+        ];
+        let expected = "1\n00:00:00,000 --> 00:00:01,500\nСобеседники: Привет\n\n\
+                        2\n00:59:58,500 --> 01:00:00,000\nЯ: Час прошёл\n";
+        assert_eq!(srt(&segments, names), expected);
+        assert_eq!(srt(&segments[..1], None), "1\n00:00:00,000 --> 00:00:01,500\nПривет\n");
+        assert_eq!(
+            (srt(&[], names), plain(&[], names), timestamped(&[], names)),
+            (String::new(), String::new(), String::new())
+        );
+    }
+
+    #[test]
+    fn times_that_cannot_be_are_shown_as_the_beginning() {
+        for nowhere in [-5.0, -0.0, f64::NAN, f64::NEG_INFINITY] {
+            assert_eq!((timestamp(nowhere), duration(nowhere)), ("00:00".to_owned(), "0s".to_owned()), "{nowhere}");
+        }
+        assert_eq!(
+            (timestamp(59.999), timestamp(60.0), timestamp(36_000.0)),
+            ("00:59".into(), "01:00".into(), "600:00".into())
+        );
+        assert_eq!((duration(59.4), duration(59.5), duration(3600.0)), ("59s".into(), "1m".into(), "60m".into()));
+    }
+
+    #[test]
+    fn words_and_letters_are_counted_in_any_language() {
+        let text = "  Привет,\u{a0}мир!\n\tHello  世界 🎧 ";
+        assert_eq!((count_words(text), count_characters(text)), (5, 19));
+        assert_eq!((count_words(""), count_characters(" \n ")), (0, 0));
     }
 }
