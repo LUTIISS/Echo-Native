@@ -71,13 +71,7 @@ fn process_objects() -> Result<Vec<AudioObjectID>> {
     let mut size = 0u32;
     // SAFETY: this property has no qualifier, and `size` is a valid place for its length.
     let status = unsafe {
-        AudioObjectGetPropertyDataSize(
-            system,
-            NonNull::from(&list),
-            0,
-            std::ptr::null(),
-            NonNull::from(&mut size),
-        )
+        AudioObjectGetPropertyDataSize(system, NonNull::from(&list), 0, std::ptr::null(), NonNull::from(&mut size))
     };
     check(status, "cannot list audio processes")?;
     let mut objects = vec![0 as AudioObjectID; size as usize / size_of::<AudioObjectID>()];
@@ -277,7 +271,8 @@ fn own_object() -> Vec<AudioObjectID> {
     let me = std::process::id() as i32;
     // Echo has no audio object before it plays or records something for the first time.
     // SAFETY: a process ID is a `pid_t`.
-    let is_me = |object: &AudioObjectID| unsafe { get::<i32>(*object, kAudioProcessPropertyPID) }.is_ok_and(|p| p == me);
+    let is_me =
+        |object: &AudioObjectID| unsafe { get::<i32>(*object, kAudioProcessPropertyPID) }.is_ok_and(|p| p == me);
     process_objects().unwrap_or_default().into_iter().filter(is_me).collect()
 }
 
@@ -336,9 +331,10 @@ unsafe extern "C-unwind" fn on_sound(
 impl Stream for Tap {
     /// A tap is silent, without even zeros, until something plays.
     fn expects_data(&self) -> bool {
-        processes().unwrap_or_default().iter().any(|process| {
-            process.is_playing && self.app.as_ref().is_none_or(|(app, _)| process.app == *app)
-        })
+        processes()
+            .unwrap_or_default()
+            .iter()
+            .any(|process| process.is_playing && self.app.as_ref().is_none_or(|(app, _)| process.app == *app))
     }
 
     /// Browsers start and stop their sound process during a call. The tap follows the app, not one process.

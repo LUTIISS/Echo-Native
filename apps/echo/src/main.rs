@@ -56,7 +56,7 @@ fn check_sound(app: Option<String>) -> anyhow::Result<String> {
     let dir = std::env::temp_dir().join(format!("echo-check-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let call = Some(app.map_or(CallSource::System, CallSource::App));
-    let result = Recorder::start(Config { dir: dir.clone(), call, microphone: Microphone::Off }).and_then(|recorder| {
+    let result = Recorder::start(Config { dir: dir.clone(), call, microphone: Microphone::Off, listener: None }).and_then(|recorder| {
         std::thread::sleep(std::time::Duration::from_secs(5));
         let track = recorder.call().unwrap_or_default();
         recorder.stop()?;

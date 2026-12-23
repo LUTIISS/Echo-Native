@@ -20,14 +20,36 @@ pub enum Microphone {
     Off,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     /// Gets `mic.wav` and `system.wav`.
     pub dir: PathBuf,
     /// `None` records only the microphone, like a voice memo.
     pub call: Option<CallSource>,
     pub microphone: Microphone,
+    /// Hears everything that goes into the files.
+    pub listener: Option<Listener>,
 }
+
+/// Which side of the call a track is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Microphone,
+    Call,
+}
+
+/// A piece of a track that has just been written.
+pub struct Heard<'a> {
+    pub side: Side,
+    pub samples: &'a [f32],
+    pub rate: u32,
+    /// Seconds from the start of the recording to the first sample, exactly as in the file. When an app is quiet,
+    /// nothing is heard for a while, and then the time jumps.
+    pub start: f64,
+}
+
+/// Runs on the thread that writes the track, so it must not take long.
+pub type Listener = Arc<dyn Fn(Heard<'_>) + Send + Sync>;
 
 /// A call being recorded. Dropping it stops the recording and keeps the files.
 pub struct Recorder {
@@ -75,7 +97,9 @@ impl Recorder {
         let mut recorder = Self { started: Instant::now(), microphone: None, call: None };
         // One after another: two permission dialogs at once would be confusing.
         for (file, open) in tracks {
-            let track = Track::open(&config.dir.join(file), open).with_context(|| match file {
+            let side = if file == "mic.wav" { Side::Microphone } else { Side::Call };
+            let listener = config.listener.clone().map(|listener| (side, listener));
+            let track = Track::open(&config.dir.join(file), open, listener).with_context(|| match file {
                 "mic.wav" => "cannot record the microphone",
                 _ => "cannot record the sound of the call",
             })?;
@@ -140,7 +164,7 @@ impl Stopping {
 
 impl Track {
     /// Opens the stream. Nothing is written before [`Track::begin`].
-    fn open(path: &Path, open: Opener) -> Result<Self> {
+    fn open(path: &Path, open: Opener, listener: Option<(Side, Listener)>) -> Result<Self> {
         let shared = Arc::new(Shared::default());
         let (begin, begun) = mpsc::channel();
         let (stop, stopped) = mpsc::channel();
@@ -149,7 +173,7 @@ impl Track {
         let thread = std::thread::Builder::new().name("recording".into()).spawn({
             let shared = shared.clone();
             // The stream is opened, used and closed on this one thread: on Windows it is tied to it.
-            move || run(&path, &open, &shared, &ready, &begun, &stopped)
+            move || run(&path, &open, &shared, listener, &ready, &begun, &stopped)
         })?;
         match is_ready.recv() {
             Ok(()) => Ok(Self { shared, begin, stop, thread: Some(thread) }),
@@ -189,6 +213,7 @@ fn run(
     path: &Path,
     open: &Opener,
     shared: &Arc<Shared>,
+    listener: Option<(Side, Listener)>,
     ready: &Sender<()>,
     begun: &mpsc::Receiver<Instant>,
     stopped: &mpsc::Receiver<Duration>,
@@ -203,7 +228,7 @@ fn run(
     let Ok(started) = begun.recv() else { return Ok(()) };
     // What was heard before the common start belongs to neither track.
     shared.forget(&mut samples);
-    let mut writer = TrackWriter::create(path, rate, shared.clone())?;
+    let mut writer = TrackWriter::create(path, rate, shared.clone(), listener)?;
 
     let mut refreshed = Instant::now();
     let mut retried = Instant::now();
@@ -230,8 +255,8 @@ fn run(
             }
         }
         // Headphones were unplugged, the app quit, the sound system restarted: the call goes on, so open it again.
-        let stalled = writer.last_data.elapsed() > STALLED
-            && current.as_ref().is_some_and(|opened| opened.stream.expects_data());
+        let stalled =
+            writer.last_data.elapsed() > STALLED && current.as_ref().is_some_and(|opened| opened.stream.expects_data());
         if current.is_some() && (stalled || shared.failed.swap(false, Ordering::Relaxed)) {
             log::warn!("the stream for {} stopped, opening it again", path.display());
             current = None;
@@ -306,7 +331,21 @@ mod tests {
     fn a_track_is_as_long_as_the_recording_and_readable_before_it_ends() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mic.wav");
-        let track = Track::open(&path, Box::new(|sink| Ok(tone(sink, 48_000, None)))).unwrap();
+        let heard = Arc::new(std::sync::Mutex::new((Vec::new(), 0.0)));
+        let listener: Listener = Arc::new({
+            let heard = heard.clone();
+            move |piece: Heard| {
+                let mut heard = heard.lock().unwrap();
+                let end = heard.1;
+                // Silence is not sent, only the time tells of it.
+                let silence = ((piece.start - end) * f64::from(piece.rate)).round() as usize;
+                heard.0.extend(std::iter::repeat_n(0.0, silence));
+                heard.0.extend_from_slice(piece.samples);
+                heard.1 = piece.start + piece.samples.len() as f64 / f64::from(piece.rate);
+            }
+        });
+        let open: Opener = Box::new(|sink| Ok(tone(sink, 48_000, None)));
+        let track = Track::open(&path, open, Some((Side::Microphone, listener))).unwrap();
         // The user takes a moment to answer a permission dialog for the other track.
         std::thread::sleep(Duration::from_millis(500));
         let started = Instant::now();
@@ -323,6 +362,12 @@ mod tests {
         let (spec, samples) = read(&path);
         assert_eq!((spec.sample_rate, spec.channels), (48_000, 1));
         assert!((samples.len() as f64 / 48_000.0 - end.as_secs_f64()).abs() < 0.13);
+
+        // Whoever listens hears the same sound at the same place as in the file.
+        let heard = &heard.lock().unwrap().0;
+        assert!(heard.len() > 90_000 && heard.len() <= samples.len());
+        let differs = |(heard, written): (&f32, &i16)| (heard * f32::from(i16::MAX) - f32::from(*written)).abs() > 1.5;
+        assert!(!heard.iter().zip(&samples).any(differs));
     }
 
     #[test]
@@ -339,7 +384,7 @@ mod tests {
                 _ => Ok(tone(sink, 48_000, None)),
             }
         });
-        let track = Track::open(&path, open).unwrap();
+        let track = Track::open(&path, open, None).unwrap();
         let started = Instant::now();
         track.begin(started);
         std::thread::sleep(Duration::from_millis(2600));
@@ -361,7 +406,7 @@ mod tests {
     fn a_track_that_cannot_start_says_why() {
         let dir = tempfile::tempdir().unwrap();
         let open: Opener = Box::new(|_| bail!("no microphone"));
-        let error = Track::open(&dir.path().join("mic.wav"), open).err().unwrap();
+        let error = Track::open(&dir.path().join("mic.wav"), open, None).err().unwrap();
         assert!(error.to_string().contains("no microphone"));
     }
 }

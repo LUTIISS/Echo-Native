@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use crate::recorder::{Heard, Listener, Side};
+
 /// The real-time end of a track. Never locks, allocates or blocks.
 pub(crate) struct Sink {
     samples: rtrb::Producer<f32>,
@@ -159,6 +161,7 @@ pub(crate) struct TrackWriter {
     resampler: Option<Resampler>,
     resampled: Vec<f32>,
     shared: Arc<Shared>,
+    listener: Option<(Side, Listener)>,
     flushed: Instant,
     pub last_data: Instant,
 }
@@ -167,7 +170,7 @@ pub(crate) struct TrackWriter {
 const AUDIBLE: f32 = 0.0002;
 
 impl TrackWriter {
-    pub fn create(path: &Path, rate: u32, shared: Arc<Shared>) -> Result<Self> {
+    pub fn create(path: &Path, rate: u32, shared: Arc<Shared>, listener: Option<(Side, Listener)>) -> Result<Self> {
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: rate,
@@ -180,6 +183,7 @@ impl TrackWriter {
             resampler: None,
             resampled: Vec::new(),
             shared,
+            listener,
             flushed: Instant::now(),
             last_data: Instant::now(),
         })
@@ -224,12 +228,21 @@ impl TrackWriter {
         if peak > AUDIBLE {
             self.shared.heard.store(true, Ordering::Relaxed);
         }
+        let written = self.timeline.written;
         let placement = self.timeline.place(batch.len() as u64, now);
         for _ in 0..placement.silence_before {
             self.file.write_sample(0i16)?;
         }
-        for sample in &batch[placement.skip as usize..] {
+        let batch = &batch[placement.skip as usize..];
+        for sample in batch {
             self.file.write_sample((sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16)?;
+        }
+        if let Some((side, listener)) = &self.listener
+            && !batch.is_empty()
+        {
+            let rate = self.timeline.rate;
+            let start = (written + placement.silence_before) as f64 / f64::from(rate);
+            listener(Heard { side: *side, samples: batch, rate, start });
         }
         self.resampled = resampled;
         Ok(())

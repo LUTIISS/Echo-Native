@@ -730,7 +730,7 @@ impl EchoApp {
             let start = || {
                 let recording = Recording { dir: new_recording_dir(&library, &name)?, name, created_at: now_iso(), app };
                 recording.save_note()?;
-                let config = Config { dir: recording.dir.clone(), call: Some(source), microphone };
+                let config = Config { dir: recording.dir.clone(), call: Some(source), microphone, listener: None };
                 match Recorder::start(config) {
                     Ok(recorder) => Ok((recording, recorder)),
                     Err(error) => {
