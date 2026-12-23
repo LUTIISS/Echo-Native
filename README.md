@@ -95,6 +95,6 @@ dist/Echo.app/Contents/MacOS/echo --check-sound      # does the sound of the sys
 - Video of a call. Only its sound is recorded.
 - Backup and restore, the log viewer, onboarding and updates from the Electron app.
 - Linux: the app should build, but it records only the microphone.
-- A real call on Windows. The code is there and passes its tests, but nobody has recorded one with it yet.
+- A real call on Windows. The recorder is tested there with a virtual sound card (`.github/workflows/sound.yml`), but nobody has recorded people with it yet.
 - ChatGPT and Gemini with a subscription are tested against programs that speak like the real ones, not yet with an account. Antigravity keeps the conversations in its own history, and there is no way to tell it not to.
 - The small window cannot appear above a program that fills the whole screen of a Mac.

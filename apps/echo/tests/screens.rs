@@ -426,6 +426,8 @@ fn every_way_to_connect_a_model() {
     let mut screen = Screen::new(true);
     connected(&mut screen);
     screen.act(Action::OpenSettings(Some(Section::Ai)));
+    // Opening the section checks the connection, and the answer must not arrive in the middle of the next steps.
+    screen.wait("the check", |app| !app.ai.is_checking());
     screen.save("settings-ai-ready-dark");
     screen.app().ai.state = State::Broken(Problem::SignedOut);
     screen.settle();

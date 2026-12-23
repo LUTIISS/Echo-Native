@@ -66,6 +66,11 @@ impl Ai {
         (self.state, self.checking) = (State::Checking, Some(receiver));
     }
 
+    /// Also `true` while something that is known already is being checked once more.
+    pub fn is_checking(&self) -> bool {
+        self.checking.is_some()
+    }
+
     pub fn update(&mut self) {
         if let Some(result) = self.checking.as_ref().and_then(|checking| checking.try_recv().ok()) {
             self.checking = None;
