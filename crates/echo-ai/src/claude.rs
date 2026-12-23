@@ -3,7 +3,7 @@
 
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail};
 use echo_core::library::write_atomic;
@@ -11,7 +11,7 @@ use echo_core::transcribe::{Cancel, Cancelled};
 use serde_json::{Value, json};
 
 use crate::chat::{Chat, Connection, Effort, Model, Problem};
-use crate::program::{Program, prepare};
+use crate::program::{Program, STOPPING, prepare};
 
 pub(crate) struct Claude {
     program: Program,
@@ -36,12 +36,18 @@ impl Claude {
             "type": "control_request", "request_id": "stop", "request": { "subtype": "interrupt" }
         }))?;
         let patience = Cancel::default();
-        while let Some(line) = self.program.line(&patience, Duration::from_secs(5))? {
+        // For all of it: a program that does not hear the request may go on writing for minutes.
+        let limit = Instant::now() + STOPPING;
+        loop {
+            let left = limit.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!("Claude Code does not stop");
+            }
+            let Some(line) = self.program.line(&patience, left)? else { bail!(Problem::Ended) };
             if serde_json::from_str::<Value>(&line).is_ok_and(|message| message["type"] == "result") {
                 return Ok(());
             }
         }
-        bail!(Problem::Ended)
     }
 }
 
@@ -125,5 +131,15 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&questions).unwrap(), "answer");
         assert_eq!(instructions_file(dir.path(), "answer").unwrap(), questions);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_program_that_nobody_has_signed_in_to_is_known_by_its_words() {
+        for said in ["Not logged in · Please run /login", "Invalid API key · Please run /login"] {
+            assert_eq!(problem(&json!({ "is_error": true, "result": said })), Problem::SignedOut);
+        }
+        let low = json!({ "is_error": true, "errors": ["Credit balance is too low"] });
+        assert_eq!(problem(&low), Problem::Said("Credit balance is too low".into()));
+        assert_eq!(problem(&json!({ "is_error": true })), Problem::Said("Claude Code failed".into()));
     }
 }

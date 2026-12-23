@@ -130,8 +130,13 @@ impl Talk {
                 Ok(()) => send(Event::Done(id)),
                 Err(error) if error.is::<Cancelled>() => {}
                 Err(error) => {
-                    log::error!("{:?} did not answer: {error:#}", self.connection.service);
                     self.chat = None;
+                    if question.cancel.is_cancelled() {
+                        // Nobody waits for this answer any more: it was the stopping that failed.
+                        log::warn!("{:?} did not stop: {error:#}", self.connection.service);
+                        continue;
+                    }
+                    log::error!("{:?} did not answer: {error:#}", self.connection.service);
                     send(Event::Failed(id, Problem::of(&error)));
                 }
             }
@@ -229,6 +234,8 @@ fn split(text: &str, size: usize) -> Vec<&str> {
     while rest.len() > size {
         let limit = rest.floor_char_boundary(size);
         let cut = rest[..limit].rfind('\n').map_or(limit, |line| line + 1);
+        // A single letter may be longer than a very small part, and every part has to take something along.
+        let cut = if cut == 0 { rest.ceil_char_boundary(1) } else { cut };
         let (part, after) = rest.split_at(cut);
         parts.push(part);
         rest = after;
@@ -248,5 +255,35 @@ mod tests {
         assert_eq!(split("одно длинное слово", 9).concat(), "одно длинное слово", "nothing is lost");
         assert_eq!(end_of(text, 14), "третья\n");
         assert_eq!(end_of(text, 1000), text);
+    }
+
+    /// A model reads a long recording in parts. Every part has to fit, and together they are the recording.
+    #[test]
+    fn parts_of_any_size_lose_nothing_and_cut_no_letter_in_half() {
+        let text =
+            "[00:01] Others: Добрый день 🙂\n[00:05] Me: Здравствуйте\n\nодна длинная строка без конца ".repeat(3);
+        for size in 1..=text.len() + 1 {
+            let parts = split(&text, size);
+            assert_eq!(parts.concat(), text, "parts of {size} bytes");
+            // Only a single letter may be longer than a part: the longest ones take four bytes.
+            assert!(parts.iter().all(|part| !part.is_empty() && part.len() <= size.max(4)), "parts of {size} bytes");
+        }
+        assert_eq!(split("", 10), [""]);
+        // Where a line fits, it stays whole.
+        assert!(split(&text, 80).iter().all(|part| part.ends_with('\n') || part.contains("без конца")));
+    }
+
+    #[test]
+    fn the_end_of_a_text_begins_with_a_whole_line() {
+        let text = "первая\nвторая 🙂\nтретья\n";
+        for limit in 0..=text.len() + 1 {
+            let end = end_of(text, limit);
+            assert!(text.ends_with(end) && (end.len() <= limit || limit >= text.len()), "{limit}: {end:?}");
+            let before = &text[..text.len() - end.len()];
+            assert!(end.is_empty() || before.is_empty() || before.ends_with('\n'), "{limit}: {end:?}");
+        }
+        // A line that does not fit is left out, not cut.
+        assert_eq!(end_of("одна строка без конца", 5), "");
+        assert_eq!(end_of("", 5), "");
     }
 }

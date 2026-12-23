@@ -92,9 +92,26 @@ impl Line {
         let request = request.config().timeout_recv_response(Some(SILENCE)).build();
         let mut response = request.call().map_err(unreachable)?;
         if !response.status().is_success() {
-            bail!(refusal(&mut response));
+            bail!(self.refusal(&mut response));
         }
         Ok(response.body_mut().read_json()?)
+    }
+
+    /// What the service says when it turns a request down.
+    fn refusal(&self, response: &mut Response<Body>) -> Problem {
+        self.without_key(refusal(response))
+    }
+
+    /// A service may repeat the key it was sent. From here its words go into the log and onto the screen.
+    fn without_key(&self, problem: Problem) -> Problem {
+        let Some(key) = self.key.as_deref().filter(|key| !key.is_empty()) else { return problem };
+        let hide = |said: String| said.replace(key, "***");
+        match problem {
+            Problem::WrongKey(said) => Problem::WrongKey(hide(said)),
+            Problem::Unreachable(said) => Problem::Unreachable(hide(said)),
+            Problem::Said(said) => Problem::Said(hide(said)),
+            other => other,
+        }
     }
 }
 
@@ -102,11 +119,15 @@ fn unreachable(error: ureq::Error) -> anyhow::Error {
     Problem::Unreachable(error.to_string()).into()
 }
 
-/// What the service says when it turns a request down.
 fn refusal(response: &mut Response<Body>) -> Problem {
     let status = response.status();
     let body = response.body_mut().read_to_string().unwrap_or_default();
-    let said = serde_json::from_str(&body).ok().and_then(|body| said(&body)).unwrap_or(body);
+    let said = match serde_json::from_str::<Value>(&body) {
+        Ok(json) => said(&json).unwrap_or(body),
+        // A page for people, from a proxy or a router. Its number says more than its markup.
+        Err(_) if body.trim_start().starts_with('<') => String::new(),
+        Err(_) => body.trim().to_owned(),
+    };
     let said = if said.trim().is_empty() { status.to_string() } else { said };
     if matches!(status.as_u16(), 401 | 403) { Problem::WrongKey(said) } else { Problem::Said(said) }
 }
@@ -187,7 +208,7 @@ impl Http {
             if response.status().is_success() {
                 return Ok(response);
             }
-            let problem = refusal(&mut response);
+            let problem = self.line.refusal(&mut response);
             if status == 400
                 && let Problem::Said(said) = &problem
                 && let Some(index) = self.extras.iter().position(|(name, _)| said.contains(name))
@@ -229,7 +250,11 @@ impl Http {
         // The connection is read on a thread of its own, so that stopping an answer never waits for the network.
         let lines = Lines::read(BufReader::new(response.into_body().into_with_config().limit(u64::MAX).reader()));
         while let Some(line) = lines.next(cancel, self.line.patience)? {
-            match read(self.line.dialect, &line)? {
+            let piece = read(self.line.dialect, &line).map_err(|error| match error.downcast::<Problem>() {
+                Ok(problem) => self.line.without_key(problem).into(),
+                Err(error) => error,
+            })?;
+            match piece {
                 Piece::Text(text) => on_text(&text),
                 Piece::End => {
                     // A connection that has been read to its end can carry the next question.
@@ -368,6 +393,53 @@ mod tests {
         let ollama = |line: &str| read(Dialect::Ollama, line).unwrap();
         assert_eq!(ollama(r#"{"message":{"role":"assistant","content":"Да"},"done":false}"#), text("Да"));
         assert_eq!(ollama(r#"{"message":{"content":""},"done":true,"prompt_eval_count":26}"#), Piece::End);
+    }
+
+    /// Thoughts, signs of life, numbers for the bill, tool calls that nobody asked for, and lines cut in half.
+    #[test]
+    fn lines_without_words_for_the_user_are_passed_over() {
+        let silent = [
+            (Dialect::Anthropic, ""),
+            (Dialect::Anthropic, "event: ping"),
+            (Dialect::Anthropic, "retry: 3000"),
+            (Dialect::Anthropic, "data:"),
+            (Dialect::Anthropic, r#"data: {"type": "ping"}"#),
+            (Dialect::Anthropic, r#"data: {"type":"content_block_start","content_block":{"type":"text","text":""}}"#),
+            (
+                Dialect::Anthropic,
+                r#"data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"м"}}"#,
+            ),
+            (
+                Dialect::Anthropic,
+                r#"data: {"type":"content_block_delta","delta":{"type":"signature_delta","signature":"a"}}"#,
+            ),
+            (Dialect::Anthropic, r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{}}"#),
+            (Dialect::Anthropic, r#"data: {"type":"content_block_delta","delta":{"type":"text_del"#),
+            (Dialect::OpenAi, r#"data: {"id":"x","object":"chat.completion.chunk"}"#),
+            (Dialect::OpenAi, r#"data: {"choices":[{"delta":{"content":null,"reasoning_content":"мысли"}}]}"#),
+            (Dialect::OpenAi, r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"shell"}}]}}]}"#),
+            (Dialect::OpenAi, r#"data: {"choices":[{"delta":{"content":"Д"#),
+            (Dialect::OpenAi, r#"{"choices":[{"delta":{"content":"not an event"}}]}"#),
+            (Dialect::Ollama, ""),
+            (Dialect::Ollama, "not json"),
+            (Dialect::Ollama, r#"{"message":{"role":"assistant","content":"","thinking":"мысли"},"done":false}"#),
+        ];
+        for (dialect, line) in silent {
+            assert_eq!(read(dialect, line).unwrap(), Piece::Nothing, "{line}");
+        }
+        let words = [
+            (Dialect::Anthropic, r#"data:{"type":"content_block_delta","delta":{"type":"text_delta","text":"Да"}}"#),
+            (Dialect::OpenAi, r#"data:{"choices":[{"delta":{"content":"Да"},"finish_reason":null}]}"#),
+            (Dialect::Ollama, r#"{"message":{"content":"Да"}}"#),
+        ];
+        for (dialect, line) in words {
+            assert_eq!(read(dialect, line).unwrap(), text("Да"), "{line}");
+        }
+        // Servers that never send `[DONE]` say in the last piece why the answer ends.
+        for reason in ["stop", "length", "content_filter"] {
+            let line = format!(r#"data: {{"choices":[{{"delta":{{}},"finish_reason":"{reason}"}}]}}"#);
+            assert_eq!(read(Dialect::OpenAi, &line).unwrap(), Piece::End);
+        }
     }
 
     #[test]

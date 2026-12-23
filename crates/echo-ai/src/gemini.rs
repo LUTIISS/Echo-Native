@@ -47,7 +47,7 @@ impl Chat for Gemini {
             Some(instructions) => format!("{instructions}\n\n{message}"),
             None => message.to_owned(),
         };
-        program.send(&json!({ "event": "user", "message": { "content": message } }))?;
+        program.send(&json!({ "event": "user", "message": { "content": message } })).map_err(last_words)?;
         loop {
             let message = match program.message(cancel) {
                 Err(error) => {
@@ -55,7 +55,7 @@ impl Chat for Gemini {
                         // There is no way to stop a single answer, so the conversation has to be opened again.
                         self.program = None;
                     }
-                    return Err(error);
+                    return Err(last_words(error));
                 }
                 Ok(message) => message,
             };
@@ -92,6 +92,14 @@ impl Chat for Gemini {
 
 fn problem(said: &str) -> Problem {
     if said.contains("authentication") { Problem::SignedOut } else { Problem::Said(said.trim().to_owned()) }
+}
+
+/// A program that nobody has signed in to ends at once, and says why in the same words as one that goes on.
+fn last_words(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<Problem>() {
+        Some(Problem::Said(said)) => problem(said).into(),
+        _ => error,
+    }
 }
 
 /// One line per model: its name for the program, a tab, and its name for people.

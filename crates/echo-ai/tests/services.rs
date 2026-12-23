@@ -1,91 +1,16 @@
 //! Conversations over HTTP, with a small server of our own in the place of the real services.
 
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{self, Receiver};
+mod support;
+
+use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
 use echo_ai::chat::{self, Connection, Effort, Problem};
-use echo_ai::service::Service;
+use echo_ai::service::{Kind, Service};
 use echo_ai::{Assistant, Event, Role};
 use echo_core::transcribe::{Cancel, Cancelled};
-use serde_json::{Value, json};
-
-struct Request {
-    /// Which connection it came over.
-    connection: usize,
-    path: String,
-    headers: String,
-    body: Value,
-}
-
-/// Answers every request with the next reply: a status, and the pieces of a body.
-fn serve(replies: Vec<(u16, Vec<String>)>) -> (String, Receiver<Request>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}/v1", listener.local_addr().unwrap());
-    let (sender, requests) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut replies = replies.into_iter();
-        for (connection, stream) in listener.incoming().enumerate() {
-            let mut stream = stream.unwrap();
-            'questions: while let Some(mut request) = receive(&stream) {
-                request.connection = connection;
-                sender.send(request).unwrap();
-                let Some((status, pieces)) = replies.next() else { return };
-                let head = format!(
-                    "HTTP/1.1 {status} x\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
-                );
-                stream.write_all(head.as_bytes()).unwrap();
-                for piece in pieces {
-                    if stream.write_all(format!("{:x}\r\n{piece}\r\n", piece.len()).as_bytes()).is_err() {
-                        // Stopped by the other side.
-                        break 'questions;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                stream.write_all(b"0\r\n\r\n").unwrap();
-            }
-        }
-    });
-    (address, requests)
-}
-
-fn receive(stream: &TcpStream) -> Option<Request> {
-    let mut reader = BufReader::new(stream);
-    let mut headers = String::new();
-    while !headers.ends_with("\r\n\r\n") {
-        if reader.read_line(&mut headers).ok()? == 0 {
-            return None;
-        }
-    }
-    let headers = headers.to_lowercase();
-    let length =
-        headers.split("content-length: ").nth(1).and_then(|rest| rest.lines().next()?.parse().ok()).unwrap_or(0);
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).ok()?;
-    let path = headers.split_whitespace().nth(1)?.to_owned();
-    Some(Request { connection: 0, path, headers, body: serde_json::from_slice(&body).unwrap_or_default() })
-}
-
-fn openai(pieces: &[&str]) -> (u16, Vec<String>) {
-    let mut events: Vec<String> = pieces
-        .iter()
-        .map(|text| format!("data: {}\n\n", json!({ "choices": [{ "delta": { "content": text } }] })))
-        .collect();
-    events.push("data: [DONE]\n\n".into());
-    (200, events)
-}
-
-fn anthropic(pieces: &[&str]) -> (u16, Vec<String>) {
-    let mut events = vec!["event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\n".to_owned()];
-    events.extend(pieces.iter().map(|text| {
-        let delta =
-            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": text } });
-        format!("event: content_block_delta\ndata: {delta}\n\n")
-    }));
-    events.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into());
-    (200, events)
-}
+use serde_json::json;
+use support::{Reply, Request, anthropic, ollama, openai, serve};
 
 fn connection(service: Service, address: String) -> Connection {
     Connection { service, model: Some("test-model".into()), address: Some(address), key: Some("secret".into()) }
@@ -232,6 +157,183 @@ fn models_that_cannot_talk_are_not_offered() {
         [("b", "Alpha"), ("gemini-9", "gemini-9")]
     );
     assert_eq!(requests.recv().unwrap().path, "/v1/models");
+}
+
+/// Every service gets the key in its own header, and nobody gets it anywhere else.
+#[test]
+fn a_key_goes_into_its_header_and_nowhere_else() {
+    for service in Service::ALL {
+        let reply = match service {
+            Service::Anthropic => anthropic(&["Да"]),
+            Service::Ollama => ollama(&["Да"]),
+            _ => openai(&["Да"]),
+        };
+        let header = match service.kind() {
+            Kind::Subscription => continue,
+            // A model on this computer needs no key, and gets none even if there is one.
+            Kind::Local => None,
+            _ if service == Service::Anthropic => Some("x-api-key: secret\r\n"),
+            _ => Some("authorization: bearer secret\r\n"),
+        };
+        let (address, requests) = serve(vec![reply]);
+        let mut chat = chat::open(&connection(service, address), "", Effort::Low).unwrap();
+        assert_eq!(ask(&mut *chat, "Привет").unwrap(), ["Да"], "{service:?}");
+        let request = requests.recv().unwrap();
+        assert_eq!(request.headers.matches("secret").count(), usize::from(header.is_some()), "{service:?}");
+        assert!(header.is_none_or(|header| request.headers.contains(header)), "{service:?}: {}", request.headers);
+        assert!(!request.path.contains("secret") && !request.body.to_string().contains("secret"), "{service:?}");
+    }
+}
+
+/// A service may repeat the key in what it says, and what it says is shown and written into the log.
+#[test]
+fn a_key_never_shows_up_in_a_problem() {
+    let wrong = r#"{"error":{"message":"Incorrect API key provided: secret. Find your key at example.com."}}"#;
+    let expired = format!("data: {}\n\n", json!({ "error": { "message": "The token secret has expired" } }));
+    let replies = vec![
+        Reply::new(401, [wrong]),
+        Reply::new(200, [expired]),
+        Reply::new(403, ["No entry for secret"]),
+        Reply::new(401, [wrong]),
+    ];
+    let (address, _requests) = serve(replies);
+    let connection = connection(Service::OpenAi, address);
+    let mut chat = chat::open(&connection, "", Effort::Low).unwrap();
+    let mut problems: Vec<Problem> = (0..3).map(|_| Problem::of(&ask(&mut *chat, "Привет").unwrap_err())).collect();
+    problems.push(Problem::of(&chat::models(&connection).unwrap_err()));
+    let wrong = Problem::WrongKey("Incorrect API key provided: ***. Find your key at example.com.".into());
+    assert_eq!(
+        problems,
+        [
+            wrong.clone(),
+            Problem::Said("The token *** has expired".into()),
+            Problem::WrongKey("No entry for ***".into()),
+            wrong
+        ]
+    );
+    // And a connection that is printed for a log.
+    let printed = format!("{connection:?}");
+    assert!(!printed.contains("secret") && printed.contains("OpenAi") && printed.contains("test-model"), "{printed}");
+}
+
+/// The requests as they leave. A change to any of them is a change to what a service is asked to do.
+#[test]
+fn every_service_is_spoken_to_in_its_own_way_and_none_is_given_tools() {
+    let system = json!({ "role": "system", "content": "Отвечай коротко" });
+    let user = json!({ "role": "user", "content": "Привет" });
+    let ask_once = |service, model: &str, address: String, effort| {
+        let connection = Connection { model: Some(model.into()), ..connection(service, address) };
+        let mut chat = chat::open(&connection, "Отвечай коротко", effort).unwrap();
+        ask(&mut *chat, "Привет").unwrap();
+    };
+
+    // OpenAI and everybody who copies it. An address may come with spaces and a slash from the settings.
+    let (address, requests) = serve(vec![openai(&["Да"]); 2]);
+    ask_once(Service::DeepSeek, "test-model", format!(" {address}/ "), Effort::Low);
+    ask_once(Service::DeepSeek, "test-model", address, Effort::Medium);
+    let (quick, calm) = (requests.recv().unwrap(), requests.recv().unwrap());
+    assert_eq!(quick.path, "/v1/chat/completions");
+    assert_eq!(
+        quick.body,
+        json!({ "model": "test-model", "stream": true, "reasoning_effort": "low", "messages": [system, user] })
+    );
+    assert_eq!(calm.body, json!({ "model": "test-model", "stream": true, "messages": [system, user] }));
+
+    // Ollama is asked directly, because only then can it be told how much it has to remember.
+    let (address, requests) = serve(vec![ollama(&["Да"])]);
+    ask_once(Service::Ollama, "test-model", address, Effort::Low);
+    let local = requests.recv().unwrap();
+    assert_eq!(local.path, "/api/chat");
+    assert_eq!(
+        local.body,
+        json!({
+            "model": "test-model", "stream": true, "think": false, "keep_alive": "30m",
+            "options": { "num_ctx": 16_384 }, "messages": [system, user],
+        })
+    );
+
+    let (address, requests) = serve(vec![anthropic(&["Да"]); 2]);
+    ask_once(Service::Anthropic, "claude-opus-5-5", address.clone(), Effort::Medium);
+    ask_once(Service::Anthropic, "claude-haiku-5-5", address, Effort::Low);
+    let (large, small) = (requests.recv().unwrap(), requests.recv().unwrap());
+    assert_eq!(large.path, "/v1/messages");
+    assert!(large.headers.contains("anthropic-version: ") && large.headers.contains("anthropic-beta: "));
+    let cache = json!({ "type": "ephemeral" });
+    assert_eq!(
+        large.body,
+        json!({
+            "model": "claude-opus-5-5", "max_tokens": 32_000, "stream": true, "cache_control": cache,
+            "system": [{ "type": "text", "text": "Отвечай коротко", "cache_control": cache }],
+            "messages": [user], "output_config": { "effort": "medium" }, "fallbacks": "default",
+        })
+    );
+    assert_eq!(small.body["output_config"]["effort"], "low");
+    assert!(small.body.get("fallbacks").is_none(), "the small model has nobody to fall back to");
+
+    for request in [quick, calm, local, large, small] {
+        for hands in ["tools", "tool_choice", "functions", "function_call", "mcp_servers", "plugins"] {
+            assert!(request.body.get(hands).is_none(), "{} with {hands}", request.path);
+        }
+    }
+}
+
+/// Too many requests, or a service that is overloaded for a moment.
+#[test]
+fn a_service_that_is_busy_for_a_moment_is_asked_again_but_not_for_ever() {
+    let busy = |status| Reply::new(status, [r#"{"error":{"message":"Overloaded"}}"#]);
+    let done = |text| Reply::from(openai(&[text]));
+    let (address, requests) = serve(vec![busy(529), done("Готово"), busy(429), busy(503), busy(500), done("Поздно")]);
+    let mut chat = chat::open(&connection(Service::OpenAi, address), "", Effort::Low).unwrap();
+    assert_eq!(ask(&mut *chat, "Привет").unwrap(), ["Готово"]);
+    assert_eq!(requests.try_iter().count(), 2);
+    assert_eq!(Problem::of(&ask(&mut *chat, "Ещё").unwrap_err()), Problem::Said("Overloaded".into()));
+    assert_eq!(requests.try_iter().count(), 3, "three tries and no more");
+}
+
+/// A router that wants a sign-in, a proxy with a page of its own: markup is not what the user wants to read.
+#[test]
+fn a_page_for_people_is_neither_an_answer_nor_a_list_of_models() {
+    let page = "<!DOCTYPE html>\n<html><head><title>Sign in to this network</title></head><body>Hello</body></html>";
+    let replies = vec![
+        Reply::new(404, [page]),
+        Reply::new(403, [page]),
+        Reply::new(404, ["  no such route \n"]),
+        Reply::new(418, [""]),
+        Reply::new(200, [page]),
+        Reply::new(200, [page]),
+    ];
+    let (address, _requests) = serve(replies);
+    let connection = connection(Service::Custom, address);
+    let mut chat = chat::open(&connection, "", Effort::Low).unwrap();
+    let mut problem = || Problem::of(&ask(&mut *chat, "Привет").unwrap_err());
+    assert_eq!(problem(), Problem::Said("404 Not Found".into()));
+    assert_eq!(problem(), Problem::WrongKey("403 Forbidden".into()));
+    assert_eq!(problem(), Problem::Said("no such route".into()));
+    assert_eq!(problem(), Problem::Said("418 I'm a teapot".into()));
+    assert_eq!(problem(), Problem::Unreachable("the answer was cut short".into()));
+    assert!(chat::models(&connection).is_err(), "a page is not an empty list");
+}
+
+#[test]
+fn the_models_of_anthropic_are_asked_for_in_its_own_way() {
+    let list = json!({
+        "data": [
+            { "type": "model", "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5" },
+            { "type": "model", "id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5" },
+        ],
+        "has_more": false,
+    });
+    let (address, requests) = serve(vec![(200, vec![list.to_string()]), (200, vec!["{}".to_owned()])]);
+    let connection = connection(Service::Anthropic, address);
+    let models = chat::models(&connection).unwrap();
+    assert_eq!(
+        models.iter().map(|m| (&*m.id, &*m.name)).collect::<Vec<_>>(),
+        [("claude-opus-5-5", "Claude Opus 5.5"), ("claude-haiku-5-5", "Claude Haiku 5.5")],
+        "in the order of the service, newest first"
+    );
+    let request = requests.recv().unwrap();
+    assert!(request.path == "/v1/models?limit=100" && request.headers.contains("x-api-key: secret"));
+    assert!(chat::models(&connection).unwrap().is_empty(), "an answer without a list has no models");
 }
 
 /// `OLLAMA_MODEL=<name> cargo test -p echo-ai --test services -- --ignored`

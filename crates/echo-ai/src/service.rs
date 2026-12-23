@@ -155,3 +155,80 @@ impl Service {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The settings name the chosen service like this, and its key is kept under the same name in the password store.
+    /// A name that changes loses both for everybody who has used that service.
+    #[test]
+    fn the_names_under_which_services_are_remembered_never_change() {
+        let names = [
+            "claude",
+            "chat-gpt",
+            "gemini",
+            "anthropic",
+            "open-ai",
+            "google-ai",
+            "deep-seek",
+            "open-router",
+            "polza",
+            "ai-tunnel",
+            "proxy-api",
+            "vse-gpt",
+            "ollama",
+            "lm-studio",
+            "custom",
+        ];
+        for (service, name) in Service::ALL.into_iter().zip(names) {
+            assert_eq!(serde_json::to_value(service).unwrap(), name);
+            assert_eq!(serde_json::from_value::<Service>(name.into()).unwrap(), service);
+        }
+    }
+
+    #[test]
+    fn every_service_is_in_the_list_and_has_what_its_kind_needs() {
+        // Stops compiling when a service is added above and forgotten here, and fails when it is not in `ALL`.
+        let place = |service| match service {
+            Service::Claude => 0,
+            Service::ChatGpt => 1,
+            Service::Gemini => 2,
+            Service::Anthropic => 3,
+            Service::OpenAi => 4,
+            Service::GoogleAi => 5,
+            Service::DeepSeek => 6,
+            Service::OpenRouter => 7,
+            Service::Polza => 8,
+            Service::AiTunnel => 9,
+            Service::ProxyApi => 10,
+            Service::VseGpt => 11,
+            Service::Ollama => 12,
+            Service::LmStudio => 13,
+            Service::Custom => 14,
+        };
+        assert_eq!(Service::ALL.map(place), std::array::from_fn(|place| place));
+
+        for service in Service::ALL {
+            let (program, address, website) = (service.program(), service.address(), service.website());
+            assert!(!service.name().is_empty());
+            match service.kind() {
+                Kind::Subscription => {
+                    assert!(program.is_some() && address.is_none() && website.is_some(), "{service:?}")
+                }
+                Kind::Key => {
+                    let address = address.unwrap_or_else(|| panic!("{service:?} has no address"));
+                    assert!(address.starts_with("https://") && !address.ends_with('/'), "{address}");
+                    assert!(website.is_some_and(|website| website.starts_with("https://")), "{service:?}");
+                    assert!(program.is_none() && service.sign_in().is_none(), "{service:?}");
+                }
+                // On this computer, so that nothing leaves it.
+                Kind::Local => {
+                    assert!(address.is_some_and(|address| address.starts_with("http://127.0.0.1:")), "{service:?}");
+                    assert!(program.is_none() && website.is_some(), "{service:?}");
+                }
+                Kind::Custom => assert!(program.is_none() && address.is_none() && website.is_none(), "{service:?}"),
+            }
+        }
+    }
+}

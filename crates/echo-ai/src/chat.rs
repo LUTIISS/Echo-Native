@@ -7,7 +7,7 @@ use crate::service::{Kind, Service};
 use crate::{claude, codex, gemini, http, secret};
 
 /// Everything that is needed to reach a model.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Connection {
     pub service: Service,
     /// By the name the service uses. `None` leaves the choice to the service.
@@ -16,6 +16,19 @@ pub struct Connection {
     pub address: Option<String>,
     /// `None` takes the key from the system's password store when the conversation begins.
     pub key: Option<String>,
+}
+
+/// Written by hand, because whatever is printed like this may end up in a log, and a key must not.
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Connection")
+            .field("service", &self.service)
+            .field("model", &self.model)
+            .field("address", &self.address)
+            .field("key", &self.key.as_ref().map(|_| "***"))
+            .finish()
+    }
 }
 
 impl Connection {
@@ -143,5 +156,58 @@ pub fn models(connection: &Connection) -> Result<Vec<Model>> {
         Service::ChatGpt => codex::models(connection),
         Service::Gemini => gemini::models(),
         _ => http::models(connection),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Context as _;
+
+    use super::*;
+
+    #[test]
+    fn an_address_from_the_settings_is_tidied_up() {
+        let typed = |address: &str| {
+            let connection = Connection { address: Some(address.into()), ..Connection::new(Service::Custom, None) };
+            connection.address().map_err(|error| Problem::of(&error))
+        };
+        assert_eq!(typed(" http://localhost:8080/v1/ \n").unwrap(), "http://localhost:8080/v1");
+        assert_eq!(typed("https://example.com/api//").unwrap(), "https://example.com/api");
+        assert_eq!([typed(""), typed("  "), typed("\n")], [(); 3].map(|()| Err(Problem::NoAddress)));
+        let nothing_typed = Connection::new(Service::Custom, None).address();
+        assert_eq!(Problem::of(&nothing_typed.unwrap_err()), Problem::NoAddress);
+        assert_eq!(Connection::new(Service::Ollama, None).address().unwrap(), "http://127.0.0.1:11434/v1");
+    }
+
+    /// Looking for a key may make the system ask the user. A service that needs none never gets that far, and never
+    /// sees one that happens to be there.
+    #[test]
+    fn only_services_with_a_key_are_given_one() {
+        for service in Service::ALL {
+            let needs_none = matches!(service.kind(), Kind::Subscription | Kind::Local);
+            let with_key = Connection { key: Some("secret".into()), ..Connection::new(service, None) };
+            assert_eq!(with_key.key().unwrap(), (!needs_none).then(|| "secret".to_owned()), "{service:?}");
+            if needs_none {
+                assert_eq!(Connection::new(service, None).key().unwrap(), None, "{service:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_choice_of_the_user_comes_before_the_model_to_begin_with() {
+        assert_eq!(Connection::new(Service::Claude, None).model(), Some("opus"));
+        assert_eq!(Connection::new(Service::Claude, Some("sonnet".into())).model(), Some("sonnet"));
+        assert_eq!(Connection::new(Service::OpenAi, None).model(), None);
+        let room = |service| Connection::new(service, None).room();
+        assert!(room(Service::LmStudio) < room(Service::Ollama) && room(Service::Ollama) < room(Service::OpenAi));
+        assert!(room(Service::OpenAi) < room(Service::Claude) && room(Service::Claude) == room(Service::Anthropic));
+    }
+
+    #[test]
+    fn a_problem_is_found_under_whatever_was_added_to_it() {
+        let signed_out = Err::<(), _>(Problem::SignedOut).context("Codex").context("while the call began");
+        assert_eq!(Problem::of(&signed_out.unwrap_err()), Problem::SignedOut);
+        let other = anyhow::anyhow!("the pipe is closed").context("Codex does not listen");
+        assert_eq!(Problem::of(&other), Problem::Said("Codex does not listen: the pipe is closed".into()));
     }
 }
