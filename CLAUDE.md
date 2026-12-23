@@ -18,6 +18,7 @@ Read `README.md` first: it has the layout, the commands and the decisions.
 - **`unsafe`** only in `echo-capture/src/macos.rs` and `windows.rs`, each block with a `SAFETY` comment.
 - **Never touch the real library in tests.** Use a temporary folder or `ECHO_SANDBOX`.
 - **Never record whatever is playing to test the capture.** It may be someone's conversation. Point `--check-sound` at a sound of your own.
+- **Never switch off, switch on or choose the real microphone.** The owner may be on a call on this very computer. Agents and tests only look at it.
 - **Nothing that makes a sound may be Echo's child on Windows.** A recording of the whole computer leaves out Echo with everything it has started. Browsers and terminals go through `ai::open_apart`.
 - **Both systems.** After a change check Windows too: `cargo check --workspace --tests --target x86_64-pc-windows-msvc`.
 - **After a change to a screen** run the `screens` test with `ECHO_SCREENS` and look at the pictures, in both themes.
