@@ -67,14 +67,11 @@ fn a_recording_is_read_in_any_folder() {
     to_wav(&tools, &recording, &wav, &Cancel::default()).unwrap();
     for use_gpu in [false, true] {
         let mut restarted = false;
-        let transcript = transcribe(
-            &tools,
-            &wav,
-            &Options { use_gpu, ..Options::default() },
-            &Cancel::default(),
-            |progress| restarted |= progress == Progress::Restarted,
-        )
-        .unwrap();
+        let transcript =
+            transcribe(&tools, &wav, &Options { use_gpu, ..Options::default() }, &Cancel::default(), |progress| {
+                restarted |= progress == Progress::Restarted
+            })
+            .unwrap();
         assert!((transcript.audio_duration - 11.0).abs() < 0.1, "{}", transcript.audio_duration);
         assert!(!restarted, "Whisper works with or without a graphics card");
     }

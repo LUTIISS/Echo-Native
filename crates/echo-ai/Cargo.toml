@@ -1,0 +1,21 @@
+[package]
+name = "echo-ai"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+echo-core.workspace = true
+keyring = "4"
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# The system's own TLS: it knows the certificates of a company network, and it needs no C compiler.
+ureq = { version = "3.6", default-features = false, features = ["json", "native-tls-no-default", "socks-proxy"] }
+
+[dev-dependencies]
+tempfile.workspace = true

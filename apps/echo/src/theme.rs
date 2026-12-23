@@ -178,7 +178,8 @@ pub fn install(ctx: &egui::Context) {
             visuals.window_stroke = egui::Stroke::new(1.0, palette.border);
             visuals.window_corner_radius = radius::LG.into();
             visuals.menu_corner_radius = radius::LG.into();
-            visuals.popup_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(48) };
+            visuals.popup_shadow =
+                egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(48) };
             visuals.selection.bg_fill = palette.border_strong;
             visuals.selection.stroke = egui::Stroke::new(1.0, palette.foreground);
             visuals.text_cursor.stroke = egui::Stroke::new(1.5, palette.foreground);

@@ -2,8 +2,10 @@
 //!
 //! Nothing here knows about egui, so the same core can later sit under a SwiftUI app or a command line tool.
 
+pub mod documents;
 pub mod download;
 pub mod library;
+pub mod live;
 pub mod model;
 pub mod queue;
 pub mod recording;
@@ -13,5 +15,5 @@ pub mod tools;
 pub mod transcribe;
 
 pub use library::Library;
-pub use model::{Entry, Folder, Metadata, Segment, Speaker, Tag};
+pub use model::{Entry, Folder, Metadata, Note, Segment, Speaker, Summary, Tag};
 pub use recording::Recording;

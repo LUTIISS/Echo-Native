@@ -48,15 +48,18 @@ fn a_call_reads_like_the_conversation_it_was() {
     let dir = tempfile::tempdir().unwrap();
     for (index, (.., text)) in TALK.iter().enumerate() {
         let file = dir.path().join(format!("{index}.aiff"));
-        assert!(Command::new("say").args(["-v", "Milena", "-r", "190", "-o"]).arg(file).arg(text).status().unwrap().success());
+        assert!(
+            Command::new("say")
+                .args(["-v", "Milena", "-r", "190", "-o"])
+                .arg(file)
+                .arg(text)
+                .status()
+                .unwrap()
+                .success()
+        );
     }
     let library = Library::open(dir.path().join("library")).unwrap();
-    let call = Recording {
-        dir: new_recording_dir(&library, "Созвон").unwrap(),
-        name: "Созвон".into(),
-        created_at: "2026-12-22T09:30:00.000Z".into(),
-        app: None,
-    };
+    let call = Recording::new(new_recording_dir(&library, "Созвон").unwrap(), "Созвон");
     call.save_note().unwrap();
     let ffmpeg = tools.ffmpeg.clone().unwrap();
     track(&ffmpeg, dir.path(), Speaker::Others, 0.0, &call.dir.join("system.wav"));

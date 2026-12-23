@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead as _, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -13,7 +13,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
 use crate::model::{Segment, Speaker, new_id};
-use crate::tools::{Tools, command};
+use crate::tools::{Tools, add_input, command};
 
 /// Lets the interface stop a running job.
 #[derive(Clone, Debug, Default)]
@@ -67,7 +67,8 @@ const WHISPER_RATE: u32 = 16_000;
 pub fn to_wav(tools: &Tools, input: &Path, output: &Path, cancel: &Cancel) -> Result<()> {
     let ffmpeg = tools.ffmpeg.as_deref().context("ffmpeg is not installed")?;
     let mut run = command(ffmpeg);
-    run.args(["-v", "error", "-nostdin", "-y", "-i"]).arg(input);
+    run.args(["-v", "error", "-nostdin", "-y"]);
+    add_input(&mut run, input);
     run.args(["-vn", "-ac", "1", "-ar", &WHISPER_RATE.to_string(), "-c:a", "pcm_s16le"]).arg(output);
     run_to_end(run, cancel, |_| {}).with_context(|| format!("cannot read the sound of {}", input.display()))
 }
@@ -156,11 +157,7 @@ pub fn transcribe(
 
 /// Runs a program, passing on every line it prints. Fails with the last lines of its error output, and leaves more of
 /// them in the log.
-pub(crate) fn run_to_end(
-    mut run: std::process::Command,
-    cancel: &Cancel,
-    mut on_line: impl FnMut(&str),
-) -> Result<()> {
+pub(crate) fn run_to_end(mut run: Command, cancel: &Cancel, mut on_line: impl FnMut(&str)) -> Result<()> {
     const LINES_IN_LOG: usize = 60;
     const LINES_IN_ERROR: usize = 5;
     let program = run.get_program().to_owned();
@@ -280,7 +277,7 @@ fn parse_clock(clock: &str) -> Option<f64> {
 }
 
 /// Drops Whisper's service tokens such as `<|ru|>` and folds spaces.
-fn clean_text(text: &str) -> String {
+pub(crate) fn clean_text(text: &str) -> String {
     let mut clean = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("<|") {
@@ -296,7 +293,7 @@ fn clean_text(text: &str) -> String {
 
 /// Whisper fills silence with one phrase over and over ("Okay. Okay. Okay.") or with credits from the subtitles it
 /// was trained on.
-fn is_hallucination(text: &str) -> bool {
+pub(crate) fn is_hallucination(text: &str) -> bool {
     const CREDITS: [&str; 6] = [
         "редактор субтитров",
         "спасибо за субтитры",
@@ -335,16 +332,15 @@ fn words(text: &str) -> Vec<String> {
 pub fn merge_tracks(me: Vec<Segment>, others: Vec<Segment>) -> Vec<Segment> {
     let mut me = me;
     me.retain(|segment| !is_bleed(segment, &others));
-    let label = |segments: Vec<Segment>, speaker| {
-        segments.into_iter().map(move |s| Segment { speaker: Some(speaker), ..s })
-    };
+    let label =
+        |segments: Vec<Segment>, speaker| segments.into_iter().map(move |s| Segment { speaker: Some(speaker), ..s });
     let mut merged: Vec<Segment> = label(me, Speaker::Me).chain(label(others, Speaker::Others)).collect();
     merged.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
     merged
 }
 
 /// Without headphones the microphone also hears the call, and the same words arrive on both tracks.
-fn is_bleed(mine: &Segment, others: &[Segment]) -> bool {
+pub(crate) fn is_bleed(mine: &Segment, others: &[Segment]) -> bool {
     /// How far the two copies of one phrase may be apart, in seconds.
     const SLACK: f64 = 1.5;
     let words_mine = words(&mine.text);

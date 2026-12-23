@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 cpal.workspace = true
+echo-ai.workspace = true
 echo-capture.workspace = true
 echo-core.workspace = true
 eframe.workspace = true
@@ -26,6 +27,13 @@ sys-locale = "0.3"
 [dev-dependencies]
 egui_kittest.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+global-hotkey = "0.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.22", default-features = false }
+winit = { version = "0.30", default-features = false }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

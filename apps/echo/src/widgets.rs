@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Align2, Color32, CursorIcon, FontId, Frame, Galley, Id, Margin, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
-    StrokeKind, Ui, Vec2, WidgetInfo, Role, lerp, pos2, vec2,
+    Align2, Color32, CursorIcon, FontId, Frame, Galley, Id, Margin, Painter, Pos2, Rect, Response, Role, Sense, Shape,
+    Stroke, StrokeKind, Ui, Vec2, WidgetInfo, lerp, pos2, vec2,
 };
 
 use crate::theme::{FAST, IconStyle, Weight, colors, font, icon_font, icons, radius};
@@ -19,7 +19,8 @@ pub fn line(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32) -
 
 fn spaced_line(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32, spacing: f32) -> Arc<Galley> {
     let format = TextFormat { font_id: font, color, extra_letter_spacing: spacing, ..TextFormat::default() };
-    let wrap = TextWrapping { max_width: max_width.max(0.0), max_rows: 1, break_anywhere: true, ..TextWrapping::default() };
+    let wrap =
+        TextWrapping { max_width: max_width.max(0.0), max_rows: 1, break_anywhere: true, ..TextWrapping::default() };
     ui.painter().layout_job(LayoutJob { wrap, ..LayoutJob::single_section(text.to_owned(), format) })
 }
 
@@ -279,8 +280,8 @@ pub fn combo<T: Clone + PartialEq>(
     let mut chosen = None;
     popup(egui::Popup::menu(&response).id(response.id.with("list")).gap(4.0), rect.width(), |ui| {
         egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-            for (option, label, note) in options {
-                if option_item(ui, label, note.as_deref(), option == value).clicked() {
+            for (index, (option, label, note)) in options.iter().enumerate() {
+                if option_item(ui, index, label, note.as_deref(), option == value).clicked() {
                     chosen = Some(option.clone());
                 }
             }
@@ -289,10 +290,11 @@ pub fn combo<T: Clone + PartialEq>(
     chosen
 }
 
-fn option_item(ui: &mut Ui, label: &str, note: Option<&str>, selected: bool) -> Response {
+/// `index` tells two options with the same label apart.
+fn option_item(ui: &mut Ui, index: usize, label: &str, note: Option<&str>, selected: bool) -> Response {
     let palette = colors(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    let response = clickable(ui, rect, label, label);
+    let response = clickable(ui, rect, ("option", index), label);
     if selected || response.hovered() || response.has_focus() {
         ui.painter().rect_filled(rect, radius::SM, palette.highlight);
     }
@@ -307,12 +309,147 @@ fn option_item(ui: &mut Ui, label: &str, note: Option<&str>, selected: bool) -> 
     response
 }
 
+/// Like [`combo`], for lists that are too long to look through: typing narrows them down.
+pub fn finder(ui: &Ui, rect: Rect, id: &str, value: &str, hint: &str, options: &[(String, String)]) -> Option<String> {
+    let palette = colors(ui);
+    let response = clickable(ui, rect, id, value);
+    let state = feedback(ui, &response);
+    let border = blend(palette.border_strong, palette.secondary, state.hover * 0.4);
+    ui.painter().rect(rect, radius::MD, palette.card, Stroke::new(1.0, border), StrokeKind::Inside);
+    let text = line(ui, value, font(14.0, Weight::Regular), palette.foreground, rect.width() - 38.0);
+    paint(ui.painter(), text, Align2::LEFT_CENTER, pos2(rect.left() + 10.0, rect.center().y));
+    let arrow = pos2(rect.right() - 14.0, rect.center().y);
+    icon(ui.painter(), arrow, icons::CARET_DOWN, 10.0, IconStyle::Bold, palette.secondary);
+
+    let list = response.id.with("list");
+    let menu = egui::Popup::menu(&response).id(list).gap(4.0).align(egui::RectAlign::BOTTOM_END);
+    let menu = menu.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let mut chosen = None;
+    let shown = popup(menu, rect.width().max(300.0), |ui| {
+        let search = list.with("search");
+        let mut wanted = ui.data_mut(|data| data.get_temp::<String>(search)).unwrap_or_default();
+        let (place, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+        input(ui, place, "search", &mut wanted, hint).request_focus();
+        ui.add_space(4.0);
+        let words: Vec<String> = wanted.to_lowercase().split_whitespace().map(str::to_owned).collect();
+        let found: Vec<&(String, String)> = options
+            .iter()
+            .filter(|(id, name)| {
+                let text = format!("{} {}", id.to_lowercase(), name.to_lowercase());
+                words.iter().all(|word| text.contains(word))
+            })
+            .collect();
+        egui::ScrollArea::vertical().max_height(260.0).show_rows(ui, 30.0, found.len(), |ui, rows| {
+            for (index, (id, name)) in found[rows.clone()].iter().enumerate() {
+                if option_item(ui, rows.start + index, name, None, name == value).clicked() {
+                    chosen = Some(id.clone());
+                    ui.close();
+                }
+            }
+        });
+        if ui.input(|input| input.key_pressed(egui::Key::Enter))
+            && let [(id, _), ..] = found[..]
+        {
+            chosen = Some(id.clone());
+            ui.close();
+        }
+        ui.data_mut(|data| data.insert_temp(search, wanted));
+    });
+    if shown.is_none() || chosen.is_some() {
+        ui.data_mut(|data| data.remove::<String>(list.with("search")));
+    }
+    chosen
+}
+
+/// A field for one line of text, in a box.
+pub fn input(ui: &mut Ui, rect: Rect, id: &str, text: &mut String, hint: &str) -> Response {
+    let edit = egui::TextEdit::singleline(text).hint_text(hint);
+    boxed(ui, rect, id, edit, 14.0)
+}
+
+/// Like [`input`], for a key that nobody should read over the shoulder.
+pub fn secret_input(ui: &mut Ui, rect: Rect, id: &str, text: &mut String, hint: &str) -> Response {
+    let edit = egui::TextEdit::singleline(text).hint_text(hint).password(true);
+    boxed(ui, rect, id, edit, 14.0)
+}
+
+/// Like [`input`], for as many lines as fit.
+pub fn text_area(ui: &mut Ui, rect: Rect, id: &str, text: &mut String, hint: &str) -> Response {
+    let edit = egui::TextEdit::multiline(text).hint_text(hint).desired_rows(1).align(Align2::LEFT_TOP);
+    boxed(ui, rect, id, edit, 14.0)
+}
+
+fn boxed(ui: &mut Ui, rect: Rect, id: &str, edit: egui::TextEdit, size: f32) -> Response {
+    let palette = colors(ui);
+    let id = ui.scope_id().with(("input", id));
+    let has_focus = ui.ctx().memory(|memory| memory.has_focus(id));
+    let grown = ui.ctx().animate_bool_with_time(id.with("focus"), has_focus, FAST);
+    let border = blend(palette.border_strong, palette.secondary, grown);
+    ui.painter().rect(rect, radius::MD, palette.surface_raised, Stroke::new(1.0, border), StrokeKind::Inside);
+    let is_line = rect.height() < 50.0;
+    let inner = rect.shrink2(vec2(10.0, if is_line { 0.0 } else { 9.0 }));
+    let edit = edit
+        .id(id)
+        .font(font(size, Weight::Regular))
+        .frame(Frame::NONE)
+        .margin(Margin::ZERO)
+        .desired_width(inner.width());
+    let edit = if is_line { edit.align(Align2::LEFT_CENTER) } else { edit };
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).id_salt(id));
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    if is_line {
+        return child.put(inner, edit);
+    }
+    // The whole box can be clicked, not only the lines that are there already.
+    let edit = edit.min_size(inner.size());
+    egui::ScrollArea::vertical().auto_shrink(false).show(&mut child, |ui| ui.add(edit)).inner
+}
+
+/// On or off. Returns the new value after a click.
+pub fn switch(ui: &Ui, right_center: Pos2, id: &str, label: &str, on: bool) -> Option<bool> {
+    const SIZE: Vec2 = vec2(36.0, 20.0);
+    let palette = colors(ui);
+    let rect = Rect::from_min_size(right_center - vec2(SIZE.x, SIZE.y / 2.0), SIZE);
+    let response = clickable(ui, rect.expand(6.0), ("switch", id), label);
+    response.widget_info(|| WidgetInfo::selected(Role::Switch, ui.is_enabled(), on, label));
+    let slid = ui.ctx().animate_bool_with_time(response.id.with("on"), on, FAST);
+    let track = blend(palette.border_strong, palette.foreground, slid);
+    ui.painter().rect_filled(rect, SIZE.y / 2.0, track);
+    let knob = pos2(lerp(rect.left() + 10.0..=rect.right() - 10.0, slid), rect.center().y);
+    ui.painter().circle_filled(knob, 7.0, blend(palette.canvas, palette.background, slid));
+    response.clicked().then_some(!on)
+}
+
+/// Parts of a screen, side by side. Returns the one that was clicked.
+pub fn tabs<T: Copy + PartialEq>(ui: &Ui, left_center: Pos2, current: T, tabs: &[(T, &str)]) -> Option<T> {
+    let palette = colors(ui);
+    let mut chosen = None;
+    let mut left = left_center.x;
+    for (tab, label) in tabs {
+        let active = *tab == current;
+        let weight = if active { Weight::Semibold } else { Weight::Medium };
+        // As wide as the bold text, so that nothing moves when the tab changes.
+        let width = line(ui, label, font(14.0, Weight::Semibold), palette.foreground, 200.0).size().x;
+        let rect = Rect::from_min_size(pos2(left, left_center.y - 16.0), vec2(width + 24.0, 32.0));
+        let response = clickable(ui, rect, ("tab", *label), label);
+        let hover = feedback(ui, &response).hover;
+        let fill = if active { palette.surface } else { Color32::TRANSPARENT };
+        ui.painter().rect_filled(rect, radius::MD, fill);
+        let color = if active { palette.foreground } else { blend(palette.secondary, palette.foreground, hover) };
+        paint(ui.painter(), line(ui, label, font(14.0, weight), color, 200.0), Align2::CENTER_CENTER, rect.center());
+        if response.clicked() && !active {
+            chosen = Some(*tab);
+        }
+        left = rect.right() + 4.0;
+    }
+    chosen
+}
+
 /// A track with a filled part, used for seeking and for the volume. Returns the new value while it is dragged.
 pub fn slider(ui: &Ui, rect: Rect, id: &str, label: &str, value: f32, thickness: f32, thumb: f32) -> Option<f32> {
     let palette = colors(ui);
-    let response = ui
-        .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
-        .on_hover_cursor(CursorIcon::PointingHand);
+    let response =
+        ui.interact(rect, ui.scope_id().with(id), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
     let value = value.clamp(0.0, 1.0);
     response.widget_info(|| WidgetInfo::slider(ui.is_enabled(), f64::from(value), label));
     let track = Rect::from_center_size(rect.center(), vec2(rect.width(), thickness));
@@ -347,7 +484,8 @@ pub fn progress(ui: &Ui, rect: Rect, fraction: Option<f32>) {
     ui.painter().rect_filled(rect, rounding, palette.border);
     let (from, to) = match fraction {
         Some(fraction) => {
-            let shown = ui.ctx().animate_value_with_time(ui.scope_id().with(("progress", rect.top() as i32)), fraction, 0.4);
+            let shown =
+                ui.ctx().animate_value_with_time(ui.scope_id().with(("progress", rect.top() as i32)), fraction, 0.4);
             (0.0, shown.clamp(0.0, 1.0))
         }
         None => {
@@ -368,8 +506,22 @@ pub fn spinner(ui: &Ui, center: Pos2, size: f32, color: Color32) {
         let angle = turn + spoke as f32 * std::f32::consts::TAU / 8.0;
         let direction = Vec2::angled(angle);
         let shade = color.gamma_multiply(0.2 + 0.8 * spoke as f32 / 7.0);
-        ui.painter()
-            .line_segment([center + direction * size * 0.25, center + direction * size * 0.45], Stroke::new(1.5, shade));
+        ui.painter().line_segment(
+            [center + direction * size * 0.25, center + direction * size * 0.45],
+            Stroke::new(1.5, shade),
+        );
+    }
+}
+
+/// Three dots that jump one after another while more text is on its way.
+pub fn waiting_dots(ui: &Ui, left: Pos2) {
+    keep_moving(ui);
+    let time = ui.input(|input| input.time);
+    for dot in 0..3 {
+        let phase = ((time - f64::from(dot) * 0.15) / 0.8 * std::f64::consts::TAU).sin() as f32;
+        let up = (phase * 0.5 + 0.5).powi(2);
+        let color = colors(ui).secondary.gamma_multiply(0.3 + 0.7 * up);
+        ui.painter().circle_filled(left + vec2(dot as f32 * 9.0, -3.0 * up), 2.5, color);
     }
 }
 
@@ -435,7 +587,8 @@ impl<'a> MenuItem<'a> {
     pub fn show(self, ui: &mut Ui) -> bool {
         let palette = colors(ui);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-        let response = clickable(ui, rect, ("item", self.label), self.label);
+        // Two folders may have the same name, so the place in the menu counts.
+        let response = clickable(ui, rect, ("item", self.label, rect.top() as i32), self.label);
         if self.selected || response.hovered() || response.has_focus() {
             ui.painter().rect_filled(rect, radius::SM, palette.highlight);
         }

@@ -89,12 +89,9 @@ fn progress(app: &EchoApp, ui: &mut Ui, panel: Rect, session: &Session) -> Optio
 /// From one color at the top to another at the bottom.
 fn gradient(ui: &Ui, rect: Rect, top: Color32, bottom: Color32) {
     let mut mesh = Mesh::default();
-    for (corner, color) in [
-        (rect.left_top(), top),
-        (rect.right_top(), top),
-        (rect.right_bottom(), bottom),
-        (rect.left_bottom(), bottom),
-    ] {
+    for (corner, color) in
+        [(rect.left_top(), top), (rect.right_top(), top), (rect.right_bottom(), bottom), (rect.left_bottom(), bottom)]
+    {
         mesh.colored_vertex(corner, color);
     }
     mesh.add_triangle(0, 1, 2);
@@ -129,21 +126,9 @@ fn live_text(app: &EchoApp, ui: &mut Ui, area: Rect, session: &Session) {
                 paint(ui.painter(), text, Align2::LEFT_TOP, pos2(left + 60.0, row.top() + 8.0));
             }
             let row = crate::app::strip(ui, 40.0);
-            waiting_dots(ui, pos2(row.left() + 86.0, row.top() + 14.0));
+            widgets::waiting_dots(ui, pos2(row.left() + 86.0, row.top() + 14.0));
         });
     });
-}
-
-/// Three dots that jump one after another while more text is on its way.
-fn waiting_dots(ui: &Ui, left: egui::Pos2) {
-    widgets::keep_moving(ui);
-    let time = ui.input(|input| input.time);
-    for dot in 0..3 {
-        let phase = ((time - f64::from(dot) * 0.15) / 0.8 * std::f64::consts::TAU).sin() as f32;
-        let up = (phase * 0.5 + 0.5).powi(2);
-        let color = colors(ui).secondary.gamma_multiply(0.3 + 0.7 * up);
-        ui.painter().circle_filled(left + vec2(dot as f32 * 9.0, -3.0 * up), 2.5, color);
-    }
 }
 
 fn failed(app: &EchoApp, ui: &mut Ui, area: Rect, session: &Session, message: &str) -> Option<Action> {
@@ -152,15 +137,17 @@ fn failed(app: &EchoApp, ui: &mut Ui, area: Rect, session: &Session, message: &s
     let width = (area.width() - 64.0).min(560.0);
     let message_text = paragraph(ui, message, mono(12.0, Weight::Regular), palette.secondary, width - 24.0, 16.0);
     let height = (message_text.size().y + 24.0).min(200.0);
+    let small = font(14.0, Weight::Regular);
+    let hint = widgets::centered(ui, &t.failed_hint, small, palette.secondary, width.min(440.0), 20.0);
     let x = area.center().x;
-    let mut y = area.center().y - (54.0 + 40.0 + height + 16.0 + 36.0) / 2.0;
+    let mut y = area.center().y - (54.0 + 34.0 + hint.size().y + 18.0 + height + 16.0 + 36.0) / 2.0;
 
     let warning = pos2(x, y + 20.0);
     icon(ui.painter(), warning, icons::WARNING_CIRCLE, 40.0, IconStyle::Light, crate::sidebar::RECORDING);
     y += 54.0;
     let name = widgets::line(ui, &session.name, font(20.0, Weight::Semibold), palette.foreground, area.width() - 64.0);
     paint(ui.painter(), name, Align2::CENTER_TOP, pos2(x, y));
-    y += 40.0;
+    y = paint(ui.painter(), hint, Align2::CENTER_TOP, pos2(x, y + 34.0)).bottom() + 18.0;
 
     let details = Rect::from_min_size(pos2(x - width / 2.0, y), vec2(width, height));
     ui.painter().rect(details, radius::LG, palette.card, Stroke::new(1.0, palette.border), egui::StrokeKind::Inside);

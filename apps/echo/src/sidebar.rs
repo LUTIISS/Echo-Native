@@ -121,7 +121,8 @@ impl Sidebar {
             return;
         }
         let rect = Rect::from_min_size(top, vec2(5.0, height));
-        let response = ui.interact(rect, Id::unique("sidebar edge"), Sense::drag()).on_hover_cursor(CursorIcon::ResizeColumn);
+        let response =
+            ui.interact(rect, Id::unique("sidebar edge"), Sense::drag()).on_hover_cursor(CursorIcon::ResizeColumn);
         if let Some(pointer) = response.interact_pointer_pos() {
             self.width = (pointer.x - ui.max_rect().left()).clamp(Self::MIN_WIDTH, Self::MAX_WIDTH);
         }
@@ -135,16 +136,16 @@ impl Sidebar {
             .filter(|entry| self.folder.is_none() || entry.folder_id == self.folder)
             .filter(|entry| self.tag.as_ref().is_none_or(|tag| entry.tag_ids.contains(tag)))
             .filter(|entry| search.is_empty() || entry.file_name.to_lowercase().contains(&search))
-            .filter(|entry| self.filter == DateFilter::All || date(entry).is_some_and(|date| self.in_range(date, today)))
+            .filter(|entry| {
+                self.filter == DateFilter::All || date(entry).is_some_and(|date| self.in_range(date, today))
+            })
             .cloned()
             .collect();
         visible.sort_by(|a, b| {
             let order = match self.sort {
                 SortField::Date => a.created_at.cmp(&b.created_at),
                 SortField::Name => a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()),
-                SortField::Duration => {
-                    a.audio_duration.unwrap_or(0.0).total_cmp(&b.audio_duration.unwrap_or(0.0))
-                }
+                SortField::Duration => a.audio_duration.unwrap_or(0.0).total_cmp(&b.audio_duration.unwrap_or(0.0)),
                 SortField::Language => a.detected_language.cmp(&b.detected_language),
             };
             if self.descending { order.reverse() } else { order }
@@ -495,7 +496,8 @@ fn folders(app: &mut EchoApp, ui: &mut Ui) {
     }
     // The line below the folders can be dragged to give them more or less room.
     let handle = strip(ui, 7.0);
-    let response = ui.interact(handle, Id::unique("folders edge"), Sense::drag()).on_hover_cursor(CursorIcon::ResizeRow);
+    let response =
+        ui.interact(handle, Id::unique("folders edge"), Sense::drag()).on_hover_cursor(CursorIcon::ResizeRow);
     let color = if response.dragged() { palette.border_strong } else { palette.border };
     ui.painter().hline(handle.x_range(), handle.top() + 0.5, Stroke::new(1.0, color));
     if response.dragged() {
@@ -566,9 +568,7 @@ fn folder_row(app: &mut EchoApp, ui: &mut Ui, folder: Option<&Folder>, depth: us
         let add = Rect::from_center_size(pos2(right - 10.0, row.center().y), Vec2::splat(20.0));
         // Shown under the pointer only. The context menu has the same command.
         let add_label = &t.create_subfolder;
-        if response.contains_pointer()
-            && row_icon_button(ui, add, &folder.id, icons::PLUS, 12.0, add_label).clicked()
-        {
+        if response.contains_pointer() && row_icon_button(ui, add, &folder.id, icons::PLUS, 12.0, add_label).clicked() {
             app.sidebar.expanded.insert(folder.id.clone());
             app.sidebar.rename(Naming::NewFolder(Some(folder.id.clone())), "");
         }
@@ -576,6 +576,7 @@ fn folder_row(app: &mut EchoApp, ui: &mut Ui, folder: Option<&Folder>, depth: us
     }
     let (glyph, color) = match folder {
         None => (icons::BOOKS, palette.foreground),
+        Some(folder) if folder.is_project() => (icons::BRIEFCASE, palette.secondary),
         Some(_) => (icons::FOLDER, palette.secondary),
     };
     icon(ui.painter(), pos2(left + 9.0, row.center().y), glyph, 18.0, IconStyle::Fill, color);
@@ -599,7 +600,7 @@ fn folder_row(app: &mut EchoApp, ui: &mut Ui, folder: Option<&Folder>, depth: us
     if response.clicked() {
         app.sidebar.folder = id.clone();
     }
-    widgets::context_menu(&response, 190.0, |ui| {
+    widgets::context_menu(&response, 220.0, |ui| {
         let Some(folder) = folder else {
             if MenuItem::new(&t.new_folder).show(ui) {
                 app.sidebar.rename(Naming::NewFolder(None), "");
@@ -614,6 +615,10 @@ fn folder_row(app: &mut EchoApp, ui: &mut Ui, folder: Option<&Folder>, depth: us
         if MenuItem::new(&t.create_subfolder).show(ui) {
             app.sidebar.expanded.insert(folder.id.clone());
             app.sidebar.rename(Naming::NewFolder(Some(folder.id.clone())), "");
+            ui.close();
+        }
+        if MenuItem::new(&t.project_menu).show(ui) {
+            app.act(Action::OpenProject(folder.id.clone()));
             ui.close();
         }
         if MenuItem::new(&t.open_in_file_manager).show(ui) {
@@ -753,7 +758,8 @@ fn no_library(app: &mut EchoApp, ui: &Ui, area: Rect) {
     let width = area.width() - 2.0 * PAD;
     let small = font(12.0, Weight::Regular);
     if let Access::Closed(reason) = &app.access {
-        let title = widgets::centered(ui, &t.library_closed, font(14.0, Weight::Semibold), palette.foreground, width, 19.0);
+        let title =
+            widgets::centered(ui, &t.library_closed, font(14.0, Weight::Semibold), palette.foreground, width, 19.0);
         let title = paint(ui.painter(), title, Align2::CENTER_TOP, center - vec2(0.0, 24.0));
         let reason = widgets::centered(ui, reason, small, palette.secondary, width, 17.0);
         let reason = paint(ui.painter(), reason, Align2::CENTER_TOP, title.center_bottom() + vec2(0.0, 8.0));
@@ -810,7 +816,13 @@ fn history_row(app: &mut EchoApp, ui: &mut Ui, entry: &Entry, index: usize, visi
         .filter(|tag| entry.tag_ids.contains(&tag.id))
         .map(|tag| (tag_color(&tag.color), tag.name.clone()))
         .collect();
-    let extra = if folder.is_some() { 17.0 } else if tags.is_empty() { 0.0 } else { 10.0 };
+    let extra = if folder.is_some() {
+        17.0
+    } else if tags.is_empty() {
+        0.0
+    } else {
+        10.0
+    };
     let row = strip(ui, 56.0 + extra);
     if !ui.is_rect_visible(row) {
         return;
@@ -930,7 +942,8 @@ fn on_row_click(
     }
     let modifiers = ui.input(|input| input.modifiers);
     if modifiers.shift {
-        let anchor = (app.sidebar.anchor.as_ref()).and_then(|id| visible.iter().position(|e| e.id == *id)).unwrap_or(index);
+        let anchor =
+            (app.sidebar.anchor.as_ref()).and_then(|id| visible.iter().position(|e| e.id == *id)).unwrap_or(index);
         let range = anchor.min(index)..=anchor.max(index);
         app.sidebar.selected.extend(visible[range].iter().map(|entry| entry.id.clone()));
         return;
@@ -1039,7 +1052,7 @@ fn entry_menu(app: &mut EchoApp, response: &egui::Response, entry: &Entry) {
 }
 
 /// All folders in display order with their depth.
-fn tree(app: &EchoApp) -> Vec<(Folder, usize)> {
+pub fn tree(app: &EchoApp) -> Vec<(Folder, usize)> {
     fn add(app: &EchoApp, parent: Option<&str>, depth: usize, list: &mut Vec<(Folder, usize)>) {
         for folder in app.meta.children(parent) {
             list.push((folder.clone(), depth));
@@ -1112,7 +1125,8 @@ fn footer_buttons(app: &mut EchoApp, ui: &Ui, mut places: impl Iterator<Item = R
     let t = app.t();
     let dark = ui.visuals().dark_mode;
     let (sun, theme) = if dark { (icons::SUN, &t.light_mode) } else { (icons::MOON, &t.dark_mode) };
-    let mut button = |glyph, label| places.next().is_some_and(|rect| icon_button(ui, rect, glyph, 16.0, label).clicked());
+    let mut button =
+        |glyph, label| places.next().is_some_and(|rect| icon_button(ui, rect, glyph, 16.0, label).clicked());
     let (open, toggle, settings) =
         (button(icons::FOLDER_OPEN, &t.open_library), button(sun, theme), button(icons::GEAR_SIX, &t.settings));
     if open {
@@ -1232,7 +1246,12 @@ mod tests {
         };
         let mut sidebar = Sidebar::default();
         assert_eq!(ids(&sidebar), "abcd");
-        let by_date = [(DateFilter::Today, "a"), (DateFilter::Yesterday, "b"), (DateFilter::Week, "ab"), (DateFilter::Month, "abc")];
+        let by_date = [
+            (DateFilter::Today, "a"),
+            (DateFilter::Yesterday, "b"),
+            (DateFilter::Week, "ab"),
+            (DateFilter::Month, "abc"),
+        ];
         for (filter, expected) in by_date {
             sidebar.filter = filter;
             assert_eq!(ids(&sidebar), expected, "{filter:?}");

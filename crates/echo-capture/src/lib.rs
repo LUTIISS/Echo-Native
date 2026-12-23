@@ -12,7 +12,7 @@ mod track;
 #[cfg_attr(not(any(target_os = "macos", windows)), path = "unsupported.rs")]
 mod system;
 
-pub use microphone::microphones;
+pub use microphone::{Denied, microphones};
 pub use recorder::{Config, Finished, Heard, Listener, Microphone, Recorder, Side, TrackStatus};
 pub use system::apps;
 

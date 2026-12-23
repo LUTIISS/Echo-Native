@@ -1,6 +1,8 @@
 //! One job at a time, in the background: files and recorded calls become library entries.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
@@ -8,7 +10,7 @@ use anyhow::{Context as _, Result};
 
 use crate::library::Library;
 use crate::model::{Entry, Segment, new_id, now_iso};
-use crate::recording::{MIC, Recording, SYSTEM};
+use crate::recording::{self, MIC, Recording, SYSTEM};
 use crate::text;
 use crate::tools::{Tools, command};
 use crate::transcribe::{self, Cancel, Cancelled, Options, Progress, Transcript};
@@ -34,7 +36,10 @@ pub struct Job {
 pub enum Event {
     /// Comes again when the work has to begin anew.
     Started,
-    Fraction { fraction: f32, eta: Option<u64> },
+    Fraction {
+        fraction: f32,
+        eta: Option<u64>,
+    },
     Language(String),
     Segments(Vec<Segment>),
     /// The sound of a call is safe in the library. The transcript is still being made.
@@ -48,6 +53,7 @@ pub enum Event {
 pub struct Queue {
     jobs: Sender<Job>,
     pub events: Receiver<(String, Event)>,
+    is_busy: Arc<AtomicBool>,
 }
 
 impl Queue {
@@ -55,10 +61,13 @@ impl Queue {
     pub fn new(wake: impl Fn() + Send + 'static) -> Self {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (outbox, events) = mpsc::channel();
+        let is_busy = Arc::new(AtomicBool::new(false));
+        let busy = is_busy.clone();
         std::thread::Builder::new()
             .name("transcription".into())
             .spawn(move || {
                 for job in inbox {
+                    busy.store(true, Ordering::Relaxed);
                     let send = |event| {
                         let _ = outbox.send((job.id.clone(), event));
                         wake();
@@ -72,10 +81,16 @@ impl Queue {
                             Event::Failed(format!("{error:#}"))
                         }
                     });
+                    busy.store(false, Ordering::Relaxed);
                 }
             })
             .expect("the system allows one more thread");
-        Self { jobs, events }
+        Self { jobs, events, is_busy }
+    }
+
+    /// Whether ffmpeg or Whisper may be running at this moment.
+    pub fn is_busy(&self) -> bool {
+        self.is_busy.load(Ordering::Relaxed)
     }
 
     pub fn add(&self, job: Job) {
@@ -85,8 +100,8 @@ impl Queue {
 }
 
 fn run(job: &Job, send: &dyn Fn(Event)) -> Result<Entry> {
-    // A job cancelled while it was still waiting.
-    if job.cancel.is_cancelled() {
+    // Cancelled while it was still waiting. A call gets into the library all the same, only without its exact text.
+    if job.cancel.is_cancelled() && !matches!(job.source, Source::Call(_)) {
         return Err(Cancelled.into());
     }
     let scratch = Scratch::new()?;
@@ -115,6 +130,8 @@ fn transcribe_file(job: &Job, path: &Path, scratch: &Scratch, send: &dyn Fn(Even
         folder_id: None,
         tag_ids: Vec::new(),
         kind: None,
+        summary: None,
+        notes: Vec::new(),
         extra: serde_json::Map::new(),
     };
     fill(&mut entry, transcript, started);
@@ -128,60 +145,68 @@ fn transcribe_file(job: &Job, path: &Path, scratch: &Scratch, send: &dyn Fn(Even
 }
 
 fn transcribe_call(job: &Job, recording: &Recording, scratch: &Scratch, send: &dyn Fn(Event)) -> Result<Entry> {
-    // The sound comes first: whatever happens to the transcript, the call itself is already in the library.
-    let entry = recording.entry();
-    recording.mix(&job.tools, &Cancel::default())?;
-    job.library.add(&entry)?;
+    // After a crash or a second try the call may be in the library already, with changes the user has made since then.
+    let known = job.library.entry_of(&recording.dir);
+    let is_done = known.as_ref().is_some_and(|entry| entry.transcription_duration.is_some());
+    let entry = known.unwrap_or_else(|| recording.entry());
+    if !is_done {
+        // The sound comes first: whatever happens to the transcript, the call itself is already in the library.
+        recording.mix(&job.tools, &Cancel::default())?;
+        if !job.library.contains(&entry.id) {
+            job.library.add(&entry)?;
+        }
+    }
     send(Event::Saved(Box::new(entry.clone())));
 
-    let started = Instant::now();
-    let result = transcribe_both(job, recording, scratch, started, send);
-    // Packing also runs after a failure, or the raw tracks would take the space of a film.
-    recording.pack(&job.tools, &Cancel::default())?;
-    store_text(job, &entry.id, result?, started)
+    let result = if is_done {
+        // Only the tracks were left to be packed.
+        Ok(entry)
+    } else {
+        let started = Instant::now();
+        let tracks = (recording.track(SYSTEM), recording.track(MIC));
+        let transcript = transcribe_both(job, tracks, scratch, started, send);
+        transcript.and_then(|transcript| store_text(job, &entry.id, transcript, started))
+    };
+    // This also happens after a failure, or the raw tracks would take the space of a film. If it goes wrong, the call
+    // and its text are safe, and the next start tries again.
+    if let Err(error) = recording.pack(&job.tools, &Cancel::default()) {
+        log::error!("cannot pack the tracks in {}: {error:#}", recording.dir.display());
+    }
+    result
 }
 
 fn transcribe_again(job: &Job, entry: &Entry, scratch: &Scratch, send: &dyn Fn(Event)) -> Result<Entry> {
     let started = Instant::now();
-    let tracks = job.library.recording_dir(entry).map(|dir| Recording {
-        dir,
-        name: entry.base_name().to_owned(),
-        created_at: entry.created_at.clone(),
-        app: None,
-    });
-    let transcript = match tracks {
-        Some(call) if call.track(SYSTEM).is_some() || call.track(MIC).is_some() => {
-            transcribe_both(job, &call, scratch, started, send)?
-        }
-        _ => {
+    let dir = job.library.recording_dir(entry);
+    let track = |name| dir.as_deref().and_then(|dir| recording::track(dir, name));
+    let transcript = match (track(SYSTEM), track(MIC)) {
+        (None, None) => {
             let media = job.library.media_path(entry).context("the media file is gone")?;
             transcribe_track(job, &media, scratch, started, (0.0, 1.0), send)?
         }
+        tracks => transcribe_both(job, tracks, scratch, started, send)?,
     };
     store_text(job, &entry.id, transcript, started)
 }
 
-/// Adds the text to the entry as it is now: the user may have renamed or moved it in the meantime.
 fn store_text(job: &Job, id: &str, transcript: Transcript, started: Instant) -> Result<Entry> {
-    let mut entry = job.library.entry(id)?;
-    fill(&mut entry, transcript, started);
-    job.library.add(&entry)?;
-    Ok(entry)
+    job.library.set_transcript(id, |entry| fill(entry, transcript, started))
 }
 
+/// The sound of the call and the microphone, as far as they were recorded.
 fn transcribe_both(
     job: &Job,
-    recording: &Recording,
+    (others, me): (Option<PathBuf>, Option<PathBuf>),
     scratch: &Scratch,
     started: Instant,
     send: &dyn Fn(Event),
 ) -> Result<Transcript> {
-    let track = |name: &str, part| match recording.track(name) {
+    let track = |path: Option<PathBuf>, part| match path {
         Some(path) => transcribe_track(job, &path, scratch, started, part, send),
         None => Ok(Transcript::default()),
     };
-    let others = track(SYSTEM, (0.0, 0.5))?;
-    let me = track(MIC, (0.5, 1.0))?;
+    let others = track(others, (0.0, 0.5))?;
+    let me = track(me, (0.5, 1.0))?;
     Ok(Transcript {
         language: others.language.or(me.language),
         audio_duration: me.audio_duration.max(others.audio_duration),

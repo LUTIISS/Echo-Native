@@ -67,6 +67,8 @@ pub struct TrackStatus {
     pub heard: bool,
     /// Samples that have arrived, silent ones included.
     pub received: u64,
+    /// Nothing is written any more, for example because the disk is full.
+    pub lost: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,7 +175,10 @@ impl Track {
         let thread = std::thread::Builder::new().name("recording".into()).spawn({
             let shared = shared.clone();
             // The stream is opened, used and closed on this one thread: on Windows it is tied to it.
-            move || run(&path, &open, &shared, listener, &ready, &begun, &stopped)
+            move || {
+                run(&path, &open, &shared, listener, &ready, &begun, &stopped)
+                    .inspect_err(|error| log::error!("{} is not recorded any more: {error:#}", path.display()))
+            }
         })?;
         match is_ready.recv() {
             Ok(()) => Ok(Self { shared, begin, stop, thread: Some(thread) }),
@@ -193,6 +198,8 @@ impl Track {
             level: self.shared.level(),
             heard: self.shared.heard.load(Ordering::Relaxed),
             received: self.shared.received.load(Ordering::Relaxed),
+            // The thread ends when the track is stopped, or when it cannot be written.
+            lost: self.thread.as_ref().is_some_and(JoinHandle::is_finished),
         }
     }
 
@@ -400,6 +407,21 @@ mod tests {
         assert!(loud(0.2, 0.5), "sound before the break");
         assert!(!loud(0.8, 1.5), "silence during the break");
         assert!(loud(2.0, 2.5), "sound after the break");
+    }
+
+    #[test]
+    fn a_track_that_cannot_be_written_is_noticed_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let open: Opener = Box::new(|sink| Ok(tone(sink, 48_000, None)));
+        let track = Track::open(&dir.path().join("no such folder/mic.wav"), open, None).unwrap();
+        assert!(!track.status().lost);
+        let started = Instant::now();
+        track.begin(started);
+        while !track.status().lost {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(track.stop(started.elapsed()).wait().is_err());
     }
 
     #[test]

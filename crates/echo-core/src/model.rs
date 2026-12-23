@@ -1,5 +1,7 @@
 //! The JSON that Echo keeps in `.echo/`. Field names match the Electron app, so both read the same library.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -54,9 +56,37 @@ pub struct Entry {
     pub tag_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<EntryKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Summary>,
+    /// Questions and answers, in the order in which they were asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
     /// Fields written by another version of Echo. Kept as they are, so saving an entry never loses them.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// What a recording comes down to, written by a language model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Summary {
+    /// Markdown.
+    pub text: String,
+    /// Who wrote it.
+    pub model: String,
+    /// ISO 8601.
+    pub created_at: String,
+}
+
+/// Something a language model was asked about a recording.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    pub question: String,
+    /// Markdown.
+    pub answer: String,
+    /// Seconds into the call, for a hint that was given while it went on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +112,13 @@ impl Entry {
     /// The file name without its extension, as used for the exported text file.
     pub fn base_name(&self) -> &str {
         base_name(&self.file_name)
+    }
+
+    /// By what it says, because its place in the list may have changed since it was shown.
+    pub fn delete_note(&mut self, note: &Note) {
+        if let Some(index) = self.notes.iter().position(|known| known == note) {
+            self.notes.remove(index);
+        }
     }
 
     /// How many seconds of media one second of processing covered.
@@ -113,6 +150,22 @@ pub struct Folder {
     pub created_at: String,
     #[serde(default)]
     pub order: i64,
+    /// What the folder is about, in the user's words. Together with the documents it makes the folder a project: the
+    /// models know it when they help in a call or sum it up.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub about: String,
+    /// Files and folders that belong to the project. They stay where they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub documents: Vec<PathBuf>,
+    /// Fields written by another version of Echo.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Folder {
+    pub fn is_project(&self) -> bool {
+        !self.about.is_empty() || !self.documents.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -130,6 +183,9 @@ pub struct Metadata {
     pub folders: Vec<Folder>,
     #[serde(default)]
     pub tags: Vec<Tag>,
+    /// Fields written by another version of Echo.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl Metadata {

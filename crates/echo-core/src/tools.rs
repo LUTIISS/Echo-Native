@@ -13,6 +13,8 @@ const VAD_MODEL: &str = "ggml-silero-v5.1.2.bin";
 pub struct Tools {
     pub ffmpeg: Option<PathBuf>,
     pub whisper: Option<PathBuf>,
+    /// Writes down a call while it goes on. Optional.
+    pub live: Option<PathBuf>,
     pub model: Option<PathBuf>,
     /// Finds speech, so that Whisper does not invent text for silence. Optional.
     pub vad: Option<PathBuf>,
@@ -27,6 +29,7 @@ impl Tools {
         Self {
             ffmpeg: find_program("ffmpeg"),
             whisper: find_program("whisper-cli"),
+            live: find_program("whisper-live"),
             model: model(&MODELS),
             vad: bundled(&format!("models/{VAD_MODEL}")).or_else(|| model(&[VAD_MODEL])),
         }
@@ -71,6 +74,16 @@ pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
             .map(|dir| dir.join(&file))
             .find(|path| path.is_file())
     })
+}
+
+/// Adds a file to what ffmpeg reads. A WAV file says at its beginning how long it is, and that number ends at 4 GB,
+/// after half a day of recording. Beyond that, only the end of the file counts.
+pub(crate) fn add_input(run: &mut Command, file: &Path) {
+    let is_wav = file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("wav"));
+    if is_wav && std::fs::metadata(file).is_ok_and(|file| file.len() > u64::from(u32::MAX)) {
+        run.args(["-ignore_length", "1"]);
+    }
+    run.arg("-i").arg(file);
 }
 
 /// A command that does not flash a console window on Windows.

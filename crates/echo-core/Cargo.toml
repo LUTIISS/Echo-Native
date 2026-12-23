@@ -8,13 +8,18 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+calamine = "0.40"
 jiff.workspace = true
 log.workspace = true
+pdf-extract = "0.12"
+quick-xml = "0.43"
+rust-stemmers = "1.2"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
 uuid.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile.workspace = true

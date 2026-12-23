@@ -124,6 +124,11 @@ impl Player {
         self.duration
     }
 
+    /// The length may be found out while the sound is already playing.
+    pub fn set_duration(&mut self, seconds: f64) {
+        self.duration = seconds;
+    }
+
     /// Seconds from the start of the media.
     pub fn position(&self) -> f64 {
         let played = match (&self.speakers, &self.decoder) {
@@ -149,7 +154,7 @@ impl Player {
         match &self.speakers {
             Speakers::Closed => {
                 let (sender, receiver) = mpsc::channel();
-                std::thread::spawn(move || sender.send(Output::open()));
+                std::thread::spawn(move || drop(sender.send(Output::open())));
                 self.speakers = Speakers::Opening(receiver);
                 Ok(())
             }
@@ -289,7 +294,11 @@ impl Output {
         let shared = Arc::new(Shared::default());
         let (filled, broken) = (shared.clone(), shared.clone());
         let stream = device.build_output_stream(
-            cpal::StreamConfig { channels: config.channels(), sample_rate: rate, buffer_size: cpal::BufferSize::Default },
+            cpal::StreamConfig {
+                channels: config.channels(),
+                sample_rate: rate,
+                buffer_size: cpal::BufferSize::Default,
+            },
             move |output: &mut [f32], _: &cpal::OutputCallbackInfo| filled.fill(output, channels),
             move |error| {
                 log::warn!("speakers: {error}");

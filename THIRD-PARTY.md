@@ -8,3 +8,4 @@
 | Silero VAD, converted for whisper.cpp | MIT | https://huggingface.co/ggml-org/whisper-vad |
 | whisper.cpp and the Whisper models | MIT | https://github.com/ggml-org/whisper.cpp |
 | FFmpeg, only in the builds, run as a separate program | GPL | https://ffmpeg.org |
+| Rust libraries | MIT, Apache 2.0, BSD, Zlib, ISC, Unicode or BSL | The list with versions is in `Cargo.lock`, each one is at https://crates.io |

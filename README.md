@@ -1,6 +1,6 @@
 # Echo
 
-Records calls and turns sound into text, on your own computer. A native rewrite of the Electron app in Rust: one codebase for macOS and Windows, with the same interface.
+Records calls, writes them down while they go on, and lets a language model of your choice give hints and sum them up. Also turns any audio or video file into text. The sound never leaves your computer. A native rewrite of the Electron app in Rust: one codebase for macOS and Windows, with the same interface.
 
 ## Install
 
@@ -14,14 +14,29 @@ xattr -cr /Applications/Echo.app
 
 **Windows** (10 version 2004 or newer, 64-bit). Unpack `Echo-Windows.zip` and start `Echo.exe`. Windows warns about an unknown publisher: choose "More info", then "Run anyway".
 
-ffmpeg and whisper-cli are inside. Echo downloads the speech model (1.6 GB) once, or uses the one the Electron app already has.
+ffmpeg and Whisper are inside. Echo downloads the speech model (1.6 GB) once, or uses the one the Electron app already has.
+
+## Language models
+
+Optional. Without one Echo records, writes down and exports. Settings, AI connects one of these:
+
+| | What it needs |
+| --- | --- |
+| Claude, ChatGPT or Gemini with your subscription | The official program, signed in: `claude auth login`, `codex login` or `agy` |
+| Anthropic, OpenAI, Google, DeepSeek, OpenRouter, polza.ai, AITUNNEL, ProxyAPI, VseGPT | A key. It is kept in the keychain of the Mac or the Credential Manager of Windows |
+| Ollama or LM Studio | A model on this computer. Then the text stays here too |
+| Any server that speaks the OpenAI API | Its address |
+
+During a call the model sees the text of both sides, the documents of the project and the summaries of its earlier calls. It answers when the others ask something (this can be switched off), when you press "Hint" (Ctrl+Option+H on a Mac, Ctrl+Alt+H on Windows, also while the browser is in front), or when you type a question. After the call it writes a summary with decisions, tasks and open questions.
+
+A folder becomes a project through its menu: a few words about it, and files or whole folders with documents (PDF, Word, PowerPoint, Excel, plain text). They are read on this computer.
 
 ## Develop
 
 ```bash
 . "$HOME/.cargo/env"          # once per terminal, if cargo is not found
 cargo run -p echo             # the app, with your real library
-./packaging/tools.sh macos assets/bin   # whisper-cli and ffmpeg for development
+./packaging/tools.sh macos assets/bin   # ffmpeg, whisper-cli and whisper-live for development
 ./packaging/macos/bundle.sh   # dist/Echo.app and dist/Echo-macOS.zip
 ```
 
@@ -31,7 +46,7 @@ Recording other apps needs a permission, and macOS gives permissions to bundles.
 
 `ECHO_SANDBOX=/some/folder` keeps the library, the settings and the log in one folder, away from the real ones.
 
-Echo looks for `ffmpeg` and `whisper-cli` in the app itself, in `PATH` and in Homebrew, and for a Whisper model in its own data folder and in the one of the Electron app. Settings, System shows what was found.
+Echo looks for `ffmpeg`, `whisper-cli` and `whisper-live` in the app itself, in `PATH` and in Homebrew, and for a Whisper model in its own data folder and in the one of the Electron app. Settings, System shows what was found.
 
 To release, raise the version in `Cargo.toml`, run `bundle.sh` and attach the Mac build: `gh release create v0.2.0 dist/Echo-macOS.zip`. The tag starts the Windows build on GitHub, which adds itself to the release.
 
@@ -39,10 +54,11 @@ To release, raise the version in `Cargo.toml`, run `bundle.sh` and attach the Ma
 
 | Path | What it is |
 | --- | --- |
-| `crates/echo-core` | The library on disk, transcription, the job queue, export. Knows nothing about the interface. |
+| `crates/echo-core` | The library on disk, transcription, text during a call (`live`), documents of a project (`documents`), the job queue, export. Knows nothing about the interface. |
+| `crates/echo-ai` | Conversations with language models: one file per way to connect, `prompts.rs` with everything they are told, `assistant.rs` for a conversation that goes on during a call. |
 | `crates/echo-capture` | Two-track recording: the microphone and the sound of an app or the whole system. `macos.rs` and `windows.rs` do the same job in different ways. |
-| `helpers/whisper-live` | Builds whisper-cli with what it needs on Windows, and whisper-live, which will write a call down while it goes on. |
-| `apps/echo` | The window. `theme.rs` has the design tokens, `widgets.rs` the UI kit, one file per screen. |
+| `helpers/whisper-live` | A small program that writes a call down while it goes on. Its build also makes whisper-cli, with what that needs on Windows. |
+| `apps/echo` | The window. `theme.rs` has the design tokens, `widgets.rs` the UI kit, one file per screen. `talk.rs` holds a running call together. |
 | `assets/i18n` | Texts in four languages, with the keys of the Electron app. |
 | `fixtures` | A made-up library for tests and pictures. |
 
@@ -50,7 +66,7 @@ To release, raise the version in `Cargo.toml`, run `bundle.sh` and attach the Ma
 
 ```bash
 cargo test                                   # fast, no devices or models
-cargo test -- --include-ignored              # also plays, decodes video and runs Whisper
+cargo test -- --include-ignored              # also plays, runs Whisper and asks the real Claude Code
 cargo test -p echo-core --test paths -- --ignored    # the programs from tools.sh, in a folder with Russian letters
 ECHO_SCREENS=out cargo test -p echo --test screens   # saves every screen as a picture
 dist/Echo.app/Contents/MacOS/echo --check-sound      # does the sound of the system arrive? records nothing for good
@@ -63,13 +79,22 @@ dist/Echo.app/Contents/MacOS/echo --check-sound      # does the sound of the sys
 - **The library format has not changed.** Both apps can open the same folder. Unknown fields survive an edit, files are replaced atomically, and a damaged file is skipped, never overwritten.
 - **Programs instead of linked libraries** for ffmpeg and whisper.cpp. A crash in a decoder or a model does not take a recording down.
 - **Both sides of a call are separate tracks.** "Me" and "Others" are known without a model. Words that reach the microphone through the speakers are removed from "Me".
-- **Tracks are plain WAV while recording,** with a header that is brought up to date every two seconds. After a crash the call is found and finished at the next start.
+- **Tracks are plain WAV while recording,** with a header that is brought up to date every two seconds. After a crash the call is found and finished at the next start. A lock in its folder shows that a call is still being recorded or worked on, also to a second Echo.
 - **Silence is cut out generously.** Whisper invents text for silence, but cutting close to the words changed "Мне важно" into "Не важно". See `transcribe.rs`.
+- **Text comes twice.** During a call whisper-live gives every phrase about a second after it was said. When the call is over, whisper-cli makes the exact transcript from the recording, and nobody has to wait for it.
+- **whisper-live instead of whisper-server.** It ends with Echo, opens no port, and tells speech from silence itself. Its two models run in two processes, so the text never waits for the search for speech.
+- **Subscriptions through their own programs.** Echo starts the official program as it is, only without tools, and never touches its sign-in. One process carries the whole conversation, so nothing has to start before a hint.
+- **Hints use the best model with little effort.** Its first word comes after two thirds of a second, so there is little to gain from a smaller one.
+- **A model gets no hands.** A transcript holds the words of other people, so nothing they say may turn into an action.
+- **Documents go in whole up to 200 KB.** Longer ones are searched, and only the passages that fit the question are sent. A second Echo without a window reads them (`--read-document`), because a broken PDF can end the program that opens it.
+- **The window does not have to be seen.** During a call the browser covers Echo, and then nothing is drawn. Everything that a call needs happens in `EchoApp::work`, not in the screens.
+- **Echo is visible to everybody.** The small window during a call can be seen when the screen is shared. That is on purpose.
 
 ## Not there yet
 
 - Video of a call. Only its sound is recorded.
-- Summaries, projects with documents and connections to AI services.
 - Backup and restore, the log viewer, onboarding and updates from the Electron app.
 - Linux: the app should build, but it records only the microphone.
-- Recording a call on Windows. The code is there and passes its tests, but nobody has recorded a real call with it yet.
+- A real call on Windows. The code is there and passes its tests, but nobody has recorded one with it yet.
+- ChatGPT and Gemini with a subscription are tested against programs that speak like the real ones, not yet with an account. Antigravity keeps the conversations in its own history, and there is no way to tell it not to.
+- The small window cannot appear above a program that fills the whole screen of a Mac.

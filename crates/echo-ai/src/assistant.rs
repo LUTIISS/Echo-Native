@@ -1,0 +1,252 @@
+//! Answers questions about a conversation, one at a time, on a thread of its own.
+//!
+//! The model is told about the call in pieces: every question brings what has been said since the last one. So the
+//! model never reads anything twice, and a question at the end of a long call is answered as fast as the first.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
+
+use anyhow::Result;
+use echo_core::transcribe::{Cancel, Cancelled};
+
+use crate::chat::{self, Chat, Connection, Effort, Problem};
+use crate::prompts::CONDENSE;
+
+/// The number says which question it is about. No two questions share one, not even when they were asked of different
+/// assistants.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// There is no connection. Said right at the beginning, before anybody asks something.
+    Closed(Problem),
+    /// A long recording is read in parts first: this one, of so many.
+    Reading(u64, usize, usize),
+    /// The next piece of an answer.
+    Text(u64, String),
+    Done(u64),
+    Failed(u64, Problem),
+}
+
+/// What the assistant is there for.
+pub struct Role {
+    pub connection: Connection,
+    pub instructions: &'static str,
+    /// Puts together what is known before the first question: documents, or the transcript of a finished recording.
+    /// Runs on the thread of the assistant, so it may take its time.
+    pub background: Box<dyn FnOnce() -> String + Send>,
+    pub effort: Effort,
+}
+
+pub struct Assistant {
+    questions: Sender<Question>,
+    events: Receiver<Event>,
+    current: Cancel,
+}
+
+struct Question {
+    id: u64,
+    news: String,
+    task: String,
+    cancel: Cancel,
+}
+
+impl Assistant {
+    /// Opens the conversation at once, so that the first answer does not have to wait for it. `wake` is called
+    /// whenever there is an event.
+    pub fn new(role: Role, wake: impl Fn() + Send + 'static) -> Self {
+        let (questions, inbox) = mpsc::channel();
+        let (outbox, events) = mpsc::channel();
+        std::thread::spawn(move || {
+            let send = |event| {
+                let _ = outbox.send(event);
+                wake();
+            };
+            let Role { connection, instructions, background, effort } = role;
+            let talk =
+                Talk { connection, instructions, effort, background: background(), chat: None, told: String::new() };
+            talk.run(&inbox, &send);
+        });
+        Self { questions, events, current: Cancel::default() }
+    }
+
+    /// Asks something and returns the number of the question. `news` is what has happened since the last one. An
+    /// answer that is still under way is stopped: only the newest question matters.
+    pub fn ask(&mut self, news: String, task: String) -> u64 {
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        self.stop();
+        let id = ASKED.fetch_add(1, Ordering::Relaxed);
+        let _ = self.questions.send(Question { id, news, task, cancel: self.current.clone() });
+        id
+    }
+
+    pub fn stop(&mut self) {
+        self.current.cancel();
+        self.current = Cancel::default();
+    }
+
+    pub fn event(&self) -> Option<Event> {
+        self.events.try_recv().ok()
+    }
+}
+
+impl Drop for Assistant {
+    fn drop(&mut self) {
+        self.current.cancel();
+    }
+}
+
+struct Talk {
+    connection: Connection,
+    instructions: &'static str,
+    effort: Effort,
+    background: String,
+    chat: Option<Open>,
+    /// Everything the questions have brought. If the conversation breaks off, a new one gets it all again.
+    told: String,
+}
+
+struct Open {
+    chat: Box<dyn Chat>,
+    /// How much of `told` the model has heard. `None` if it does not even know the background yet.
+    heard: Option<usize>,
+    /// Bytes in the conversation so far.
+    length: usize,
+}
+
+impl Talk {
+    fn run(mut self, inbox: &Receiver<Question>, send: &dyn Fn(Event)) {
+        match self.open() {
+            Ok(open) => self.chat = Some(open),
+            Err(error) => {
+                // The first question will try again.
+                log::warn!("no conversation with {:?}: {error:#}", self.connection.service);
+                send(Event::Closed(Problem::of(&error)));
+            }
+        }
+        for question in inbox {
+            let id = question.id;
+            self.told.push_str(&question.news);
+            match self.answer(&question, send) {
+                Ok(()) => send(Event::Done(id)),
+                Err(error) if error.is::<Cancelled>() => {}
+                Err(error) => {
+                    log::error!("{:?} did not answer: {error:#}", self.connection.service);
+                    self.chat = None;
+                    send(Event::Failed(id, Problem::of(&error)));
+                }
+            }
+        }
+    }
+
+    fn open(&self) -> Result<Open> {
+        let chat = chat::open(&self.connection, self.instructions, self.effort)?;
+        Ok(Open { chat, heard: None, length: 0 })
+    }
+
+    fn answer(&mut self, question: &Question, send: &dyn Fn(Event)) -> Result<()> {
+        if question.cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        self.condense(question, send)?;
+        let room = self.connection.room();
+        let started = Instant::now();
+        let mut first = None;
+        for attempt in 0.. {
+            if question.cancel.is_cancelled() {
+                return Err(Cancelled.into());
+            }
+            let mut open = match self.chat.take() {
+                Some(open) if open.length + self.told.len() - open.heard.unwrap_or(0) < room => open,
+                // None yet, or it has become too long to remember.
+                _ => self.open()?,
+            };
+            let news = match open.heard {
+                Some(heard) => self.told[heard..].to_owned(),
+                None => {
+                    // Not up to the brim, or the next question would have to begin anew again.
+                    let left = (room * 2 / 3).saturating_sub(self.background.len());
+                    format!("{}\n\n{}", self.background, end_of(&self.told, left))
+                }
+            };
+            let message = format!("{}\n\n{}", news.trim(), question.task);
+            open.length += message.len();
+            open.heard = Some(self.told.len());
+            let result = open.chat.ask(&message, &question.cancel, &mut |text| {
+                first.get_or_insert_with(|| started.elapsed());
+                open.length += text.len();
+                send(Event::Text(question.id, text.to_owned()));
+            });
+            match result {
+                // The program was closed while nobody looked, for example when the computer slept.
+                Err(error) if Problem::of(&error) == Problem::Ended && first.is_none() && attempt == 0 => {}
+                Err(error) => {
+                    self.chat = error.is::<Cancelled>().then_some(open);
+                    return Err(error);
+                }
+                Ok(()) => {
+                    log::info!("answered after {first:?}, finished after {:?}", started.elapsed());
+                    self.chat = Some(open);
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A background that is too long for the model is replaced by the model's own notes about it.
+    fn condense(&mut self, question: &Question, send: &dyn Fn(Event)) -> Result<()> {
+        let room = self.connection.room();
+        if self.background.len() <= room {
+            return Ok(());
+        }
+        let parts = split(&self.background, room * 2 / 3);
+        let mut notes = String::new();
+        for (index, part) in parts.iter().enumerate() {
+            send(Event::Reading(question.id, index + 1, parts.len()));
+            let mut reader = chat::open(&self.connection, CONDENSE, self.effort)?;
+            reader.ask(part, &question.cancel, &mut |text| notes.push_str(text))?;
+            notes.push('\n');
+        }
+        // Notes of notes would lose too much, so a recording of many hours keeps the notes about its end.
+        self.background = end_of(&notes, room * 2 / 3).to_owned();
+        Ok(())
+    }
+}
+
+/// The last `limit` bytes, from the beginning of a line.
+fn end_of(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let start = text.ceil_char_boundary(text.len() - limit);
+    text[start..].find('\n').map_or("", |line| &text[start + line + 1..])
+}
+
+/// Cuts a text into parts of at most `size` bytes, between lines where that is possible.
+fn split(text: &str, size: usize) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while rest.len() > size {
+        let limit = rest.floor_char_boundary(size);
+        let cut = rest[..limit].rfind('\n').map_or(limit, |line| line + 1);
+        let (part, after) = rest.split_at(cut);
+        parts.push(part);
+        rest = after;
+    }
+    parts.push(rest);
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_texts_are_cut_between_lines() {
+        let text = "первая\nвторая\nтретья\n";
+        assert_eq!(split(text, 30), ["первая\nвторая\n", "третья\n"]);
+        assert_eq!(split("одно длинное слово", 9).concat(), "одно длинное слово", "nothing is lost");
+        assert_eq!(end_of(text, 14), "третья\n");
+        assert_eq!(end_of(text, 1000), text);
+    }
+}

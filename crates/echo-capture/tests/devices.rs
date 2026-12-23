@@ -8,7 +8,7 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use echo_capture::{CallSource, Config, Heard, Microphone, Recorder, Side};
+use echo_capture::{CallSource, Config, Denied, Heard, Microphone, Recorder, Side};
 
 const RATE: u32 = 48_000;
 /// Two seconds of this tone, then one second of silence, over and over.
@@ -111,6 +111,17 @@ fn record(source: CallSource) {
         assert!(line.split('.').filter(|part| !part.is_empty()).count() <= 4, "{file}");
     }
     assert!(heard.lock().unwrap().iter().all(|samples| *samples > 0), "the live text hears both sides");
+}
+
+/// Runs before the microphone is allowed.
+#[test]
+#[ignore = "only for a build machine"]
+fn a_forbidden_microphone_is_told_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { dir: dir.path().to_owned(), call: None, microphone: Microphone::Default, listener: None };
+    let error = Recorder::start(config).err().expect("nobody has allowed it");
+    println!("{error:#}");
+    assert!(error.is::<Denied>());
 }
 
 #[test]

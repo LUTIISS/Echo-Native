@@ -114,7 +114,8 @@ fn checksum(path: &Path) -> Result<String> {
     Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-#[cfg(test)]
+/// The addresses of files are written like this on a Mac and on Linux only.
+#[cfg(all(test, unix))]
 mod tests {
     use std::time::{Duration, Instant};
 
@@ -140,7 +141,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn a_download_goes_on_where_it_stopped() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.bin");
@@ -154,7 +154,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn a_wrong_file_is_never_used() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.bin");

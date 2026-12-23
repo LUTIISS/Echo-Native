@@ -1,21 +1,27 @@
 //! A recorded call on its way from raw tracks to a library entry.
 //!
 //! The recorder leaves `mic.wav`, `system.wav` and `recording.json` in a folder of their own. Until the tracks are
-//! packed, the note stays there, so a call interrupted by a crash can be found and finished at the next start.
+//! packed, the note stays there, so a call interrupted by a crash can be found and finished at the next start. Whoever
+//! works on a call holds a lock in its folder, so that nobody else takes a running call for an interrupted one.
 
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::library::Library;
-use crate::model::{Entry, EntryKind, new_id};
-use crate::tools::{Tools, command};
+use crate::model::{Entry, EntryKind, Note, Segment, new_id, now_iso};
+use crate::text;
+use crate::tools::{Tools, add_input, command};
 use crate::transcribe::{Cancel, run_to_end};
 
 pub const MIC: &str = "mic";
 pub const SYSTEM: &str = "system";
 const NOTE: &str = "recording.json";
+const LOCK: &str = ".lock";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,37 +33,105 @@ pub struct Recording {
     pub created_at: String,
     /// The app the call was recorded from. `None` is the whole system.
     pub app: Option<String>,
+    /// The project the call belongs to.
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    /// What was written down while the call went on. It is there at once, until the exact transcript takes its place.
+    #[serde(default)]
+    pub segments: Vec<Segment>,
+    /// The hints that were given during the call.
+    #[serde(default)]
+    pub notes: Vec<Note>,
+    /// How long the call was, in seconds. Known when it is over.
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(skip)]
+    pub claim: Claim,
+}
+
+/// Holds a recording for one copy of Echo, until the last clone is gone. A crash gives it back as well.
+#[derive(Clone, Debug, Default)]
+pub struct Claim(#[expect(dead_code, reason = "keeps the lock")] Option<Arc<File>>);
+
+/// Two recordings are the same, whoever works on them.
+impl PartialEq for Claim {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Claim {
+    /// `None` when somebody else holds it.
+    pub fn take(dir: &Path) -> Option<Self> {
+        let file = File::options().create(true).truncate(false).write(true).open(dir.join(LOCK));
+        match file.map(|file| (file.try_lock(), file)) {
+            Ok((Ok(()), file)) => Some(Self(Some(Arc::new(file)))),
+            Ok((Err(TryLockError::WouldBlock), _)) => None,
+            Ok((Err(TryLockError::Error(error)), _)) | Err(error) => {
+                // Some network drives have no locks. There, a track that is still growing gives a running call away.
+                log::warn!("cannot lock {}: {error}", dir.display());
+                (!is_growing(dir)).then(Self::default)
+            }
+        }
+    }
+}
+
+/// The recorder writes at least every two seconds.
+fn is_growing(dir: &Path) -> bool {
+    [MIC, SYSTEM].iter().any(|name| {
+        let changed = std::fs::metadata(dir.join(format!("{name}.wav"))).and_then(|file| file.modified());
+        changed.is_ok_and(|changed| changed.elapsed().is_ok_and(|ago| ago < Duration::from_secs(10)))
+    })
 }
 
 impl Recording {
+    /// A call that begins now. From here on it belongs to this copy of Echo.
+    pub fn new(dir: PathBuf, name: impl Into<String>) -> Self {
+        Self {
+            claim: Claim::take(&dir).unwrap_or_default(),
+            dir,
+            name: name.into(),
+            created_at: now_iso(),
+            app: None,
+            folder_id: None,
+            segments: Vec::new(),
+            notes: Vec::new(),
+            duration: None,
+        }
+    }
+
     pub fn save_note(&self) -> Result<()> {
         crate::library::write_atomic(&self.dir.join(NOTE), &serde_json::to_vec_pretty(self)?)
     }
 
-    /// A track as recorded, or as packed afterwards.
     pub fn track(&self, name: &str) -> Option<PathBuf> {
-        ["wav", "m4a"].iter().map(|ext| self.dir.join(format!("{name}.{ext}"))).find(|path| path.is_file())
+        track(&self.dir, name)
     }
 
     pub fn mix_path(&self) -> PathBuf {
         self.dir.join(format!("{}.m4a", self.name))
     }
 
-    /// Calls that were recorded but never packed, for example because the computer lost power.
+    /// Calls that were recorded but never packed, for example because the computer lost power. Those that somebody is
+    /// still recording or working on are left out.
     pub fn unfinished(library: &Library) -> Vec<Self> {
         let Ok(dirs) = std::fs::read_dir(library.recordings_dir()) else { return Vec::new() };
         dirs.flatten()
             .filter_map(|dir| {
                 let note = std::fs::read(dir.path().join(NOTE)).ok()?;
                 let recording: Self = serde_json::from_slice(&note).ok()?;
-                Some(Self { dir: dir.path(), ..recording })
+                let recording = Self { dir: dir.path(), ..recording };
+                recording.track(MIC).or_else(|| recording.track(SYSTEM))?;
+                let claim = Claim::take(&recording.dir)?;
+                Some(Self { claim, ..recording })
             })
-            .filter(|recording| recording.track(MIC).or_else(|| recording.track(SYSTEM)).is_some())
             .collect()
     }
 
-    /// The library entry of this call, still without a transcript.
+    /// The library entry of this call, with the text that was written down on the way.
     pub fn entry(&self) -> Entry {
+        let all = text::plain(&self.segments, None);
+        let has_text = !self.segments.is_empty();
         Entry {
             id: new_id(),
             file_name: format!("{}.m4a", self.name),
@@ -65,14 +139,16 @@ impl Recording {
             source_file_path: Some(self.mix_path().to_string_lossy().into_owned()),
             created_at: self.created_at.clone(),
             detected_language: None,
-            audio_duration: None,
+            audio_duration: self.duration,
             transcription_duration: None,
-            word_count: None,
-            character_count: None,
-            segments: Vec::new(),
-            folder_id: None,
+            word_count: has_text.then(|| text::count_words(&all)),
+            character_count: has_text.then(|| text::count_characters(&all)),
+            segments: self.segments.clone(),
+            folder_id: self.folder_id.clone(),
             tag_ids: Vec::new(),
             kind: Some(EntryKind::Meeting),
+            summary: None,
+            notes: self.notes.clone(),
             extra: serde_json::Map::new(),
         }
     }
@@ -84,7 +160,7 @@ impl Recording {
         let mut run = command(ffmpeg);
         run.args(["-v", "error", "-nostdin", "-y"]);
         for track in &tracks {
-            run.arg("-i").arg(track);
+            add_input(&mut run, track);
         }
         if tracks.len() > 1 {
             let mix = "amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95";
@@ -105,19 +181,30 @@ impl Recording {
             let packed = self.dir.join(format!("{name}.m4a"));
             let partial = self.dir.join(format!("{name}.part.m4a"));
             let mut run = command(ffmpeg);
-            run.args(["-v", "error", "-nostdin", "-y", "-i"]).arg(&raw);
+            run.args(["-v", "error", "-nostdin", "-y"]);
+            add_input(&mut run, &raw);
             run.args(["-c:a", "aac", "-b:a", "96k"]).arg(&partial);
             run_to_end(run, cancel, |_| {}).context("cannot compress a track")?;
             std::fs::rename(&partial, &packed)?;
             std::fs::remove_file(&raw)?;
         }
-        remove_note(&self.dir)
+        // Without its note the call is finished, whether the lock can be removed or not.
+        remove_file(&self.dir.join(NOTE))?;
+        remove_file(&self.dir.join(LOCK)).or_else(|error| {
+            log::info!("the lock stays in {}: {error}", self.dir.display());
+            Ok(())
+        })
     }
 }
 
-fn remove_note(dir: &Path) -> Result<()> {
-    match std::fs::remove_file(dir.join(NOTE)) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+/// A track as recorded, or as packed afterwards.
+pub(crate) fn track(dir: &Path, name: &str) -> Option<PathBuf> {
+    ["wav", "m4a"].iter().map(|extension| dir.join(format!("{name}.{extension}"))).find(|path| path.is_file())
+}
+
+fn remove_file(file: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(file) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
 }

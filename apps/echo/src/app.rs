@@ -3,31 +3,42 @@
 //! Screens only draw and collect [`Action`]s. The actions are applied after the frame, in one place, so that no
 //! screen has to change data while another part of it is being drawn.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use echo_capture::{CallSource, Config, Microphone, Recorder};
+use echo_capture::{CallSource, Config, Denied, Microphone, Recorder};
+use echo_core::documents;
 use echo_core::download::{Download, LARGE_TURBO};
 use echo_core::library::new_recording_dir;
-use echo_core::model::{SUPPORTED_EXTENSIONS, new_id, now_iso};
+use echo_core::live;
+use echo_core::model::{Folder, SUPPORTED_EXTENSIONS, new_id};
 use echo_core::queue::{Event, Job, Queue, Source};
 use echo_core::settings::Settings;
 use echo_core::text::{self, SpeakerNames};
 use echo_core::tools::{Tools, models_dir};
 use echo_core::transcribe::{Cancel, Options};
-use echo_core::{Entry, Library, Metadata, Recording, Segment};
-use egui::{Rect, Sense, Ui, ViewportCommand, pos2, vec2};
+use echo_core::{Entry, Library, Metadata, Note, Recording, Segment, Summary};
+use egui::{Context, Rect, Sense, Ui, Vec2, ViewportCommand, pos2, vec2};
 
+use crate::ai::{self, Ai, Purpose};
+use crate::hotkey::Hotkey;
 use crate::i18n::{Language, Strings, fill};
+use crate::project_window::ProjectWindow;
 use crate::record::{Live, Sources};
+use crate::rows::Rows;
 use crate::settings_window::Section;
 use crate::sidebar::Sidebar;
 use crate::store::{News, Store};
+use crate::study::{Finished, Material, Study, Tab};
+use crate::talk::{self, Talk};
 use crate::theme::colors;
 use crate::transcript::Transcript;
-use crate::{drop_zone, processing, record, settings_window, sidebar, transcript, watchdog, widgets};
+use crate::{
+    call_screen, drop_zone, processing, project_window, record, settings_window, sidebar, transcript, watchdog, widgets,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum View {
@@ -48,6 +59,8 @@ pub struct Session {
     pub language: Option<String>,
     pub live: Vec<Segment>,
     pub cancel: Cancel,
+    /// The entry that is already in the library while its text is still being made.
+    pub entry: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,10 +80,19 @@ pub enum Access {
 }
 
 /// A call, from the click on "start" until its files are closed.
+#[expect(clippy::large_enum_variant, reason = "there is only ever one")]
 pub enum Call {
     Starting(Receiver<anyhow::Result<(Recording, Recorder)>>),
     Running(Recording, Recorder),
-    Stopping(Recording, Receiver<anyhow::Result<()>>),
+    /// Comes back with the last words. An error means that a track was not closed properly.
+    Stopping(Receiver<(Recording, anyhow::Result<()>)>),
+}
+
+/// Where a window was, and how big.
+pub struct Before {
+    pub size: Vec2,
+    pub position: Option<egui::Pos2>,
+    pub maximized: bool,
 }
 
 pub enum Dialog {
@@ -93,15 +115,47 @@ pub enum Action {
     Transcribe(String),
     Rename(String, String),
     Move(Vec<String>, Option<String>),
-    ToggleTag { entry: String, tag: String },
-    CreateTag { entry: String, name: String },
-    CreateFolder { parent: Option<String>, name: String },
+    ToggleTag {
+        entry: String,
+        tag: String,
+    },
+    CreateTag {
+        entry: String,
+        name: String,
+    },
+    CreateFolder {
+        parent: Option<String>,
+        name: String,
+    },
     RenameFolder(String, String),
     Copy(String),
     ExportText(String),
     Reveal(PathBuf),
+    ExportSummary(String),
     StartRecording,
     StopRecording,
+    /// A small window above the others, for the time of a call.
+    SetMini(bool),
+    /// Asks for a hint.
+    Help(talk::Kind),
+    /// What should I say now? Asked while another program is in front.
+    HelpFromElsewhere,
+    StopHint,
+    /// Plays the open recording from this second.
+    Play(f64),
+    Summarize(String),
+    SaveSummary(String, Summary),
+    AskAbout(String, String),
+    DeleteNote(String, Note),
+    /// Finds out whether the chosen model can be used. A new key is saved first.
+    CheckAi(Option<String>),
+    SignIn,
+    OpenWebsite(&'static str),
+    OpenProject(String),
+    AddDocuments {
+        folder: bool,
+    },
+    SaveProject,
     OpenPrivacySettings,
     OpenSettings(Option<Section>),
     SaveSettings,
@@ -131,6 +185,20 @@ pub struct EchoApp {
     pub call: Option<Call>,
     /// Levels and time of the running call, refreshed every frame.
     pub live: Option<Live>,
+    /// The text and the hints of the running call, if they are wanted.
+    pub talk: Option<Talk>,
+    pub live_rows: Rows,
+    /// The window as it was before it became small.
+    pub mini: Option<Before>,
+    /// The window shall become small as soon as it has left the full screen.
+    wants_mini: bool,
+    /// Asks for a hint from any other program. Only during a call that has hints.
+    pub hotkey: Option<Hotkey>,
+    pub ai: Ai,
+    /// What models are doing for finished recordings, by entry.
+    pub studies: HashMap<String, Study>,
+    pub tab: Tab,
+    pub project_window: Option<ProjectWindow>,
     pub sources: Sources,
     pub sidebar: Sidebar,
     pub transcript: Transcript,
@@ -139,13 +207,19 @@ pub struct EchoApp {
     pub library_size: Option<u64>,
     counting: Option<Receiver<u64>>,
     dialog: Option<Dialog>,
-    /// A message at the bottom of the window, with the time it appeared.
-    notice: Option<(String, f64)>,
+    /// A message at the bottom of the window, with the time since when it can be seen.
+    notice: Option<(String, Option<f64>)>,
     pub user: String,
     /// The date for "today" and "yesterday". Fixed in tests.
     pub today: Option<jiff::civil::Date>,
     pub actions: Vec<Action>,
     may_quit: bool,
+    had_focus: bool,
+    /// Another program has the key for hints. There is no point in asking again.
+    is_hotkey_taken: bool,
+    /// Only in the real app. Tests leave the screen alone.
+    #[cfg(target_os = "macos")]
+    pub menu: Option<crate::menu::Menu>,
 }
 
 impl EchoApp {
@@ -181,6 +255,15 @@ impl EchoApp {
             queue: Queue::new(move || repaint.request_repaint()),
             call: None,
             live: None,
+            talk: None,
+            live_rows: Rows::default(),
+            mini: None,
+            wants_mini: false,
+            hotkey: None,
+            ai: Ai::default(),
+            studies: HashMap::new(),
+            tab: Tab::default(),
+            project_window: None,
             sources: Sources::default(),
             sidebar: Sidebar::default(),
             transcript: Transcript::default(),
@@ -193,6 +276,10 @@ impl EchoApp {
             today: None,
             actions: Vec::new(),
             may_quit: false,
+            had_focus: true,
+            is_hotkey_taken: false,
+            #[cfg(target_os = "macos")]
+            menu: None,
             settings,
             settings_path,
             library,
@@ -231,14 +318,44 @@ impl EchoApp {
 
     // One frame
 
+    /// Everything that has to go on while the window cannot be seen. During a call it usually cannot: the browser is in
+    /// front of it, and then nothing is drawn at all.
+    pub fn work(&mut self, ctx: &Context) {
+        let _busy = watchdog::busy("working");
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &mut self.menu {
+            menu.follow(ctx, self.language);
+        }
+        self.receive_news(ctx);
+        self.receive_events();
+        self.follow_download(ctx);
+        self.follow_call(ctx);
+        self.follow_models(ctx);
+        self.guard_close(ctx);
+        self.apply_actions(ctx);
+    }
+
+    fn apply_actions(&mut self, ctx: &Context) {
+        for action in std::mem::take(&mut self.actions) {
+            self.apply(action, ctx);
+        }
+        if !self.actions.is_empty() {
+            // One thing has led to another.
+            ctx.request_repaint();
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui) {
         let _busy = watchdog::busy("drawing");
-        self.receive_news(ui);
-        self.receive_events();
-        self.follow_download(ui);
-        self.follow_call(ui);
         let palette = colors(ui);
         let area = ui.max_rect();
+        if self.mini.is_some() && self.live.is_some() {
+            in_rect(ui, area, "mini", |ui| call_screen::mini(self, ui));
+            self.show_dialog(ui);
+            self.show_notice(ui, area);
+            self.apply_actions(ui.ctx());
+            return;
+        }
         let width = self.sidebar.animated_width(ui.ctx());
         let (left, right) = area.split_left_right_at_x(area.left() + width);
 
@@ -253,14 +370,12 @@ impl EchoApp {
         if self.settings_section.is_some() {
             settings_window::show(self, ui);
         }
+        project_window::show(self, ui);
         self.show_dialog(ui);
         self.show_notice(ui, content);
         self.accept_dropped_files(ui);
         self.shortcuts(ui);
-        self.guard_close(ui);
-        for action in std::mem::take(&mut self.actions) {
-            self.apply(action, ui);
-        }
+        self.apply_actions(ui.ctx());
     }
 
     fn content(&mut self, ui: &mut Ui) {
@@ -294,14 +409,16 @@ impl EchoApp {
         }
     }
 
-    pub fn notify(&mut self, ui: &Ui, message: impl Into<String>) {
-        self.notice = Some((message.into(), ui.input(|i| i.time)));
+    pub fn notify(&mut self, ctx: &Context, message: impl Into<String>) {
+        self.notice = Some((message.into(), None));
+        ctx.request_repaint();
     }
 
     fn show_notice(&mut self, ui: &Ui, content: Rect) {
         const SECONDS: f64 = 6.0;
-        let Some((message, since)) = &self.notice else { return };
-        let age = ui.input(|i| i.time) - since;
+        let Some((message, since)) = &mut self.notice else { return };
+        let now = ui.input(|input| input.time);
+        let age = now - *since.get_or_insert(now);
         if age > SECONDS {
             self.notice = None;
             return;
@@ -335,7 +452,12 @@ impl EchoApp {
             Dialog::DeleteEntries(ids) => {
                 let n = ids.len().to_string();
                 let values = [("n", n.as_str())];
-                (fill(&t.delete_n_transcriptions, &values), fill(&t.delete_confirm_batch, &values), &t.cancel, &t.delete)
+                (
+                    fill(&t.delete_n_transcriptions, &values),
+                    fill(&t.delete_confirm_batch, &values),
+                    &t.cancel,
+                    &t.delete,
+                )
             }
             Dialog::DeleteFolder(id) => {
                 let name = self.meta.folder(id).map_or("", |folder| folder.name.as_str());
@@ -366,8 +488,13 @@ impl EchoApp {
         match dialog {
             Dialog::DeleteEntries(ids) => {
                 if ids.iter().any(|id| self.transcript.is_showing(id)) {
-                    self.apply(Action::Show(View::Drop), ui);
+                    self.apply(Action::Show(View::Drop), ui.ctx());
                 }
+                // Nobody needs the text or the summary any more.
+                let sessions = self.sessions.iter().filter(|s| s.entry.as_ref().is_some_and(|id| ids.contains(id)));
+                let sessions: Vec<String> = sessions.map(|session| session.id.clone()).collect();
+                sessions.iter().for_each(|id| self.cancel_session(id));
+                self.studies.retain(|id, _| !ids.contains(id));
                 self.sidebar.selected.clear();
                 self.store.change(move |library| ids.iter().try_for_each(|id| library.delete(id)));
             }
@@ -390,17 +517,20 @@ impl EchoApp {
     }
 
     /// Closing the window must not silently end a call or lose half an hour of transcription.
-    fn guard_close(&mut self, ui: &Ui) {
+    fn guard_close(&mut self, ctx: &Context) {
         let busy = self.call.is_some() || self.sessions.iter().any(|s| !matches!(s.status, Status::Failed(_)));
-        if busy && !self.may_quit && ui.input(|input| input.viewport().close_requested()) {
-            ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
+        if busy && !self.may_quit && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            // The question has to be seen, also when the window was closed from the taskbar.
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
             self.dialog = Some(Dialog::Quit);
         }
     }
 
     // Actions
 
-    fn apply(&mut self, action: Action, ui: &Ui) {
+    fn apply(&mut self, action: Action, ctx: &Context) {
         let _busy = watchdog::busy("an action");
         match action {
             Action::Show(view) => {
@@ -413,14 +543,14 @@ impl EchoApp {
             Action::Ask(dialog) => self.dialog = Some(dialog),
             Action::PickFiles => {
                 let picked = rfd::FileDialog::new().add_filter("Media", &SUPPORTED_EXTENSIONS).pick_files();
-                self.add_files(ui, picked.unwrap_or_default());
+                self.add_files(ctx, picked.unwrap_or_default());
             }
             Action::DownloadModel => {
-                let ctx = ui.ctx().clone();
+                let ctx = ctx.clone();
                 self.download = Some(Download::start(&LARGE_TURBO, &models_dir(), move || ctx.request_repaint()));
             }
             Action::CancelDownload => self.download = None,
-            Action::AddFiles(files) => self.add_files(ui, files),
+            Action::AddFiles(files) => self.add_files(ctx, files),
             Action::Retry(id) => {
                 if let Some(index) = self.sessions.iter().position(|session| session.id == id) {
                     let session = self.sessions.remove(index);
@@ -431,7 +561,7 @@ impl EchoApp {
             Action::Transcribe(id) => {
                 if let Some(entry) = self.entry(&id).cloned() {
                     let id = self.enqueue(entry.file_name.clone(), Source::Entry(Box::new(Entry::clone(&entry))));
-                    self.apply(Action::Show(View::Session(id)), ui);
+                    self.apply(Action::Show(View::Session(id)), ctx);
                 }
             }
             Action::Rename(id, name) => self.store.change(move |library| library.rename(&id, &name).map(drop)),
@@ -457,24 +587,90 @@ impl EchoApp {
             Action::RenameFolder(id, name) => self.store.change(move |library| library.rename_folder(&id, &name)),
             Action::Copy(id) => {
                 if let Some(entry) = self.entry(&id) {
-                    ui.ctx().copy_text(text::plain(&entry.segments, Some(self.speaker_names())));
+                    ctx.copy_text(text::plain(&entry.segments, Some(self.speaker_names())));
                 }
             }
-            Action::ExportText(id) => self.export(ui, &id),
+            Action::ExportText(id) => self.export(ctx, &id),
+            Action::ExportSummary(id) => self.export_summary(ctx, &id),
             Action::Reveal(path) => reveal(&path),
-            Action::StartRecording => self.start_call(),
-            Action::StopRecording => self.stop_call(),
-            Action::OpenPrivacySettings => open_privacy_settings(ui),
+            Action::StartRecording => self.start_call(ctx),
+            Action::StopRecording => {
+                self.set_mini(ctx, false);
+                self.hotkey = None;
+                self.stop_call();
+            }
+            Action::SetMini(on) => self.set_mini(ctx, on),
+            Action::Help(kind) => self.ask_in_call(kind),
+            Action::HelpFromElsewhere => {
+                if !ctx.input(|input| input.viewport().focused.unwrap_or(true)) {
+                    // The answer has to be seen, and the big window would cover the call.
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    self.set_mini(ctx, true);
+                }
+                self.ask_in_call(talk::Kind::Now);
+            }
+            Action::StopHint => self.talk.iter_mut().for_each(Talk::stop),
+            Action::Play(seconds) => transcript::play(self, seconds),
+            Action::Summarize(id) => self.summarize(ctx, &id),
+            Action::SaveSummary(id, summary) => self.save_summary(&id, summary),
+            Action::AskAbout(id, question) => self.ask_about(ctx, &id, question),
+            Action::DeleteNote(id, note) => {
+                self.change_entry(&id, |entry| entry.delete_note(&note));
+                self.store.change(move |library| library.delete_note(&id, &note).map(drop));
+            }
+            Action::CheckAi(key) => self.ai.check(ctx, &self.settings, key),
+            Action::SignIn => {
+                let result = ai::service(&self.settings).map_or(Ok(()), ai::sign_in);
+                self.report(ctx, result);
+            }
+            Action::OpenWebsite(address) => ctx.open_url(egui::OpenUrl::new_tab(address)),
+            Action::OpenProject(id) => {
+                if let Some(folder) = self.meta.folder(&id).cloned() {
+                    self.project_window = Some(ProjectWindow::open(folder, &self.library, ctx));
+                }
+            }
+            Action::AddDocuments { folder } => {
+                let dialog = rfd::FileDialog::new();
+                let picked = if folder {
+                    dialog.pick_folders()
+                } else {
+                    dialog.add_filter("Documents", &documents::EXTENSIONS).pick_files()
+                };
+                if let (Some(window), Some(paths)) = (&mut self.project_window, picked) {
+                    window.add(paths, &self.library, ctx);
+                }
+            }
+            Action::SaveProject => {
+                if let Some(ProjectWindow { folder, .. }) = self.project_window.take() {
+                    let (id, about, documents) = (folder.id.clone(), folder.about.trim().to_owned(), folder.documents);
+                    if let Some(known) = self.meta.folders.iter_mut().find(|known| known.id == id) {
+                        (known.about, known.documents) = (about.clone(), documents.clone());
+                    }
+                    self.store.change(move |library| library.set_project(&id, about, documents));
+                }
+            }
+            Action::OpenPrivacySettings => open_privacy_settings(ctx),
             Action::OpenSettings(section) => {
                 if section == Some(Section::Storage) {
-                    self.count_library(ui);
+                    self.count_library(ctx);
+                }
+                if section == Some(Section::Ai) {
+                    // It may have changed since the last look, for example by signing out in a terminal.
+                    self.ai.look_again(ctx, &self.settings);
+                }
+                if section.is_some() {
+                    // There is no room for them in the small window.
+                    self.set_mini(ctx, false);
                 }
                 self.settings_section = section;
             }
-            Action::SaveSettings => self.save_settings(),
+            Action::SaveSettings => {
+                self.save_settings();
+                self.follow_settings(ctx);
+            }
             Action::SetDark(dark) => {
                 self.settings.dark = Some(dark);
-                ui.ctx().set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+                ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
                 self.save_settings();
             }
             Action::ChooseLibrary => {
@@ -483,23 +679,23 @@ impl EchoApp {
                     self.settings.library_dir = Some(dir.clone());
                     self.save_settings();
                     self.library = Library::at(dir);
-                    self.apply(Action::OpenLibrary, ui);
-                    self.count_library(ui);
+                    self.apply(Action::OpenLibrary, ctx);
+                    self.count_library(ctx);
                 }
             }
             Action::OpenLibrary => {
-                self.store = open_store(ui.ctx(), &self.library);
+                self.store = open_store(ctx, &self.library);
                 self.access = Access::Opening(None);
                 (self.entries, self.meta) = (Vec::new(), Metadata::default());
-                self.apply(Action::Show(View::Drop), ui);
+                self.apply(Action::Show(View::Drop), ctx);
             }
         }
     }
 
-    fn report<T>(&mut self, ui: &Ui, result: anyhow::Result<T>) {
+    fn report<T>(&mut self, ctx: &Context, result: anyhow::Result<T>) {
         if let Err(error) = result {
             log::error!("{error:#}");
-            self.notify(ui, format!("{error:#}"));
+            self.notify(ctx, format!("{error:#}"));
         }
     }
 
@@ -511,13 +707,13 @@ impl EchoApp {
         }
     }
 
-    fn receive_news(&mut self, ui: &Ui) {
+    fn receive_news(&mut self, ctx: &Context) {
         if self.access == Access::Opening(None) {
-            self.access = Access::Opening(Some(ui.input(|input| input.time)));
+            self.access = Access::Opening(Some(ctx.input(|input| input.time)));
         }
         while let Some(news) = self.store.news() {
             match news {
-                News::Contents { entries, meta } => {
+                News::Contents { entries, meta, .. } => {
                     (self.entries, self.meta, self.access) = (entries, meta, Access::Open);
                 }
                 News::Unfinished(calls) => {
@@ -526,7 +722,7 @@ impl EchoApp {
                     }
                 }
                 News::Closed(message) => self.access = Access::Closed(message),
-                News::Failed(message) => self.notify(ui, message),
+                News::Failed(message) => self.notify(ctx, message),
             }
         }
         if let Some(size) = self.counting.as_ref().and_then(|counting| counting.try_recv().ok()) {
@@ -534,9 +730,9 @@ impl EchoApp {
         }
     }
 
-    fn count_library(&mut self, ui: &Ui) {
+    fn count_library(&mut self, ctx: &Context) {
         let (sender, receiver) = mpsc::channel();
-        let (library, ctx) = (self.library.clone(), ui.ctx().clone());
+        let (library, ctx) = (self.library.clone(), ctx.clone());
         std::thread::spawn(move || {
             let _ = sender.send(library.size());
             ctx.request_repaint();
@@ -544,7 +740,7 @@ impl EchoApp {
         self.counting = Some(receiver);
     }
 
-    fn export(&mut self, ui: &Ui, id: &str) {
+    fn export(&mut self, ctx: &Context, id: &str) {
         let Some(entry) = self.entry(id) else { return };
         let names = Some(self.speaker_names());
         let dialog = rfd::FileDialog::new()
@@ -556,24 +752,24 @@ impl EchoApp {
         let content =
             if is_srt { text::srt(&entry.segments, names) } else { text::timestamped(&entry.segments, names) };
         let result = std::fs::write(&path, content).map_err(anyhow::Error::from);
-        self.report(ui, result);
+        self.report(ctx, result);
     }
 
-    fn follow_download(&mut self, ui: &Ui) {
+    fn follow_download(&mut self, ctx: &Context) {
         let Some(download) = &self.download else { return };
         match download.finished() {
-            None => ui.ctx().request_repaint_after(Duration::from_millis(250)),
+            None => ctx.request_repaint_after(Duration::from_millis(250)),
             Some(result) => {
                 self.download = None;
                 self.tools = Tools::find();
-                self.report(ui, result);
+                self.report(ctx, result);
             }
         }
     }
 
     // Transcription
 
-    fn add_files(&mut self, ui: &Ui, files: Vec<PathBuf>) {
+    fn add_files(&mut self, ctx: &Context, files: Vec<PathBuf>) {
         let (good, bad): (Vec<_>, Vec<_>) = files.into_iter().partition(|path| {
             let extension = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
             path.is_file() && SUPPORTED_EXTENSIONS.contains(&extension.as_str())
@@ -584,13 +780,13 @@ impl EchoApp {
             ([], _) => {}
             ([one], true) => {
                 let name = one.file_name().unwrap_or_default().to_string_lossy();
-                self.notify(ui, fill(&t.unsupported_format, &[("name", &name)]));
+                self.notify(ctx, fill(&t.unsupported_format, &[("name", &name)]));
             }
             (_, true) => {
                 let formats = SUPPORTED_EXTENSIONS.join(", ");
-                self.notify(ui, fill(&t.files_not_supported, &[("n", &n), ("formats", &formats)]));
+                self.notify(ctx, fill(&t.files_not_supported, &[("n", &n), ("formats", &formats)]));
             }
-            (_, false) => self.notify(ui, fill(&t.files_skipped, &[("n", &n)])),
+            (_, false) => self.notify(ctx, fill(&t.files_skipped, &[("n", &n)])),
         }
         let mut first = None;
         for path in good {
@@ -599,7 +795,7 @@ impl EchoApp {
             first.get_or_insert(id);
         }
         if let Some(id) = first {
-            self.apply(Action::Show(View::Session(id)), ui);
+            self.apply(Action::Show(View::Session(id)), ctx);
         }
     }
 
@@ -645,6 +841,7 @@ impl EchoApp {
             language: None,
             live: Vec::new(),
             cancel,
+            entry: None,
         });
         id
     }
@@ -673,9 +870,6 @@ impl EchoApp {
             self.entries.insert(0, Arc::new(Entry::clone(entry)));
             self.store.reload();
         }
-        if let Event::Saved(_) = event {
-            return;
-        }
         let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) else {
             // Cancelled a moment ago. A call still has an entry of its own by now.
             self.store.reload();
@@ -696,6 +890,11 @@ impl EchoApp {
             }
             Event::Done(entry) => {
                 self.sessions.retain(|session| session.id != id);
+                // From now on questions are about the exact text.
+                self.studies.get_mut(&entry.id).into_iter().for_each(Study::forget);
+                if entry.is_meeting() {
+                    self.sum_up_by_itself(&entry);
+                }
                 if is_shown {
                     self.view = View::Entry(entry.id);
                 }
@@ -704,13 +903,24 @@ impl EchoApp {
                 self.sessions.retain(|session| session.id != id);
                 self.store.reload();
             }
-            Event::Saved(_) => {}
+            Event::Saved(entry) => {
+                session.entry = Some(entry.id.clone());
+                if entry.segments.is_empty() {
+                    return;
+                }
+                // The text was written down during the call. Nobody has to wait for the exact one.
+                let has_summary = self.sum_up_by_itself(&entry) || entry.summary.is_some();
+                if is_shown {
+                    self.view = View::Entry(entry.id);
+                    self.tab = if has_summary { Tab::Summary } else { Tab::Text };
+                }
+            }
         }
     }
 
     // Recording
 
-    fn start_call(&mut self) {
+    fn start_call(&mut self, ctx: &Context) {
         if self.call.is_some() {
             return;
         }
@@ -723,14 +933,19 @@ impl EchoApp {
             Some("") => Microphone::Off,
             Some(name) => Microphone::Named(name.to_owned()),
         };
+        let folder_id = self.settings.call_folder.clone().filter(|id| self.meta.folder(id).is_some());
+        self.live_rows = Rows::default();
+        self.talk = self.begin_talk(ctx, folder_id.as_deref());
+        let listener = self.talk.as_ref().and_then(Talk::listener);
         let (sender, receiver) = mpsc::channel();
         let library = self.library.clone();
         // Opening a headset takes a second, and answering the system's questions much longer.
         std::thread::spawn(move || {
             let start = || {
-                let recording = Recording { dir: new_recording_dir(&library, &name)?, name, created_at: now_iso(), app };
+                let dir = new_recording_dir(&library, &name)?;
+                let recording = Recording { app, folder_id, ..Recording::new(dir, name) };
                 recording.save_note()?;
-                let config = Config { dir: recording.dir.clone(), call: Some(source), microphone, listener: None };
+                let config = Config { dir: recording.dir.clone(), call: Some(source), microphone, listener };
                 match Recorder::start(config) {
                     Ok(recorder) => Ok((recording, recorder)),
                     Err(error) => {
@@ -740,28 +955,119 @@ impl EchoApp {
                     }
                 }
             };
-            sender.send(start())
+            let _ = sender.send(start());
         });
         self.call = Some(Call::Starting(receiver));
         self.view = View::Record;
         self.transcript = Transcript::default();
     }
 
+    /// Prepares the text and the hints of a call. `None` if only the sound is wanted.
+    fn begin_talk(&self, ctx: &Context, folder: Option<&str>) -> Option<Talk> {
+        if !self.settings.live_text || self.tools.live.is_none() || self.tools.model.is_none() {
+            return None;
+        }
+        let same_folder = |entry: &&Arc<Entry>| folder.is_some() && entry.folder_id.as_deref() == folder;
+        let earlier = |entry: &Arc<Entry>| {
+            let day = entry.created_at.get(..10).unwrap_or_default();
+            let summary = entry.summary.as_ref()?.text.clone();
+            Some(talk::Earlier { name: format!("{}, {day}", entry.base_name()), summary })
+        };
+        let setup = talk::Setup {
+            options: live::Options { language: self.settings.language.clone(), use_gpu: self.settings.use_gpu },
+            connection: ai::connection(&self.settings, Purpose::Hints),
+            library: self.library.clone(),
+            project: self.project_of(folder),
+            earlier: self.entries.iter().filter(same_folder).filter_map(earlier).take(5).collect(),
+        };
+        Some(Talk::start(&self.tools, setup, waker(ctx)))
+    }
+
+    /// The project a folder belongs to: the folder itself, or the nearest one around it.
+    fn project_of(&self, folder: Option<&str>) -> Option<Folder> {
+        let mut folder = self.meta.folder(folder?)?;
+        // A damaged file could make a folder its own ancestor.
+        for _ in 0..self.meta.folders.len() {
+            if folder.is_project() {
+                return Some(folder.clone());
+            }
+            folder = self.meta.folder(folder.parent_id.as_deref()?)?;
+        }
+        None
+    }
+
     fn stop_call(&mut self) {
         match self.call.take() {
             Some(Call::Running(recording, recorder)) => {
+                /// The last words are still being written down.
+                const PATIENCE: Duration = Duration::from_secs(8);
                 self.live = None;
+                let talk = self.talk.take();
                 let (sender, receiver) = mpsc::channel();
-                std::thread::spawn(move || sender.send(recorder.stop().map(drop)));
-                self.call = Some(Call::Stopping(recording, receiver));
+                std::thread::spawn(move || drop(sender.send(finish_call(recording, recorder, talk, PATIENCE))));
+                self.call = Some(Call::Stopping(receiver));
             }
             other => self.call = other,
         }
     }
 
+    /// A small window in the corner, above all others, or the usual one.
+    fn set_mini(&mut self, ctx: &Context, on: bool) {
+        const MINI: Vec2 = vec2(400.0, 620.0);
+        let send = |command| ctx.send_viewport_cmd(command);
+        self.wants_mini = false;
+        if on && self.mini.is_none() {
+            let window = ctx.input(|input| input.viewport().clone());
+            if window.fullscreen == Some(true) {
+                // The system takes a moment for it and would forget everything else that it is told now.
+                send(ViewportCommand::Fullscreen(false));
+                self.wants_mini = true;
+                return;
+            }
+            let maximized = window.maximized == Some(true);
+            if maximized {
+                send(ViewportCommand::Maximized(false));
+            }
+            let size = if maximized { SIZE } else { ctx.content_rect().size() };
+            self.mini = Some(Before { size, position: window.outer_rect.map(|window| window.min), maximized });
+            send(ViewportCommand::MinInnerSize(vec2(330.0, 420.0)));
+            send(ViewportCommand::InnerSize(MINI));
+            if let Some(window) = window.outer_rect {
+                // In the corner of the big window, so it stays on the same screen.
+                send(ViewportCommand::OuterPosition(pos2((window.right() - MINI.x).max(window.left()), window.top())));
+            }
+            send(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        } else if !on && let Some(before) = self.mini.take() {
+            send(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            send(ViewportCommand::InnerSize(before.size));
+            send(ViewportCommand::MinInnerSize(MIN_SIZE));
+            if let Some(position) = before.position {
+                send(ViewportCommand::OuterPosition(position));
+            }
+            if before.maximized {
+                send(ViewportCommand::Maximized(true));
+            }
+        }
+    }
+
+    /// Whether the key for hints works now. Tests never take it away from other programs, and show it nevertheless.
+    pub fn shows_hotkey(&self) -> bool {
+        self.hotkey.is_some() || self.sources.frozen
+    }
+
+    fn ask_in_call(&mut self, kind: talk::Kind) {
+        let now = self.live.as_ref().map(|live| live.elapsed).unwrap_or_default();
+        if let Some(talk) = &mut self.talk {
+            talk.ask(kind, now);
+        }
+    }
+
     /// Moves a call along as its devices open and its files close.
-    fn follow_call(&mut self, ui: &Ui) {
+    fn follow_call(&mut self, ctx: &Context) {
         const SOON: Duration = Duration::from_millis(50);
+        if self.wants_mini && ctx.input(|input| input.viewport().fullscreen != Some(true)) {
+            self.set_mini(ctx, self.call.is_some());
+        }
         let next = match self.call.take() {
             None => return,
             Some(Call::Starting(receiver)) => match receiver.try_recv() {
@@ -771,21 +1077,29 @@ impl EchoApp {
                 }
                 Err(TryRecvError::Empty) => Some(Call::Starting(receiver)),
                 failed => {
+                    self.sources.is_denied = matches!(&failed, Ok(Err(error)) if error.is::<Denied>());
                     let error = match failed {
                         Ok(Err(error)) => format!("{error:#}"),
                         _ => "the recording thread ended".into(),
                     };
                     log::error!("the recording did not start: {error}");
                     self.sources.error = Some(error);
+                    self.talk = None;
                     None
                 }
             },
-            Some(Call::Stopping(recording, receiver)) => match receiver.try_recv() {
-                Err(TryRecvError::Empty) => Some(Call::Stopping(recording, receiver)),
-                result => {
-                    if !matches!(result, Ok(Ok(()))) {
-                        log::error!("a track was not closed properly: {result:?}");
-                        self.notify(ui, self.t().recording_lost.clone());
+            Some(Call::Stopping(receiver)) => match receiver.try_recv() {
+                Err(TryRecvError::Empty) => Some(Call::Stopping(receiver)),
+                Err(TryRecvError::Disconnected) => {
+                    // The next start finds the recording and finishes it.
+                    log::error!("the thread that stops the recording ended");
+                    self.notify(ctx, self.t().recording_lost.clone());
+                    None
+                }
+                Ok((recording, result)) => {
+                    if let Err(error) = result {
+                        log::error!("a track was not closed properly: {error:#}");
+                        self.notify(ctx, self.t().recording_lost.clone());
                     }
                     // Even then whatever is on disk is worth saving.
                     let id = self.enqueue(recording.name.clone(), Source::Call(recording));
@@ -796,20 +1110,199 @@ impl EchoApp {
                 }
             },
             Some(Call::Running(recording, recorder)) => {
-                self.live.get_or_insert_default().update(&recorder);
+                let live = self.live.get_or_insert_default();
+                live.update(&recorder);
+                if let Some(talk) = &mut self.talk {
+                    let is_visible = ctx.input(|input| input.viewport().visible().unwrap_or(true));
+                    let is_watched = is_visible && self.mini.is_none() && self.view == View::Record;
+                    talk.update(live.elapsed, self.settings.ai.auto_hints, is_watched);
+                    if !talk.is_connected() {
+                        self.hotkey = None;
+                    } else if self.hotkey.is_none() && !self.is_hotkey_taken {
+                        self.hotkey = Hotkey::register();
+                        self.is_hotkey_taken = self.hotkey.is_none();
+                    }
+                }
+                if self.hotkey.as_ref().is_some_and(Hotkey::was_pressed) {
+                    self.act(Action::HelpFromElsewhere);
+                }
                 Some(Call::Running(recording, recorder))
             }
         };
         self.call = next;
         if self.call.is_some() {
-            ui.ctx().request_repaint_after(SOON);
+            ctx.request_repaint_after(SOON);
         }
     }
 }
 
+// Language models
+
+impl EchoApp {
+    fn follow_models(&mut self, ctx: &Context) {
+        let was_ready = matches!(self.ai.state, ai::State::Ready(_));
+        self.ai.update();
+        let is_ready = matches!(self.ai.state, ai::State::Ready(_));
+        if is_ready && !was_ready {
+            self.follow_settings(ctx);
+        }
+        // Somebody comes back from signing in or from starting a program.
+        let has_focus = ctx.input(|input| input.viewport().focused.unwrap_or(true));
+        let is_broken = matches!(self.ai.state, ai::State::Broken(_));
+        if has_focus && !self.had_focus && is_broken && self.settings_section == Some(Section::Ai) {
+            self.act(Action::CheckAi(None));
+        }
+        self.had_focus = has_focus;
+
+        let finished: Vec<(String, Finished)> = self
+            .studies
+            .iter_mut()
+            .flat_map(|(id, study)| study.update().into_iter().map(|done| (id.clone(), done)))
+            .collect();
+        for (id, done) in finished {
+            match done {
+                Finished::Summary(summary) => self.save_summary(&id, summary),
+                Finished::Note(note) => {
+                    self.change_entry(&id, |entry| entry.notes.push(note.clone()));
+                    self.store.change(move |library| library.add_note(&id, note).map(drop));
+                }
+            }
+        }
+        // A conversation costs memory, and nobody asks about a recording that is not open.
+        let shown = match &self.view {
+            View::Entry(id) => Some(id),
+            _ => None,
+        };
+        self.studies.retain(|id, study| study.is_needed() || Some(id) == shown);
+    }
+
+    /// A running call goes along with the settings: another service, another model, or none at all.
+    fn follow_settings(&mut self, ctx: &Context) {
+        let Some(talk) = &mut self.talk else { return };
+        let wanted = ai::connection(&self.settings, Purpose::Hints);
+        // It may also be the same one that did not work before.
+        let is_repaired = !talk.is_connected() && matches!(self.ai.state, ai::State::Ready(_));
+        if talk.connection() != wanted.as_ref() || (wanted.is_some() && is_repaired) {
+            talk.connect(wanted, waker(ctx));
+        }
+    }
+
+    /// Shows a change at once. The store makes it on disk and then reads everything again.
+    fn change_entry(&mut self, id: &str, change: impl FnOnce(&mut Entry)) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            change(Arc::make_mut(entry));
+        }
+    }
+
+    fn save_summary(&mut self, id: &str, summary: Summary) {
+        self.change_entry(id, |entry| entry.summary = Some(summary.clone()));
+        let id = id.to_owned();
+        self.store.change(move |library| library.set_summary(&id, summary).map(drop));
+    }
+
+    /// Returns whether there will be a summary.
+    fn sum_up_by_itself(&mut self, entry: &Entry) -> bool {
+        let wanted = self.settings.ai.auto_summary && ai::service(&self.settings).is_some();
+        let sums_up = wanted && entry.summary.is_none() && !entry.segments.is_empty();
+        if sums_up {
+            self.act(Action::Summarize(entry.id.clone()));
+        }
+        sums_up
+    }
+
+    fn material(&self, id: &str) -> Option<Material> {
+        let entry = self.entry(id)?.clone();
+        let project = self.project_of(entry.folder_id.as_deref());
+        Some(Material { entry, library: self.library.clone(), project })
+    }
+
+    fn summarize(&mut self, ctx: &Context, id: &str) {
+        let connection = ai::connection(&self.settings, Purpose::Summary);
+        let (Some(material), Some(connection)) = (self.material(id), connection) else { return };
+        let author = ai::author(&self.settings, Purpose::Summary, &self.ai.state);
+        let study = self.studies.entry(id.to_owned()).or_default();
+        if study.summary.as_ref().is_none_or(|answer| answer.problem.is_some()) {
+            study.summarize(material, connection, author, waker(ctx));
+        }
+    }
+
+    fn ask_about(&mut self, ctx: &Context, id: &str, question: String) {
+        let connection = ai::connection(&self.settings, Purpose::Hints);
+        let (Some(material), Some(connection)) = (self.material(id), connection) else { return };
+        let study = self.studies.entry(id.to_owned()).or_default();
+        if study.asked.as_ref().is_some_and(|answer| answer.problem.is_some()) {
+            // Something may have been repaired since then.
+            study.forget();
+        }
+        study.ask(question, material, connection, waker(ctx));
+    }
+
+    fn export_summary(&mut self, ctx: &Context, id: &str) {
+        let Some(entry) = self.entry(id) else { return };
+        let Some(summary) = &entry.summary else { return };
+        let dialog = rfd::FileDialog::new()
+            .set_file_name(format!("{}_summary.md", entry.base_name()))
+            .add_filter("Markdown", &["md"]);
+        let Some(path) = dialog.save_file() else { return };
+        let result = std::fs::write(&path, &summary.text).map_err(anyhow::Error::from);
+        self.report(ctx, result);
+    }
+}
+
+/// How large the window is at first.
+pub const SIZE: Vec2 = vec2(1300.0, 750.0);
+/// The smallest size at which every screen fits.
+pub const MIN_SIZE: Vec2 = vec2(1031.0, 650.0);
+
+/// Closes the files of a call and keeps what was said and answered. `patience` is for the last words.
+fn finish_call(
+    mut recording: Recording,
+    recorder: Recorder,
+    talk: Option<Talk>,
+    patience: Duration,
+) -> (Recording, anyhow::Result<()>) {
+    recording.duration = Some(recorder.elapsed().as_secs_f64());
+    let result = recorder.stop().map(drop);
+    if let Some(talk) = talk {
+        (recording.segments, recording.notes) = talk.finish(patience);
+    }
+    // If the computer loses power now, the text will still be there.
+    if let Err(error) = recording.save_note() {
+        log::warn!("cannot keep the text of the call: {error:#}");
+    }
+    (recording, result)
+}
+
+/// Draws the window again when something has arrived on another thread.
+fn waker(ctx: &Context) -> impl Fn() + Send + Sync + Clone + 'static {
+    let ctx = ctx.clone();
+    move || ctx.request_repaint()
+}
+
 impl eframe::App for EchoApp {
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.work(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
+    }
+
+    /// The last moment, whatever has ended Echo: its window, the Dock, or a computer that is being shut down.
+    fn on_exit(&mut self) {
+        const PATIENCE: Duration = Duration::from_secs(1);
+        for session in &self.sessions {
+            session.cancel.cancel();
+        }
+        if let Some(Call::Running(recording, recorder)) = self.call.take() {
+            // The next start finds the call and finishes it.
+            let _ = finish_call(recording, recorder, self.talk.take(), PATIENCE);
+        }
+        // On Windows a program that Echo has started would otherwise go on for hours, with nobody to see it.
+        let start = Instant::now();
+        while self.queue.is_busy() && start.elapsed() < PATIENCE {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Echo keeps its own settings. egui's memory would bring back half-open menus.
@@ -872,11 +1365,11 @@ fn reveal(path: &std::path::Path) {
     }
 }
 
-fn open_privacy_settings(ui: &Ui) {
+fn open_privacy_settings(ctx: &Context) {
     let page = if cfg!(target_os = "macos") {
         "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
     } else {
         "ms-settings:privacy-microphone"
     };
-    ui.ctx().open_url(egui::OpenUrl::same_tab(page));
+    ctx.open_url(egui::OpenUrl::same_tab(page));
 }

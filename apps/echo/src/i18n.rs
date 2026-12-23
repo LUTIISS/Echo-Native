@@ -128,7 +128,7 @@ strings! {
     drop_title, drop_subtitle, files_not_supported, files_skipped, unsupported_format,
     waiting_in_queue, preparing, queued_status, transcribing, queued_hint, transcribing_hint, remaining,
     duration, processed_in, speed, words, characters,
-    media_not_available, audio_error, copy, copied, export_txt, mute, unmute, try_again, choose_another_file,
+    media_not_available, audio_error, copy, copied, export_txt, mute, unmute, try_again, failed_hint, choose_another_file,
     settings_title, general_section, storage_section, system_section, about_section,
     interface_language, transcription_language, transcripts_and_media, reveal_in_file_manager, change, storage_used,
     acceleration_mode, acceleration_gpu, acceleration_cpu, third_party_software, version,
@@ -139,12 +139,25 @@ strings! {
     // Recording calls: new in the native app.
     record_call, record_title, record_hint, call_sound, whole_system, playing_now, microphone, microphone_default,
     do_not_record, start_recording, stop_recording, recording, ask_consent, speaker_me, speaker_others, call_name,
-    call_silent, microphone_silent, open_system_settings, recording_failed, recording_lost, allow_in_dialog,
+    call_silent, microphone_silent, microphone_denied, track_lost, open_system_settings, recording_failed, recording_lost, allow_in_dialog,
     no_transcript_yet, no_transcript_hint, transcribe, nothing_heard, tools_missing, whisper_model, model, found, not_found,
     opening_library, opening_hint, library_closed, show_log, log_file,
     download_model, download_hint, downloading_model, checking_model,
     speech_detection, show_in_finder, hide_sidebar, show_sidebar, open_library, light_mode, dark_mode, settings,
     expand, collapse, wider_video, narrower_video, back10, forward10, play, pause, position, volume, auto_detect, close, clear_search, user,
+    // Language models: new in the native app.
+    ai_section, ai_service, ai_none, ai_subscription, ai_by_key, ai_local, ai_own_server,
+    ai_key, ai_key_saved, ai_address, ai_checking, ai_connected, ai_sign_in, ai_install, ai_get_key, ai_check_again,
+    ai_not_installed, ai_signed_out, ai_no_key, ai_wrong_key, ai_no_address, ai_no_model, ai_unreachable,
+    ai_start_program, ai_ended, ai_empty, ai_hints_model, ai_summary_model, ai_auto_hints, ai_auto_summary, ai_choose_model,
+    ai_find_model, ai_privacy, ai_privacy_local, save, live_text, project, no_project, live_loading, live_listening,
+    live_behind, live_failed, hints, hint_now, hints_empty, hints_manual, hints_no_ai, connect_ai, auto_hints,
+    auto_hints_hint, what_to_say, ask_in_call, earlier, send, copy_hint, stop, on_top, not_on_top,
+    tab_text, tab_summary, tab_questions, summary_title, summary_hint, make_summary, writing_summary, reading_part,
+    write_again, ask_about_recording, questions_title, questions_hint, suggest_tasks, suggest_open, suggest_letter,
+    hint_at, refining_text, export, project_menu, project_about, project_about_hint, documents, documents_hint,
+    add_files, add_folder, remove_document, reading_documents, documents_read, documents_unread, done,
+    menu_hide, menu_hide_others, menu_show_all, menu_quit, menu_window, menu_minimize,
 }
 
 /// Spoken languages offered for transcription, by Whisper's codes.
@@ -177,7 +190,10 @@ mod tests {
     #[test]
     fn numbers_choose_the_right_form() {
         let folders = |n: &str| fill("{n} {plural:папка|папки|папок}", &[("n", n)]);
-        assert_eq!([folders("1"), folders("3"), folders("11"), folders("25")], ["1 папка", "3 папки", "11 папок", "25 папок"]);
+        assert_eq!(
+            [folders("1"), folders("3"), folders("11"), folders("25")],
+            ["1 папка", "3 папки", "11 папок", "25 папок"]
+        );
         assert_eq!(fill("{n} {plural:file|files}", &[("n", "1")]), "1 file");
         // A name may contain braces of its own.
         assert_eq!(fill("\"{name}\" {x}", &[("name", "a{b}")]), "\"a{b}\" {x}");

@@ -1,0 +1,227 @@
+//! The connection to a language model as the interface sees it: what is chosen, and whether it works.
+
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
+
+use echo_ai::chat::{self, Connection, Model, Problem};
+use echo_ai::{Kind, Service, secret};
+use echo_core::settings::{Settings, data_dir};
+
+use crate::i18n::{Strings, fill};
+
+/// Questions need a quick model, and a summary a thorough one. By default it is the same.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Hints,
+    Summary,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum State {
+    #[default]
+    Unknown,
+    Checking,
+    Ready(Vec<Model>),
+    Broken(Problem),
+}
+
+#[derive(Default)]
+pub struct Ai {
+    pub state: State,
+    checking: Option<Receiver<Result<Vec<Model>, Problem>>>,
+    /// Typed, but not saved yet.
+    pub key: String,
+}
+
+impl Ai {
+    /// Checks a connection once more. What is known about it stays on the screen until there is news.
+    pub fn look_again(&mut self, ctx: &egui::Context, settings: &Settings) {
+        if self.state == State::Checking {
+            return;
+        }
+        let known = std::mem::take(&mut self.state);
+        self.check(ctx, settings, None);
+        if self.checking.is_some() && matches!(known, State::Ready(_)) {
+            self.state = known;
+        }
+    }
+
+    /// Finds out in the background whether the chosen service can be used. A new key is saved first.
+    pub fn check(&mut self, ctx: &egui::Context, settings: &Settings, key: Option<String>) {
+        let Some(connection) = connection(settings, Purpose::Hints) else {
+            *self = Self::default();
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let saved = key.map_or(Ok(()), |key| secret::save(connection.service, key.trim()));
+            let result = saved.and_then(|()| chat::models(&connection));
+            let _ = sender.send(result.map_err(|error| {
+                log::warn!("{:?} cannot be used: {error:#}", connection.service);
+                Problem::of(&error)
+            }));
+            ctx.request_repaint();
+        });
+        (self.state, self.checking) = (State::Checking, Some(receiver));
+    }
+
+    pub fn update(&mut self) {
+        if let Some(result) = self.checking.as_ref().and_then(|checking| checking.try_recv().ok()) {
+            self.checking = None;
+            self.state = match result {
+                Ok(models) => State::Ready(models),
+                Err(problem) => State::Broken(problem),
+            };
+        }
+    }
+}
+
+/// The name under which a service is kept in the settings.
+pub fn id(service: Service) -> String {
+    serde_json::to_value(service).ok().and_then(|id| id.as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+pub fn service(settings: &Settings) -> Option<Service> {
+    let id = settings.ai.service.as_deref()?;
+    Service::ALL.into_iter().find(|service| self::id(*service) == id)
+}
+
+pub fn connection(settings: &Settings, purpose: Purpose) -> Option<Connection> {
+    let service = service(settings)?;
+    let models = settings.ai.models.get(&id(service)).cloned().unwrap_or_default();
+    let model = match purpose {
+        Purpose::Hints => models.hints,
+        Purpose::Summary => models.summary.or(models.hints),
+    };
+    let address = settings.ai.address.clone().filter(|_| service.kind() == Kind::Custom);
+    Some(Connection { address, ..Connection::new(service, model) })
+}
+
+/// Who has written something, for people: "Claude Opus".
+pub fn author(settings: &Settings, purpose: Purpose, state: &State) -> String {
+    let Some(connection) = connection(settings, purpose) else { return String::new() };
+    let service = connection.service.name();
+    let model = connection.model.or(connection.service.default_model().map(str::to_owned)).unwrap_or_default();
+    let name = match state {
+        State::Ready(models) => models.iter().find(|known| known.id == model).map(|known| known.name.clone()),
+        _ => None,
+    };
+    let name = name.unwrap_or(model);
+    if name.to_lowercase().starts_with(&service.to_lowercase()) { name } else { format!("{service} {name}") }
+}
+
+/// How a service is called in a list, and what is needed for it.
+pub fn label(service: Service, t: &Strings) -> (String, String) {
+    let note = match service.kind() {
+        Kind::Subscription => t.ai_subscription.clone(),
+        Kind::Key => t.ai_by_key.clone(),
+        Kind::Local => t.ai_local.clone(),
+        Kind::Custom => String::new(),
+    };
+    let name = if service == Service::Custom { t.ai_own_server.clone() } else { service.name().to_owned() };
+    (name, note)
+}
+
+/// Says what is wrong in the language of the user.
+pub fn explain(problem: &Problem, service: Option<Service>, t: &Strings) -> String {
+    let name = service.map_or("", Service::name);
+    let program = service.and_then(Service::program).map_or(name, |(name, _)| name);
+    match problem {
+        Problem::NotInstalled => fill(&t.ai_not_installed, &[("program", program)]),
+        Problem::SignedOut => fill(&t.ai_signed_out, &[("program", program)]),
+        Problem::NoKey => t.ai_no_key.clone(),
+        Problem::WrongKey(error) => fill(&t.ai_wrong_key, &[("error", error)]),
+        Problem::NoAddress => t.ai_no_address.clone(),
+        Problem::NoModel => t.ai_no_model.clone(),
+        Problem::Unreachable(_) if service.is_some_and(|service| service.kind() == Kind::Local) => {
+            fill(&t.ai_start_program, &[("name", name)])
+        }
+        Problem::Unreachable(error) => fill(&t.ai_unreachable, &[("name", name), ("error", error)]),
+        Problem::Ended => fill(&t.ai_ended, &[("program", program)]),
+        Problem::Empty => t.ai_empty.clone(),
+        Problem::Said(text) => text.clone(),
+    }
+}
+
+/// Opens a terminal in which the official program signs in. It asks its questions there, and Echo never sees an
+/// account or a password.
+pub fn sign_in(service: Service) -> anyhow::Result<()> {
+    let Some((program, arguments)) = service.sign_in() else { return Ok(()) };
+    let dir = data_dir().join("ai");
+    std::fs::create_dir_all(&dir)?;
+    open_terminal(&dir, &program, arguments)
+}
+
+#[cfg(target_os = "macos")]
+fn open_terminal(dir: &Path, program: &Path, arguments: &str) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = dir.join("sign-in.command");
+    let program = program.to_string_lossy().replace('\'', r"'\''");
+    // A login shell, because a program that came with npm looks for node.
+    std::fs::write(&file, format!("#!/bin/zsh -il\ncd \"${{0:h}}\"\nclear\n'{program}' {arguments}\n"))?;
+    std::fs::set_permissions(&file, PermissionsExt::from_mode(0o700))?;
+    std::process::Command::new("open").arg(file).spawn()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_terminal(dir: &Path, program: &Path, arguments: &str) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NEW_CONSOLE: u32 = 0x10;
+    // The window stays open, to show how it went.
+    prompt("/k", program, arguments).current_dir(dir).creation_flags(CREATE_NEW_CONSOLE).spawn()?;
+    Ok(())
+}
+
+/// The outermost quotes are for `cmd`, which takes them away. The inner ones keep a path with spaces together.
+#[cfg(windows)]
+fn prompt(mode: &str, program: &Path, arguments: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt as _;
+    let mut run = std::process::Command::new("cmd");
+    run.raw_arg(format!("{mode} \"\"{}\" {arguments}\"", program.display()));
+    run
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn open_terminal(dir: &Path, program: &Path, arguments: &str) -> anyhow::Result<()> {
+    let mut run = std::process::Command::new("x-terminal-emulator");
+    run.arg("-e").arg(program).args(arguments.split_whitespace()).current_dir(dir).spawn()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use echo_core::settings::Models;
+
+    use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn a_program_in_any_folder_can_be_started_in_a_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Имя & Co");
+        std::fs::create_dir(&folder).unwrap();
+        let program = folder.join("claude.cmd");
+        std::fs::write(&program, "@echo %1 and %2\r\n").unwrap();
+        let output = prompt("/c", &program, "auth login").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "auth and login");
+    }
+
+    #[test]
+    fn every_service_is_found_again_by_its_name_in_the_settings() {
+        for service in Service::ALL {
+            let mut settings = Settings::default();
+            settings.ai.service = Some(id(service));
+            assert_eq!(super::service(&settings), Some(service));
+        }
+        let mut settings = Settings::default();
+        assert_eq!(connection(&settings, Purpose::Hints), None, "nothing is sent anywhere by default");
+        settings.ai.service = Some("open-router".into());
+        settings.ai.models.insert("open-router".into(), Models { hints: Some("fast".into()), summary: None });
+        let model = |settings: &Settings, purpose| connection(settings, purpose).unwrap().model;
+        assert_eq!(model(&settings, Purpose::Summary).as_deref(), Some("fast"));
+        settings.ai.service = Some("claude".into());
+        assert_eq!(model(&settings, Purpose::Hints), None, "another service has its own models");
+    }
+}

@@ -1,20 +1,29 @@
 //! The transcript library: a folder with one JSON file per entry and readable text copies next to them.
 //!
 //! The layout is the one the Electron app uses, so both can open the same folder:
-//! `.echo/<id>.json`, `.echo/_metadata.json`, `.echo/media/`, `<name>_transcript.txt` (inside the entry's folder).
+//! `.echo/<id>.json`, `.echo/_metadata.json`, `.echo/media/`, `<name>_transcript.txt` (inside the entry's folder). New
+//! here is `<name>_summary.md` next to the transcript.
 
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context as _, Result, bail};
 
-use crate::model::{Entry, Folder, Metadata, Tag, new_id, now_iso};
+use crate::model::{Entry, Folder, Metadata, Note, Summary, Tag, new_id, now_iso};
 use crate::text;
 
 #[derive(Clone, Debug)]
 pub struct Library {
     root: PathBuf,
+}
+
+/// A transcript, a summary and a new name may arrive for one entry at the same moment, from different threads. Each
+/// change reads the file, changes it and writes it back, so they have to take turns, or one would undo the other.
+fn take_turns() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Library {
@@ -47,6 +56,11 @@ impl Library {
 
     pub fn media_dir(&self) -> PathBuf {
         self.echo_dir().join("media")
+    }
+
+    /// The text of a project's documents, so that they are not read again every time.
+    pub(crate) fn project_path(&self, folder: &str) -> PathBuf {
+        self.echo_dir().join("projects").join(format!("{folder}.json"))
     }
 
     /// Calls recorded by Echo live in plain sight, one folder per call.
@@ -86,67 +100,107 @@ impl Library {
         read_json(&self.entry_path(id))
     }
 
-    /// Stores a new entry and its text copy.
+    /// Also `true` for a damaged entry, which must not be written over.
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.entry_path(id).exists()
+    }
+
+    /// The entry of the call that was recorded into this folder.
+    pub fn entry_of(&self, recording: &Path) -> Option<Entry> {
+        self.entries().into_iter().find(|entry| self.recording_dir(entry).as_deref() == Some(recording))
+    }
+
+    /// Stores a new entry and its readable copies.
     pub fn add(&self, entry: &Entry) -> Result<()> {
         write_json(&self.entry_path(&entry.id), entry)?;
-        self.write_text(entry)
+        self.write_copies(entry)
     }
 
     /// Applies a change to the entry as it is on disk now, so a stale copy in memory cannot undo newer edits.
     fn update(&self, id: &str, change: impl FnOnce(&mut Entry)) -> Result<Entry> {
+        let _turn = take_turns();
         let mut entry = self.entry(id)?;
         change(&mut entry);
         write_json(&self.entry_path(id), &entry)?;
         Ok(entry)
     }
 
-    /// Like `update`, for changes that also move the text copy.
-    fn update_with_text(&self, id: &str, change: impl FnOnce(&mut Entry)) -> Result<Entry> {
+    /// Like `update`, for changes that also move the readable copies.
+    fn update_with_copies(&self, id: &str, change: impl FnOnce(&mut Entry)) -> Result<Entry> {
         let meta = self.metadata();
-        let before = self.text_path(&self.entry(id)?, &meta);
-        let shared = self.is_text_shared(id, &before, &meta);
+        let before = self.copies(&self.entry(id)?, &meta);
+        let shared = self.are_copies_shared(id, &before, &meta);
         let entry = self.update(id, change)?;
         if shared {
-            self.write_text(&entry)?;
+            self.write_copies(&entry)?;
         } else {
-            move_file(&before, &self.text_path(&entry, &meta));
+            for (before, after) in before.iter().zip(&self.copies(&entry, &meta)) {
+                move_file(before, after);
+            }
         }
         Ok(entry)
     }
 
-    /// Two entries with one name in one folder share a text copy, so neither may take it away from the other.
-    fn is_text_shared(&self, id: &str, path: &Path, meta: &Metadata) -> bool {
-        self.entries().iter().any(|other| other.id != id && self.text_path(other, meta) == path)
+    /// Two entries with one name in one folder share their copies, so neither may take them away from the other.
+    fn are_copies_shared(&self, id: &str, copies: &[PathBuf; 2], meta: &Metadata) -> bool {
+        self.entries().iter().any(|other| other.id != id && self.copies(other, meta) == *copies)
     }
 
-    fn write_text(&self, entry: &Entry) -> Result<()> {
-        let path = self.text_path(entry, &self.metadata());
-        if let Some(dir) = path.parent() {
+    fn write_copies(&self, entry: &Entry) -> Result<()> {
+        let [transcript, summary] = self.copies(entry, &self.metadata());
+        if let Some(dir) = transcript.parent() {
             fs::create_dir_all(dir)?;
         }
-        write_atomic(&path, text::timestamped(&entry.segments, None).as_bytes())
+        write_atomic(&transcript, text::timestamped(&entry.segments, None).as_bytes())?;
+        match &entry.summary {
+            Some(notes) => write_atomic(&summary, notes.text.as_bytes()),
+            None => Ok(()),
+        }
     }
 
-    fn text_path(&self, entry: &Entry, meta: &Metadata) -> PathBuf {
-        let dir = entry.folder_id.as_deref().and_then(|id| self.folder_dir(id, meta)).unwrap_or_else(|| self.root.clone());
-        dir.join(format!("{}_transcript.txt", entry.base_name()))
+    /// Where the readable copies of an entry are: the transcript and the summary.
+    fn copies(&self, entry: &Entry, meta: &Metadata) -> [PathBuf; 2] {
+        let dir =
+            entry.folder_id.as_deref().and_then(|id| self.folder_dir(id, meta)).unwrap_or_else(|| self.root.clone());
+        ["transcript.txt", "summary.md"].map(|kind| dir.join(format!("{}_{kind}", entry.base_name())))
     }
 
-    /// Renames the entry and its text copy. Characters that Windows forbids are dropped on every system.
+    /// Renames the entry and its copies. Characters that Windows forbids are dropped on every system.
     pub fn rename(&self, id: &str, new_name: &str) -> Result<Entry> {
         let name = clean_name(new_name);
         if name.is_empty() {
             bail!("the name is empty");
         }
-        self.update_with_text(id, |entry| entry.file_name = name)
+        self.update_with_copies(id, |entry| entry.file_name = name)
     }
 
     pub fn move_to_folder(&self, id: &str, folder_id: Option<&str>) -> Result<Entry> {
-        self.update_with_text(id, |entry| entry.folder_id = folder_id.map(str::to_owned))
+        self.update_with_copies(id, |entry| entry.folder_id = folder_id.map(str::to_owned))
     }
 
     pub fn set_tags(&self, id: &str, tag_ids: Vec<String>) -> Result<Entry> {
         self.update(id, |entry| entry.tag_ids = tag_ids)
+    }
+
+    /// Fills in what a transcription has found out. Whatever the user has changed in the meantime stays.
+    pub(crate) fn set_transcript(&self, id: &str, change: impl FnOnce(&mut Entry)) -> Result<Entry> {
+        let entry = self.update(id, change)?;
+        self.write_copies(&entry)?;
+        Ok(entry)
+    }
+
+    pub fn set_summary(&self, id: &str, summary: Summary) -> Result<Entry> {
+        let entry = self.update(id, |entry| entry.summary = Some(summary))?;
+        self.write_copies(&entry)?;
+        Ok(entry)
+    }
+
+    pub fn add_note(&self, id: &str, note: Note) -> Result<Entry> {
+        self.update(id, |entry| entry.notes.push(note))
+    }
+
+    pub fn delete_note(&self, id: &str, note: &Note) -> Result<Entry> {
+        self.update(id, |entry| entry.delete_note(note))
     }
 
     /// Deletes the entry with everything Echo made for it. A file the user dropped in stays where it is.
@@ -154,9 +208,9 @@ impl Library {
         let entry = self.entry(id)?;
         let meta = self.metadata();
         let mut files = vec![self.media_dir().join(format!("{id}_fast.mp4")), self.thumbnail_path(id)];
-        let text = self.text_path(&entry, &meta);
-        if !self.is_text_shared(id, &text, &meta) {
-            files.push(text);
+        let copies = self.copies(&entry, &meta);
+        if !self.are_copies_shared(id, &copies, &meta) {
+            files.extend(copies);
         }
         if let Some(extension) = &entry.file_extension {
             files.push(self.media_dir().join(format!("{id}.{extension}")));
@@ -164,12 +218,15 @@ impl Library {
         for file in files {
             remove_file(&file);
         }
-        if let Some(dir) = self.recording_dir(&entry)
+        let recording = self.recording_dir(&entry);
+        fs::remove_file(self.entry_path(id)).with_context(|| format!("cannot delete entry {id}"))?;
+        // Older versions could make two entries for one call. Its sound goes with the last of them.
+        if let Some(dir) = recording.filter(|dir| self.entry_of(dir).is_none())
             && let Err(error) = fs::remove_dir_all(&dir)
         {
             log::warn!("cannot remove {}: {error}", dir.display());
         }
-        fs::remove_file(self.entry_path(id)).with_context(|| format!("cannot delete entry {id}"))
+        Ok(())
     }
 
     /// The folder of a call recorded by Echo. `None` for anything outside `Recordings`, so that a path edited by
@@ -233,6 +290,7 @@ impl Library {
 
     /// Changes folders and tags. Refuses to work on a damaged file: writing over it would lose every folder.
     fn update_metadata<T>(&self, change: impl FnOnce(&mut Metadata) -> Result<T>) -> Result<T> {
+        let _turn = take_turns();
         let path = self.metadata_path();
         let mut meta = if path.exists() { read_json(&path)? } else { Metadata::default() };
         let result = change(&mut meta)?;
@@ -264,6 +322,9 @@ impl Library {
                 color: None,
                 created_at: now_iso(),
                 order: meta.children(parent_id).len() as i64,
+                about: String::new(),
+                documents: Vec::new(),
+                extra: serde_json::Map::new(),
             };
             meta.folders.push(folder.clone());
             Ok(folder)
@@ -290,6 +351,15 @@ impl Library {
         Ok(())
     }
 
+    /// Makes a folder a project, or an ordinary folder again.
+    pub fn set_project(&self, id: &str, about: String, documents: Vec<PathBuf>) -> Result<()> {
+        self.update_metadata(|meta| {
+            let folder = meta.folders.iter_mut().find(|folder| folder.id == id).context("no such folder")?;
+            (folder.about, folder.documents) = (about, documents);
+            Ok(())
+        })
+    }
+
     /// Deletes a folder with its subfolders. Entries move to the top level, and files the user put into the
     /// directory by hand stay on disk.
     pub fn delete_folder(&self, id: &str) -> Result<()> {
@@ -303,6 +373,9 @@ impl Library {
         // Children first: a directory can only be removed once it is empty.
         for dir in ids.iter().rev().filter_map(|id| self.folder_dir(id, &meta)) {
             let _ = fs::remove_dir(dir);
+        }
+        for id in &ids {
+            remove_file(&self.project_path(id));
         }
         self.update_metadata(|meta| {
             meta.folders.retain(|f| !ids.contains(&f.id));
@@ -389,7 +462,7 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 }
 
 /// Writes next to the target and renames over it, so a crash leaves either the old file or the new one.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let name = path.file_name().context("no file name")?.to_string_lossy();
     let temporary = path.with_file_name(format!(".{name}.{}.tmp", new_id()));
     let written = fs::File::create(&temporary).and_then(|mut file| {

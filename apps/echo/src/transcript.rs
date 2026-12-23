@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use echo_core::model::Segment;
 use echo_core::{Entry, text};
-use egui::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{Align, Align2, Color32, Key, Label, Rect, ScrollArea, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use egui::{Align, Align2, Color32, Key, Rect, ScrollArea, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
-use crate::app::{Action, EchoApp, strip};
+use crate::app::{Action, EchoApp, Status, strip};
 use crate::drop_zone;
 use crate::player::{Player, SPEEDS};
-use crate::video::Video;
+use crate::rows::{self, Rows};
+use crate::study::{self, Tab};
 use crate::theme::{IconStyle, Weight, colors, font, icons, mono, radius};
+use crate::video::Video;
 use crate::widgets::{self, Button, ButtonKind, clickable, icon, icon_button, line, paint};
 
 #[derive(Default)]
@@ -49,6 +50,10 @@ impl Transcript {
         Self { entry: Some(entry.clone()), player, video, ..Self::default() }
     }
 
+    fn entry_id(&self) -> String {
+        self.entry.as_ref().map(|entry| entry.id.clone()).unwrap_or_default()
+    }
+
     fn sound(&mut self, action: impl FnOnce(&mut Player) -> anyhow::Result<()>) {
         if let Some(player) = &mut self.player {
             self.problem = action(player).err().map(|error| format!("{error:#}"));
@@ -67,8 +72,11 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui, id: &str) {
     let same = app.transcript.entry.as_ref().is_some_and(|open| Arc::ptr_eq(open, &entry));
     if !same {
         if app.transcript.is_showing(id) {
-            // Renamed or moved: the sound goes on.
-            app.transcript.rows = Rows::default();
+            // Renamed, moved, or the text has become more exact: the sound goes on.
+            app.transcript.rows.forget();
+            if let (Some(player), Some(duration)) = (&mut app.transcript.player, entry.audio_duration) {
+                player.set_duration(duration);
+            }
             app.transcript.entry = Some(entry.clone());
         } else {
             app.transcript = Transcript::open(app, &entry);
@@ -77,6 +85,7 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui, id: &str) {
     if let Some(Err(error)) = app.transcript.player.as_mut().map(Player::update) {
         app.transcript.problem = Some(format!("{error:#}"));
     }
+    follow_sound(app, ui, &entry.segments);
     keyboard(app, ui);
     let area = ui.max_rect();
     if app.transcript.video.is_some() {
@@ -89,6 +98,16 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui, id: &str) {
     } else {
         text_side(app, ui, &entry);
     }
+}
+
+/// The clock, the picture and the subtitle go along with the sound, whichever part of the recording is open.
+fn follow_sound(app: &mut EchoApp, ui: &Ui, segments: &[Segment]) {
+    let Some(player) = app.transcript.player.as_ref().filter(|player| player.is_playing()) else { return };
+    let now = player.position();
+    // Between two segments the last one stays lit.
+    let index = segments.partition_point(|segment| segment.start_time <= now);
+    app.transcript.active = index.checked_sub(1).or(app.transcript.active);
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
 }
 
 /// The picture with the current line as a subtitle.
@@ -112,14 +131,8 @@ fn video(app: &mut EchoApp, ui: &mut Ui, area: Rect, entry: &Entry) {
         app.transcript.sound(Player::toggle);
     }
     if playing && let Some(line) = app.transcript.active.and_then(|index| entry.segments.get(index)) {
-        let text = widgets::centered(
-            ui,
-            &line.text,
-            font(15.0, Weight::Regular),
-            Color32::WHITE,
-            area.width() - 56.0,
-            22.0,
-        );
+        let text =
+            widgets::centered(ui, &line.text, font(15.0, Weight::Regular), Color32::WHITE, area.width() - 56.0, 22.0);
         let size = text.size() + vec2(28.0, 12.0);
         let place = Rect::from_center_size(pos2(area.center().x, area.bottom() - 24.0 - size.y / 2.0), size);
         ui.painter().rect_filled(place, radius::MD, Color32::from_black_alpha(190));
@@ -127,8 +140,7 @@ fn video(app: &mut EchoApp, ui: &mut Ui, area: Rect, entry: &Entry) {
     }
     let corner = Rect::from_min_size(pos2(area.right() - 46.0, area.top() + 10.0), Vec2::splat(36.0));
     let wide = app.transcript.wide_video;
-    let (glyph, label) =
-        if wide { (icons::ARROWS_IN, &t.narrower_video) } else { (icons::ARROWS_OUT, &t.wider_video) };
+    let (glyph, label) = if wide { (icons::ARROWS_IN, &t.narrower_video) } else { (icons::ARROWS_OUT, &t.wider_video) };
     let toggle = clickable(ui, corner, "wide", label).on_hover_text(label);
     ui.painter().rect_filled(corner, radius::LG, Color32::from_black_alpha(if toggle.hovered() { 180 } else { 128 }));
     icon(ui.painter(), corner.center(), glyph, 18.0, IconStyle::Bold, Color32::from_white_alpha(217));
@@ -139,13 +151,16 @@ fn video(app: &mut EchoApp, ui: &mut Ui, area: Rect, entry: &Entry) {
 
 fn text_side(app: &mut EchoApp, ui: &mut Ui, entry: &Entry) {
     header(ui, entry);
-    if entry.audio_duration.is_some() && ui.available_width() > NARROW {
+    let has_text = !entry.segments.is_empty();
+    let tab = if has_text { app.tab } else { Tab::Text };
+    if has_text {
+        tab_row(app, ui, entry, tab);
+    }
+    if tab == Tab::Text && entry.transcription_duration.is_some() && ui.available_width() > NARROW {
         stats(app, ui, entry);
     }
     let problem = match &app.transcript {
-        Transcript { problem: Some(error), .. } => {
-            Some(crate::i18n::fill(&app.t().audio_error, &[("error", error)]))
-        }
+        Transcript { problem: Some(error), .. } => Some(crate::i18n::fill(&app.t().audio_error, &[("error", error)])),
         Transcript { player: None, .. } => Some(app.t().media_not_available.clone()),
         _ => None,
     };
@@ -155,15 +170,44 @@ fn text_side(app: &mut EchoApp, ui: &mut Ui, entry: &Entry) {
     let has_player = app.transcript.player.is_some();
     let height = ui.available_height() - BOTTOM - if has_player { CONTROLS } else { 0.0 };
     let area = strip(ui, height.max(0.0));
-    if entry.segments.is_empty() {
-        no_text(app, ui, area, entry);
-    } else {
-        segments(app, ui, area, &entry.segments);
+    match tab {
+        _ if !has_text => no_text(app, ui, area, entry),
+        Tab::Text => segments(app, ui, area, &entry.segments),
+        Tab::Summary => widgets::inside(ui, area, ("summary", &entry.id), |ui| study::summary(app, ui, entry)),
+        Tab::Questions => widgets::inside(ui, area, ("questions", &entry.id), |ui| study::questions(app, ui, entry)),
     }
     if has_player {
         controls(app, ui);
     }
-    bottom_bar(app, ui, entry);
+    bottom_bar(app, ui, entry, tab);
+}
+
+fn tab_row(app: &mut EchoApp, ui: &mut Ui, entry: &Entry, tab: Tab) {
+    let t = app.t();
+    let palette = colors(ui);
+    let row = strip(ui, 44.0);
+    let tabs = [(Tab::Text, t.tab_text.as_str()), (Tab::Summary, &t.tab_summary), (Tab::Questions, &t.tab_questions)];
+    if let Some(chosen) = widgets::tabs(ui, pos2(row.left() + PAD, row.top() + 16.0), tab, &tabs) {
+        app.tab = chosen;
+    }
+    // The exact transcript is still being made, and meanwhile the text from the call is shown.
+    let refining = app.sessions.iter().find(|session| session.entry.as_deref() == Some(&entry.id));
+    if let Some(session) = refining.filter(|session| !matches!(session.status, Status::Failed(_))) {
+        let label = format!("{} {:.0}%", t.refining_text, session.fraction * 100.0);
+        let label = line(ui, &label, font(12.0, Weight::Regular), palette.secondary, 200.0);
+        let right = pos2(row.right() - PAD, row.top() + 16.0);
+        let left = paint(ui.painter(), label, Align2::RIGHT_CENTER, right).left();
+        widgets::spinner(ui, pos2(left - 14.0, right.y), 13.0, palette.secondary);
+    }
+}
+
+/// Goes to a moment of the recording and plays it.
+pub fn play(app: &mut EchoApp, seconds: f64) {
+    app.transcript.sound(|player| {
+        player.seek(seconds)?;
+        player.play()
+    });
+    app.transcript.active = None;
 }
 
 fn keyboard(app: &mut EchoApp, ui: &Ui) {
@@ -247,82 +291,20 @@ fn no_text(app: &mut EchoApp, ui: &Ui, area: Rect, entry: &Entry) {
 
 // Segments
 
-/// Heights of all rows for one width. A long call has thousands of them, and only a screenful is drawn at a time.
-#[derive(Default)]
-struct Rows {
-    width: f32,
-    /// The top of every row, and the bottom of the last one.
-    tops: Vec<f32>,
-}
-
-const TIME: f32 = 56.0;
-const ROW_PAD: Vec2 = vec2(12.0, 8.0);
-const NAME: f32 = 20.0;
-
-impl Rows {
-    fn measure(&mut self, ui: &Ui, segments: &[Segment], width: f32) {
-        if self.width == width && self.tops.len() == segments.len() + 1 {
-            return;
-        }
-        self.width = width;
-        self.tops = Vec::with_capacity(segments.len() + 1);
-        let mut top = 0.0;
-        for (index, segment) in segments.iter().enumerate() {
-            self.tops.push(top);
-            let text = ui.painter().layout_job(text_job(&segment.text, Color32::WHITE, text_width(width)));
-            let name = if names_speaker(segments, index) { NAME } else { 0.0 };
-            top += text.size().y + name + 2.0 * ROW_PAD.y;
-        }
-        self.tops.push(top);
-    }
-
-    fn visible(&self, from: f32, to: f32) -> std::ops::Range<usize> {
-        let count = self.tops.len().saturating_sub(1);
-        let first = self.tops.partition_point(|top| *top <= from).saturating_sub(1);
-        let last = self.tops.partition_point(|top| *top < to);
-        first..last.min(count)
-    }
-}
-
-fn text_width(row: f32) -> f32 {
-    row - 2.0 * ROW_PAD.x - TIME - 12.0
-}
-
-fn text_job(text: &str, color: Color32, width: f32) -> LayoutJob {
-    let format =
-        TextFormat { font_id: font(15.0, Weight::Regular), color, line_height: Some(24.0), ..TextFormat::default() };
-    let wrap = TextWrapping { max_width: width, ..TextWrapping::default() };
-    LayoutJob { wrap, ..LayoutJob::single_section(text.to_owned(), format) }
-}
-
-/// A name is shown where the speaker changes.
-fn names_speaker(segments: &[Segment], index: usize) -> bool {
-    segments[index].speaker.is_some() && (index == 0 || segments[index - 1].speaker != segments[index].speaker)
-}
-
 fn segments(app: &mut EchoApp, ui: &mut Ui, area: Rect, segments: &[Segment]) {
     let palette = colors(ui);
     let names = app.speaker_names();
     let width = area.width() - 2.0 * PAD;
     app.transcript.rows.measure(ui, segments, width);
     let playing = app.transcript.player.as_ref().is_some_and(Player::is_playing);
-    if playing {
-        let now = app.transcript.player.as_ref().map_or(0.0, Player::position);
-        // Between two segments the last one stays lit.
-        let index = segments.partition_point(|segment| segment.start_time <= now);
-        app.transcript.active = index.checked_sub(1).or(app.transcript.active);
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-    }
     let mut clicked = None;
     widgets::inside(ui, area.shrink2(vec2(PAD, 0.0)), "segments", |ui| {
-        let list = ScrollArea::vertical().auto_shrink(false).id_salt("list");
+        // Every recording begins at its beginning, and is found again where it was left.
+        let list = ScrollArea::vertical().auto_shrink(false).id_salt(("list", &app.transcript.entry_id()));
         list.show_viewport(ui, |ui, viewport| {
-            let tops = &app.transcript.rows.tops;
-            ui.set_height(tops.last().copied().unwrap_or(0.0));
+            ui.set_height(app.transcript.rows.height());
             let origin = ui.max_rect().min;
-            let place = |index: usize| {
-                Rect::from_min_size(origin + vec2(0.0, tops[index]), vec2(width, tops[index + 1] - tops[index]))
-            };
+            let place = |index: usize| app.transcript.rows.place(index, origin);
             if playing && app.transcript.active != app.transcript.followed {
                 app.transcript.followed = app.transcript.active;
                 if let Some(active) = app.transcript.active {
@@ -330,7 +312,6 @@ fn segments(app: &mut EchoApp, ui: &mut Ui, area: Rect, segments: &[Segment]) {
                 }
             }
             for index in app.transcript.rows.visible(viewport.top(), viewport.bottom()) {
-                let segment = &segments[index];
                 let row = place(index);
                 let active = app.transcript.active == Some(index);
                 let has_sound = app.transcript.player.is_some();
@@ -338,32 +319,15 @@ fn segments(app: &mut EchoApp, ui: &mut Ui, area: Rect, segments: &[Segment]) {
                 let response = ui.interact(row, ui.scope_id().with(("segment", index)), sense);
                 let hovered = has_sound && response.contains_pointer();
                 if active || hovered {
-                    ui.painter().rect_filled(row, radius::SM, if active { palette.row_active } else { palette.surface });
+                    let fill = if active { palette.row_active } else { palette.surface };
+                    ui.painter().rect_filled(row, radius::SM, fill);
                 }
                 if active {
                     let bar = Rect::from_min_max(row.min + vec2(0.0, 6.0), pos2(row.left() + 3.0, row.bottom() - 6.0));
                     ui.painter().rect_filled(bar, 1.5, palette.foreground);
                 }
-                let mut top = row.top() + ROW_PAD.y;
-                let left = row.left() + ROW_PAD.x + TIME + 12.0;
-                if names_speaker(segments, index)
-                    && let Some(speaker) = segment.speaker
-                {
-                    let mine = speaker == echo_core::Speaker::Me;
-                    let color = if mine { palette.foreground } else { palette.secondary };
-                    let name = line(ui, names.of(speaker), font(12.0, Weight::Semibold), color, 200.0);
-                    paint(ui.painter(), name, Align2::LEFT_CENTER, pos2(left, top + 8.0));
-                    top += NAME;
-                }
-                let color = if active || hovered { palette.foreground } else { palette.secondary };
-                let time = text::timestamp(segment.start_time);
-                let time = line(ui, &time, mono(12.0, Weight::Regular), color, TIME);
-                paint(ui.painter(), time, Align2::LEFT_CENTER, pos2(row.left() + ROW_PAD.x, top + 12.0));
-                let place = Rect::from_min_size(pos2(left, top), vec2(text_width(width), row.bottom() - top));
-                let text = widgets::inside(ui, place, ("text", index), |ui| {
-                    let job = text_job(&segment.text, palette.foreground, place.width());
-                    ui.add(Label::new(job).selectable(true))
-                });
+                let time = if active || hovered { palette.foreground } else { palette.secondary };
+                let text = rows::draw(ui, row, segments, index, names, time);
                 if response.clicked() || (has_sound && text.clicked()) {
                     clicked = Some(index);
                 }
@@ -413,9 +377,8 @@ fn controls(app: &mut EchoApp, ui: &mut Ui) {
         skip(app, 10.0);
     }
     left += 34.0;
-    let small = |seconds: f64| {
-        line(ui, &text::timestamp(seconds), mono(12.0, Weight::Regular), palette.secondary, 60.0)
-    };
+    let small =
+        |seconds: f64| line(ui, &text::timestamp(seconds), mono(12.0, Weight::Regular), palette.secondary, 60.0);
     left = paint(ui.painter(), small(position), Align2::LEFT_CENTER, pos2(left, y)).right().max(left + 40.0) + 14.0;
 
     // From the right edge inwards.
@@ -451,29 +414,45 @@ fn controls(app: &mut EchoApp, ui: &mut Ui) {
     }
 }
 
-fn bottom_bar(app: &mut EchoApp, ui: &mut Ui, entry: &Entry) {
+fn bottom_bar(app: &mut EchoApp, ui: &mut Ui, entry: &Entry, tab: Tab) {
     let t = app.t();
     let palette = colors(ui);
     let row = strip(ui, BOTTOM);
     ui.painter().hline(row.x_range(), row.top() + 0.5, Stroke::new(1.0, palette.border));
-    if entry.segments.is_empty() {
+    let area = row.shrink2(vec2(PAD, 0.0));
+    if tab == Tab::Questions {
+        return study::ask_field(app, ui, area, entry);
+    }
+    let summary = entry.summary.as_ref().filter(|_| tab == Tab::Summary);
+    if entry.segments.is_empty() || (tab == Tab::Summary && summary.is_none()) {
         return;
     }
     let now = ui.input(|input| input.time);
     let copied = app.transcript.copied.is_some_and(|since| now - since < 1.5);
-    let area = row.shrink2(vec2(PAD, 0.0));
     widgets::inside(ui, area, "bottom", |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let copy = Button::new(if copied { &t.copied } else { &t.copy }, ButtonKind::Outline);
             let copy = if copied { copy.icon(icons::CHECK) } else { copy };
             if copy.show(ui).clicked() {
-                app.act(Action::Copy(entry.id.clone()));
+                match summary {
+                    Some(summary) => ui.ctx().copy_text(summary.text.clone()),
+                    None => app.act(Action::Copy(entry.id.clone())),
+                }
                 app.transcript.copied = Some(now);
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(1600));
             }
-            if Button::new(&t.export_txt, ButtonKind::Primary).show(ui).clicked() {
-                app.act(Action::ExportText(entry.id.clone()));
+            let export = if summary.is_some() { &t.export } else { &t.export_txt };
+            if Button::new(export, ButtonKind::Primary).show(ui).clicked() {
+                app.act(if summary.is_some() {
+                    Action::ExportSummary(entry.id.clone())
+                } else {
+                    Action::ExportText(entry.id.clone())
+                });
+            }
+            let is_free = app.studies.get(&entry.id).is_none_or(|study| study.summary.is_none());
+            if summary.is_some() && is_free && Button::new(&t.write_again, ButtonKind::Quiet).show(ui).clicked() {
+                app.act(Action::Summarize(entry.id.clone()));
             }
         });
     });

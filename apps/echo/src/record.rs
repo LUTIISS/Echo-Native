@@ -10,7 +10,8 @@ use echo_core::text;
 use egui::{Align2, Color32, Rect, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::app::{Action, Call, EchoApp};
-use crate::sidebar::{RECORDING, pulse};
+use crate::call_screen;
+use crate::sidebar::{self, RECORDING, pulse};
 use crate::theme::{Weight, colors, font, mono, radius};
 use crate::widgets::{self, Button, ButtonKind, line, paint, paragraph};
 
@@ -21,6 +22,8 @@ pub struct Sources {
     pub microphones: Vec<String>,
     /// Why the last recording did not start.
     pub error: Option<String>,
+    /// The system does not let Echo use the microphone.
+    pub is_denied: bool,
     loading: Option<Receiver<(Vec<App>, Vec<String>)>>,
     loaded: Option<Instant>,
     /// Tests show a fixed list.
@@ -95,9 +98,12 @@ pub fn app_name(id: &str) -> String {
 }
 
 const WIDTH: f32 = 460.0;
+/// Four rows of choices.
+const CARD: f32 = 60.5 * 4.0;
 
 pub fn show(app: &mut EchoApp, ui: &mut Ui) {
     match (&app.live, &app.call) {
+        (Some(_), _) if app.talk.is_some() => call_screen::show(app, ui),
         (Some(_), _) => running(app, ui),
         (None, Some(Call::Starting(..) | Call::Stopping(..))) => {
             let center = ui.max_rect().center();
@@ -121,29 +127,40 @@ fn idle(app: &mut EchoApp, ui: &mut Ui) {
     let area = ui.max_rect();
     let x = area.center().x;
     let hint = paragraph(ui, &t.record_hint, font(15.0, Weight::Regular), palette.secondary, WIDTH, 23.0);
-    let mut y = area.center().y - (28.0 + 12.0 + hint.size().y + 28.0 + 121.0 + 20.0 + 44.0 + 40.0) / 2.0;
+    let mut y = area.center().y - (28.0 + 12.0 + hint.size().y + 28.0 + CARD + 20.0 + 44.0 + 40.0) / 2.0;
 
     let title = line(ui, &t.record_title, font(20.0, Weight::Semibold), palette.foreground, WIDTH);
     paint(ui.painter(), title, Align2::LEFT_CENTER, pos2(x - WIDTH / 2.0, y + 14.0));
     y += 40.0;
     y = paint(ui.painter(), hint, Align2::LEFT_TOP, pos2(x - WIDTH / 2.0, y)).bottom() + 28.0;
 
-    let card = Rect::from_min_size(pos2(x - WIDTH / 2.0, y), vec2(WIDTH, 121.0));
+    let card = Rect::from_min_size(pos2(x - WIDTH / 2.0, y), vec2(WIDTH, CARD));
     ui.painter().rect_filled(card, radius::LG, palette.card);
     let row = |index: f32| Rect::from_min_size(card.min + vec2(0.0, 60.5 * index), vec2(WIDTH, 60.0));
-    let field = |row: Rect| Rect::from_min_max(pos2(row.left() + 170.0, row.center().y - 16.0), pos2(row.right() - 16.0, row.center().y + 16.0));
-    for (index, label) in [&t.call_sound, &t.microphone].into_iter().enumerate() {
+    let field = |row: Rect| {
+        Rect::from_min_max(
+            pos2(row.left() + 170.0, row.center().y - 16.0),
+            pos2(row.right() - 16.0, row.center().y + 16.0),
+        )
+    };
+    for (index, label) in [&t.call_sound, &t.microphone, &t.project, &t.live_text].into_iter().enumerate() {
         let row = row(index as f32);
-        let label = line(ui, label, font(15.0, Weight::Regular), palette.foreground, 150.0);
+        let label =
+            line(ui, label, font(15.0, Weight::Regular), palette.foreground, if index == 3 { 340.0 } else { 150.0 });
         paint(ui.painter(), label, Align2::LEFT_CENTER, pos2(row.left() + 16.0, row.center().y));
+        if index > 0 {
+            let divider = row.shrink2(vec2(16.0, 0.0)).x_range();
+            ui.painter().hline(divider, row.top(), Stroke::new(1.0, palette.card_divider));
+        }
     }
-    let divider = card.shrink2(vec2(16.0, 0.0)).x_range();
-    ui.painter().hline(divider, card.center().y, Stroke::new(1.0, palette.card_divider));
 
     let mut apps = vec![(None, t.whole_system.clone(), None)];
-    apps.extend(app.sources.apps.iter().map(|app| {
-        (Some(app.id.clone()), app.name.clone(), app.is_playing.then(|| t.playing_now.clone()))
-    }));
+    apps.extend(
+        app.sources
+            .apps
+            .iter()
+            .map(|app| (Some(app.id.clone()), app.name.clone(), app.is_playing.then(|| t.playing_now.clone()))),
+    );
     // The app from the last call stays chosen even if it has not been started yet.
     if let Some(chosen) = app.settings.call_app.clone().filter(|id| app.sources.apps.iter().all(|app| app.id != *id)) {
         apps.push((Some(chosen.clone()), app_name(&chosen), None));
@@ -159,6 +176,24 @@ fn idle(app: &mut EchoApp, ui: &mut Ui) {
         app.settings.microphone = chosen;
         app.act(Action::SaveSettings);
     }
+    let mut projects = vec![(None, t.no_project.clone(), None)];
+    projects.extend(
+        sidebar::tree(app)
+            .into_iter()
+            .map(|(folder, depth)| (Some(folder.id), format!("{}{}", "    ".repeat(depth), folder.name), None)),
+    );
+    // The folder of the last call may have been deleted.
+    let project = app.settings.call_folder.clone().filter(|id| app.meta.folder(id).is_some());
+    if let Some(chosen) = widgets::combo(ui, field(row(2.0)), "project", &project, &projects) {
+        app.settings.call_folder = chosen;
+        app.act(Action::SaveSettings);
+    }
+    let can_write = app.tools.live.is_some() && app.tools.model.is_some();
+    let end = pos2(card.right() - 16.0, row(3.0).center().y);
+    if let Some(on) = widgets::switch(ui, end, "live text", &t.live_text, app.settings.live_text && can_write) {
+        app.settings.live_text = on;
+        app.act(Action::SaveSettings);
+    }
 
     y = card.bottom() + 20.0;
     let start = Rect::from_min_size(pos2(card.left(), y), vec2(WIDTH, 44.0));
@@ -168,9 +203,17 @@ fn idle(app: &mut EchoApp, ui: &mut Ui) {
     let consent = line(ui, &t.ask_consent, font(12.0, Weight::Regular), palette.secondary, WIDTH);
     y = paint(ui.painter(), consent, Align2::CENTER_TOP, pos2(x, start.bottom() + 14.0)).bottom();
     if let Some(error) = &app.sources.error {
-        let message = format!("{}. {error}", t.recording_failed);
-        let message = widgets::centered(ui, &message, font(12.0, Weight::Medium), palette.destructive_text, WIDTH, 17.0);
-        paint(ui.painter(), message, Align2::CENTER_TOP, pos2(x, y + 14.0));
+        let denied = app.sources.is_denied;
+        let message = if denied { t.microphone_denied.clone() } else { format!("{}. {error}", t.recording_failed) };
+        let message =
+            widgets::centered(ui, &message, font(12.0, Weight::Medium), palette.destructive_text, WIDTH, 17.0);
+        let bottom = paint(ui.painter(), message, Align2::CENTER_TOP, pos2(x, y + 14.0)).bottom();
+        let button = Rect::from_center_size(pos2(x, bottom + 26.0), vec2(200.0, 28.0));
+        let button =
+            denied.then(|| Button::new(&t.open_system_settings, ButtonKind::Outline).small().show_in(ui, button));
+        if button.is_some_and(|button| button.clicked()) {
+            app.act(Action::OpenPrivacySettings);
+        }
     }
 }
 
@@ -180,16 +223,7 @@ fn running(app: &mut EchoApp, ui: &mut Ui) {
     let palette = colors(ui);
     let area = ui.max_rect();
     let x = area.center().x;
-    // People may be talking about something else at first. After this long, silence is suspicious.
-    const PATIENCE: Duration = Duration::from_secs(8);
-    let silent = |track: Option<TrackStatus>| live.elapsed > PATIENCE && track.is_some_and(|track| !track.heard);
-    let warning = if silent(live.call) {
-        Some(&t.call_silent)
-    } else if silent(live.microphone) {
-        Some(&t.microphone_silent)
-    } else {
-        None
-    };
+    let warning = warning(app, &live);
     let mut y = area.center().y - (24.0 + 76.0 + 24.0 + 145.0 + 24.0 + 40.0) / 2.0;
 
     let label = line(ui, &t.recording, font(15.0, Weight::Medium), palette.foreground, WIDTH);
@@ -203,7 +237,11 @@ fn running(app: &mut EchoApp, ui: &mut Ui) {
 
     let card = Rect::from_min_size(pos2(x - WIDTH / 2.0, y), vec2(WIDTH, 145.0));
     ui.painter().rect_filled(card, radius::LG, palette.card);
-    ui.painter().hline(card.shrink2(vec2(16.0, 0.0)).x_range(), card.center().y, Stroke::new(1.0, palette.card_divider));
+    ui.painter().hline(
+        card.shrink2(vec2(16.0, 0.0)).x_range(),
+        card.center().y,
+        Stroke::new(1.0, palette.card_divider),
+    );
     let source = app.settings.call_app.as_deref().map_or_else(|| t.whole_system.clone(), app_name);
     let microphone = app.settings.microphone.clone().unwrap_or_else(|| t.microphone_default.clone());
     let tracks = [(&t.speaker_others, source, live.call), (&t.speaker_me, microphone, live.microphone)];
@@ -214,19 +252,24 @@ fn running(app: &mut EchoApp, ui: &mut Ui) {
         let what = if status.is_some() { what } else { t.do_not_record.clone() };
         let what = line(ui, &what, font(12.0, Weight::Regular), palette.secondary, 150.0);
         paint(ui.painter(), what, Align2::LEFT_CENTER, pos2(row.left() + 16.0, row.center().y + 11.0));
-        let place = Rect::from_min_max(pos2(row.left() + 182.0, row.top() + 14.0), pos2(row.right() - 16.0, row.bottom() - 14.0));
+        let place = Rect::from_min_max(
+            pos2(row.left() + 182.0, row.top() + 14.0),
+            pos2(row.right() - 16.0, row.bottom() - 14.0),
+        );
         wave(ui, place, &live.history[index], if status.is_some() { palette.foreground } else { palette.border });
     }
     y = card.bottom() + 24.0;
 
     if let Some(warning) = warning {
-        let warning = paragraph(ui, warning, font(13.0, Weight::Regular), palette.foreground, WIDTH - 32.0, 19.0);
-        let height = warning.size().y + 24.0 + 40.0;
+        let text = paragraph(ui, warning.text, font(13.0, Weight::Regular), palette.foreground, WIDTH - 32.0, 19.0);
+        let height = text.size().y + 24.0 + if warning.is_lost { 0.0 } else { 40.0 };
         let place = Rect::from_min_size(pos2(card.left(), y), vec2(WIDTH, height));
         ui.painter().rect_filled(place, radius::LG, RECORDING.gamma_multiply(0.14));
-        paint(ui.painter(), warning, Align2::LEFT_TOP, place.min + vec2(16.0, 12.0));
+        paint(ui.painter(), text, Align2::LEFT_TOP, place.min + vec2(16.0, 12.0));
         let button = Rect::from_min_size(pos2(place.left() + 16.0, place.bottom() - 40.0), vec2(200.0, 28.0));
-        if Button::new(&t.open_system_settings, ButtonKind::Outline).small().show_in(ui, button).clicked() {
+        let button = (!warning.is_lost)
+            .then(|| Button::new(&t.open_system_settings, ButtonKind::Outline).small().show_in(ui, button));
+        if button.is_some_and(|button| button.clicked()) {
             app.act(Action::OpenPrivacySettings);
         }
         y = place.bottom() + 20.0;
@@ -237,7 +280,34 @@ fn running(app: &mut EchoApp, ui: &mut Ui) {
     }
 }
 
-fn clock(elapsed: Duration) -> String {
+/// Something that has to be done about the recording right now.
+pub struct Warning {
+    pub text: &'static str,
+    /// A track cannot be written any more. Otherwise a permission may be missing.
+    pub is_lost: bool,
+}
+
+/// Tells when a side of the call is not recorded any more, or has not been heard at all.
+pub fn warning(app: &EchoApp, live: &Live) -> Option<Warning> {
+    // People may be talking about something else at first. After this long, silence is suspicious.
+    const PATIENCE: Duration = Duration::from_secs(8);
+    let t = app.t();
+    let tracks = [live.call, live.microphone];
+    if tracks.iter().flatten().any(|track| track.lost) {
+        return Some(Warning { text: &t.track_lost, is_lost: true });
+    }
+    let silent = |track: Option<TrackStatus>| live.elapsed > PATIENCE && track.is_some_and(|track| !track.heard);
+    let text = if silent(live.call) {
+        &t.call_silent
+    } else if silent(live.microphone) {
+        &t.microphone_silent
+    } else {
+        return None;
+    };
+    Some(Warning { text, is_lost: false })
+}
+
+pub fn clock(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     if seconds < 3600 {
         return text::timestamp(seconds as f64);
@@ -246,7 +316,7 @@ fn clock(elapsed: Duration) -> String {
 }
 
 /// The last seconds of a track as bars, like the ones in the logo. The newest is on the right.
-fn wave(ui: &Ui, rect: Rect, history: &VecDeque<f32>, color: Color32) {
+pub fn wave(ui: &Ui, rect: Rect, history: &VecDeque<f32>, color: Color32) {
     const STEP: f32 = 4.0;
     let count = (rect.width() / STEP) as usize;
     for index in 0..count {

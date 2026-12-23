@@ -2,6 +2,7 @@
 
 use egui::{Align2, Color32, Frame, Id, Modal, Rect, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
+use crate::ai_settings;
 use crate::app::{Action, EchoApp, strip};
 use crate::i18n::{Language, SPOKEN};
 use crate::theme::{Weight, colors, font, icons, mono, radius};
@@ -10,12 +11,13 @@ use crate::widgets::{self, Button, ButtonKind, clickable, icon_button, line, pai
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     General,
+    Ai,
     Storage,
     System,
     About,
 }
 
-const SIZE: Vec2 = vec2(720.0, 520.0);
+const SIZE: Vec2 = vec2(720.0, 560.0);
 
 pub fn show(app: &mut EchoApp, ui: &Ui) {
     let Some(section) = app.settings_section else { return };
@@ -56,6 +58,7 @@ fn window_content(app: &mut EchoApp, ui: &mut Ui, window: Rect, section: Section
     ui.painter().vline(menu.right(), menu.y_range(), Stroke::new(1.0, palette.border));
     let sections = [
         (Section::General, &t.general_section),
+        (Section::Ai, &t.ai_section),
         (Section::Storage, &t.storage_section),
         (Section::System, &t.system_section),
         (Section::About, &t.about_section),
@@ -82,6 +85,7 @@ fn window_content(app: &mut EchoApp, ui: &mut Ui, window: Rect, section: Section
         heading_row(ui, heading);
         match section {
             Section::General => general(app, ui),
+            Section::Ai => ai_settings::show(app, ui),
             Section::Storage => storage(app, ui),
             Section::System => system(app, ui),
             Section::About => about(app, ui),
@@ -96,16 +100,14 @@ fn heading_row(ui: &mut Ui, text: &str) {
 }
 
 /// A card with one row per entry. `row` draws the right side of a row, and gets its place.
-fn card(ui: &mut Ui, labels: &[&str], mut row: impl FnMut(&mut Ui, usize, Rect)) {
+pub fn card(ui: &mut Ui, labels: &[&str], mut row: impl FnMut(&mut Ui, usize, Rect)) {
     const ROW: f32 = 50.0;
     let palette = colors(ui);
     let card = strip(ui, ROW * labels.len() as f32 + 8.0);
     ui.painter().rect_filled(card, radius::LG, palette.card);
     for (index, label) in labels.iter().enumerate() {
-        let place = Rect::from_min_size(
-            card.min + vec2(16.0, 4.0 + ROW * index as f32),
-            vec2(card.width() - 32.0, ROW),
-        );
+        let place =
+            Rect::from_min_size(card.min + vec2(16.0, 4.0 + ROW * index as f32), vec2(card.width() - 32.0, ROW));
         if index > 0 {
             ui.painter().hline(place.x_range(), place.top(), Stroke::new(1.0, palette.card_divider));
         }
@@ -121,13 +123,17 @@ fn value(ui: &Ui, place: Rect, text: &str, color: Color32) {
     paint(ui.painter(), text, Align2::RIGHT_CENTER, pos2(place.right(), place.center().y));
 }
 
-fn field(place: Rect) -> Rect {
-    Rect::from_min_max(pos2(place.right() - 200.0, place.center().y - 16.0), pos2(place.right(), place.center().y + 16.0))
+pub fn field(place: Rect) -> Rect {
+    Rect::from_min_max(
+        pos2(place.right() - 200.0, place.center().y - 16.0),
+        pos2(place.right(), place.center().y + 16.0),
+    )
 }
 
 fn general(app: &mut EchoApp, ui: &mut Ui) {
     let t = app.t();
-    let languages: Vec<_> = Language::ALL.iter().map(|(language, _, name)| (*language, (*name).to_owned(), None)).collect();
+    let languages: Vec<_> =
+        Language::ALL.iter().map(|(language, _, name)| (*language, (*name).to_owned(), None)).collect();
     let mut spoken = vec![(None, t.auto_detect.clone(), None)];
     spoken.extend(SPOKEN.iter().map(|(code, name)| (Some((*code).to_owned()), (*name).to_owned(), None)));
     card(ui, &[&t.interface_language, &t.transcription_language], |ui, index, place| {
@@ -137,7 +143,8 @@ fn general(app: &mut EchoApp, ui: &mut Ui) {
                 app.settings.ui_language = Some(language.code().to_owned());
                 app.act(Action::SaveSettings);
             }
-        } else if let Some(code) = widgets::combo(ui, field(place), "spoken language", &app.settings.language, &spoken) {
+        } else if let Some(code) = widgets::combo(ui, field(place), "spoken language", &app.settings.language, &spoken)
+        {
             app.settings.language = code;
             app.act(Action::SaveSettings);
         }
@@ -162,7 +169,9 @@ fn storage(app: &mut EchoApp, ui: &mut Ui) {
             if Button::new(&t.reveal_in_file_manager, ButtonKind::Outline).small().show(ui).clicked() {
                 app.act(Action::Reveal(app.library.root().to_owned()));
             }
-            if Button::new(&t.change, ButtonKind::Outline).small().show(ui).clicked() {
+            // A running call belongs to the library in which it was begun.
+            let change = Button::new(&t.change, ButtonKind::Outline).small().enabled(app.call.is_none());
+            if change.show(ui).clicked() {
                 app.act(Action::ChooseLibrary);
             }
         });
@@ -183,16 +192,21 @@ fn system(app: &mut EchoApp, ui: &mut Ui) {
     let found = |path: &Option<std::path::PathBuf>| path.as_ref().map(|_| t.found.clone());
     let tools = &app.tools;
     let state =
-        [found(&tools.ffmpeg), found(&tools.whisper), name(&tools.model), found(&tools.vad)].map(|value| match value {
-            Some(value) => (value, palette.secondary),
-            None => (t.not_found.clone(), palette.destructive_text),
-        });
-    let labels = [&t.acceleration_mode, "ffmpeg", "whisper-cli", &t.model, &t.speech_detection];
+        [found(&tools.ffmpeg), found(&tools.whisper), found(&tools.live), name(&tools.model), found(&tools.vad)].map(
+            |value| match value {
+                Some(value) => (value, palette.secondary),
+                None => (t.not_found.clone(), palette.destructive_text),
+            },
+        );
+    let labels = [&t.acceleration_mode, "ffmpeg", "whisper-cli", "whisper-live", &t.model, &t.speech_detection];
     card(ui, &labels, |ui, index, place| {
         if let Some((text, color)) = index.checked_sub(1).map(|index| &state[index]) {
             return value(ui, place, text, *color);
         }
-        let switch = Rect::from_min_max(pos2(place.right() - 120.0, place.center().y - 14.0), pos2(place.right(), place.center().y + 14.0));
+        let switch = Rect::from_min_max(
+            pos2(place.right() - 120.0, place.center().y - 14.0),
+            pos2(place.right(), place.center().y + 14.0),
+        );
         if let Some(gpu) = either(ui, switch, app.settings.use_gpu, &t.acceleration_gpu, &t.acceleration_cpu) {
             app.settings.use_gpu = gpu;
             app.act(Action::SaveSettings);
@@ -230,7 +244,10 @@ fn about(app: &mut EchoApp, ui: &mut Ui) {
         if let Some(text) = values.get(index) {
             return value(ui, place, text, palette.secondary);
         }
-        let button = Rect::from_min_max(pos2(place.right() - 140.0, place.center().y - 14.0), pos2(place.right(), place.center().y + 14.0));
+        let button = Rect::from_min_max(
+            pos2(place.right() - 140.0, place.center().y - 14.0),
+            pos2(place.right(), place.center().y + 14.0),
+        );
         if Button::new(&t.show_log, ButtonKind::Outline).small().show_in(ui, button).clicked()
             && let Some(file) = crate::logger::file()
         {

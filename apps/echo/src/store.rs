@@ -4,6 +4,7 @@
 //! the Documents folder, and iCloud first downloads files that it had moved away. The window never waits for that.
 //! It asks for a change and gets the new state of the library when it is ready.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -17,11 +18,13 @@ pub struct Store {
     jobs: Sender<Job>,
     news: Receiver<News>,
     pending: Arc<AtomicUsize>,
+    /// How many changes have been asked for since the library was opened.
+    asked: Cell<usize>,
 }
 
 pub enum News {
-    /// The library as it is on disk now.
-    Contents { entries: Vec<Arc<Entry>>, meta: Metadata },
+    /// The library as it was on disk after so many changes.
+    Contents { entries: Vec<Arc<Entry>>, meta: Metadata, changes: usize },
     /// Calls that a crash or a power cut left behind. Sent once, after the start.
     Unfinished(Vec<Recording>),
     /// The folder cannot be opened at all.
@@ -54,9 +57,13 @@ impl Store {
                     match library.prepare() {
                         Ok(()) => {
                             let unfinished = Recording::unfinished(&library);
-                            let contents = contents(&library);
+                            let contents = contents(&library, 0);
                             if let News::Contents { entries, .. } = &contents {
-                                log::info!("the library is open after {:?}: {} entries", started.elapsed(), entries.len());
+                                log::info!(
+                                    "the library is open after {:?}: {} entries",
+                                    started.elapsed(),
+                                    entries.len()
+                                );
                             }
                             send(contents);
                             send(News::Unfinished(unfinished));
@@ -67,10 +74,12 @@ impl Store {
                         }
                     }
                     done();
+                    let mut changes = 0;
                     while let Ok(first) = inbox.recv() {
                         // Changes that came in together are shown together.
                         let mut next = Some(first);
                         while let Some(job) = next {
+                            changes += 1;
                             if let Err(error) = job(&library) {
                                 log::error!("{error:#}");
                                 send(News::Failed(format!("{error:#}")));
@@ -83,18 +92,19 @@ impl Store {
                                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
                             };
                         }
-                        send(contents(&library));
+                        send(contents(&library, changes));
                         done();
                     }
                 }
             })
             .expect("the system allows one more thread");
-        Self { jobs, news, pending }
+        Self { jobs, news, pending, asked: Cell::new(0) }
     }
 
     /// Changes something and then reads the library again.
     pub fn change(&self, job: impl FnOnce(&Library) -> anyhow::Result<()> + Send + 'static) {
         self.pending.fetch_add(1, Ordering::Release);
+        self.asked.set(self.asked.get() + 1);
         let _ = self.jobs.send(Box::new(job));
     }
 
@@ -103,7 +113,13 @@ impl Store {
     }
 
     pub fn news(&self) -> Option<News> {
-        self.news.try_recv().ok()
+        loop {
+            match self.news.try_recv().ok()? {
+                // Newer changes are already on their way, and on the screen. This would undo them for a moment.
+                News::Contents { changes, .. } if changes < self.asked.get() => {}
+                news => return Some(news),
+            }
+        }
     }
 
     /// Something has been asked for and is not finished yet.
@@ -112,6 +128,6 @@ impl Store {
     }
 }
 
-fn contents(library: &Library) -> News {
-    News::Contents { entries: library.entries().into_iter().map(Arc::new).collect(), meta: library.metadata() }
+fn contents(library: &Library, changes: usize) -> News {
+    News::Contents { entries: library.entries().into_iter().map(Arc::new).collect(), meta: library.metadata(), changes }
 }

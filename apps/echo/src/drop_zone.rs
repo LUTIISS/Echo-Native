@@ -23,7 +23,8 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui) {
     icon(ui.painter(), center - vec2(0.0, 36.0), icons::ARROW_DOWN, 40.0, IconStyle::Light, palette.secondary);
     let title = line(ui, &t.drop_title, font(20.0, Weight::Semibold), palette.foreground, area.width() - 32.0);
     paint(ui.painter(), title, Align2::CENTER_CENTER, center + vec2(0.0, 9.0));
-    let hint = centered(ui, &t.drop_subtitle, font(12.0, Weight::Regular), palette.secondary, area.width() - 64.0, 17.0);
+    let hint =
+        centered(ui, &t.drop_subtitle, font(12.0, Weight::Regular), palette.secondary, area.width() - 64.0, 17.0);
     let hint = paint(ui.painter(), hint, Align2::CENTER_TOP, center + vec2(0.0, 34.0));
     let top = hint.bottom() + 28.0;
     if app.download.is_some() {
@@ -40,7 +41,8 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui) {
         let once = line(ui, &t.download_hint, font(12.0, Weight::Regular), palette.secondary, area.width() - 64.0);
         paint(ui.painter(), once, Align2::CENTER_TOP, button.center_bottom() + vec2(0.0, 10.0));
     } else if let Some(missing) = app.missing_tools() {
-        let missing = centered(ui, &missing, font(12.0, Weight::Medium), palette.destructive_text, area.width() - 64.0, 17.0);
+        let missing =
+            centered(ui, &missing, font(12.0, Weight::Medium), palette.destructive_text, area.width() - 64.0, 17.0);
         paint(ui.painter(), missing, Align2::CENTER_TOP, pos2(center.x, hint.bottom() + 14.0));
     }
     if response.clicked() {

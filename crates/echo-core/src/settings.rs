@@ -1,5 +1,6 @@
 //! Preferences, kept in one JSON file in the system's application data folder.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,41 @@ pub struct Settings {
     pub call_app: Option<String>,
     /// The microphone's name. `None` follows the system default.
     pub microphone: Option<String>,
+    /// The project of the last call, a folder of the library.
+    pub call_folder: Option<String>,
+    /// Shows the text of a call while it goes on.
+    pub live_text: bool,
+    pub ai: AiSettings,
+}
+
+/// Which language model helps, and with what. Keys are not here: the system keeps them with the passwords.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AiSettings {
+    /// The name of the service, as `echo-ai` writes it. `None` means that nothing is sent anywhere.
+    pub service: Option<String>,
+    /// The models of each service that has been used, so that switching back and forth loses nothing.
+    pub models: BTreeMap<String, Models>,
+    /// The address of a server that Echo does not know.
+    pub address: Option<String>,
+    /// Hints appear by themselves when the others ask something.
+    pub auto_hints: bool,
+    /// A finished call is summed up without being asked.
+    pub auto_summary: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Models {
+    /// For hints during a call and for questions.
+    pub hints: Option<String>,
+    pub summary: Option<String>,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self { service: None, models: BTreeMap::new(), address: None, auto_hints: true, auto_summary: true }
+    }
 }
 
 impl Default for Settings {
@@ -30,6 +66,9 @@ impl Default for Settings {
             library_dir: None,
             call_app: None,
             microphone: None,
+            call_folder: None,
+            live_text: true,
+            ai: AiSettings::default(),
         }
     }
 }
