@@ -28,23 +28,26 @@ env:
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 75
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
-      # All of them, also when some fail: a run on a real Windows is rare and worth reading to the end.
+      # All of them, also when some fail: a run on a real Windows is rare and worth reading to the end. For the same
+      # reason the steps below go on after a failure. Only the release needs all of them to pass.
       - run: cargo test --no-fail-fast
         env:
           ECHO_SCREENS: ${{ github.workspace }}/screens
       # Building whisper.cpp for graphics cards needs the Vulkan SDK. The finished program is kept between runs.
       - id: tools
-        uses: actions/cache@v6
+        if: ${{ !cancelled() }}
+        uses: actions/cache/restore@v6
         with:
           path: packaging/cache
           key: tools-windows-${{ hashFiles('packaging/tools.sh', 'helpers/**') }}
-      - if: steps.tools.outputs.cache-hit != 'true'
+      - if: ${{ !cancelled() && steps.tools.outputs.cache-hit != 'true' }}
         shell: pwsh
         run: |
           $version = "1.4.304.1"
@@ -52,9 +55,22 @@ jobs:
           Start-Process .\sdk.exe -ArgumentList "--accept-licenses --default-answer --confirm-command install" -Wait
           "VULKAN_SDK=C:\VulkanSDK\$version" >> $env:GITHUB_ENV
           "C:\VulkanSDK\$version\Bin" >> $env:GITHUB_PATH
-      - run: ./packaging/windows/bundle.sh
-      # The finished programs, in a folder with Russian letters in its name. No other test here starts them.
-      - run: cargo test -p echo-core --test paths -- --ignored
+      - id: bundle
+        if: ${{ !cancelled() }}
+        run: ./packaging/windows/bundle.sh
+      # At once, so that a test that fails further down does not cost another quarter of an hour the next time.
+      - if: ${{ !cancelled() && steps.bundle.outcome == 'success' && steps.tools.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: packaging/cache
+          key: ${{ steps.tools.outputs.cache-primary-key }}
+      # What the fast tests leave out: the finished programs, in a folder with Russian letters in its name, and the
+      # password store of Windows.
+      - if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          cargo test -p echo-core --test paths -- --ignored
+          cargo test -p echo-ai --test secrets -- --ignored
         env:
           ECHO_BUILT: dist/Echo
       # What the window looks like on a real Windows, also when a test fails.
@@ -65,6 +81,7 @@ jobs:
           path: screens
           retention-days: 7
       - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         with:
           name: Echo-Windows
           path: dist/Echo-Windows.zip

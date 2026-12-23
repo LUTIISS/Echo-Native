@@ -1,0 +1,14 @@
+Looks for speech with one thread. The model is so small that more threads only wait for each other, and on a computer
+with two cores they wait for minutes.
+
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -4593,7 +4593,7 @@
+ 
+ struct whisper_vad_context_params whisper_vad_default_context_params(void) {
+     whisper_vad_context_params result = {
+-        /*.n_thread                = */ 4,
++        /*.n_thread                = */ 1,
+         /*.use_gpu                 = */ false,
+         /*.gpu_device              = */ 0,
+     };

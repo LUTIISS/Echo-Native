@@ -21,4 +21,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # VB-CABLE: whatever is played on it comes out as a microphone. Pinned, because it installs a driver.
       - uses: LABSN/sound-ci-helpers@8d23f568d34e481a2ce2bc94445795476d29b53a # v1.0.5
-      - run: cargo test -p echo-capture --test devices -- --ignored --nocapture --test-threads 1
+      # Windows gives the microphone to nobody until somebody has allowed it. First a look at how Echo says so.
+      - run: cargo test -p echo-capture --test devices -- --ignored --nocapture forbidden
+      - run: |
+          foreach ($root in "HKLM:", "HKCU:") {
+            $consent = "$root\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+            foreach ($key in $consent, "$consent\NonPackaged") {
+              New-Item $key -Force | Out-Null
+              Set-ItemProperty $key Value Allow
+            }
+          }
+      - run: cargo test -p echo-capture --test devices -- --ignored --nocapture --test-threads 1 --skip forbidden

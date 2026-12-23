@@ -1,0 +1,2 @@
+# The build scripts run in Git Bash on Windows, which does not understand its line ends.
+* text=auto eol=lf

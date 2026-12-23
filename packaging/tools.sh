@@ -25,7 +25,7 @@ ffmpeg="https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1"
 checkout() { # <folder> <repository> <commit>
     if [ ! -d "$1/.git" ]; then git init -q "$1"; fi
     git -C "$1" cat-file -e "$3^{commit}" 2> /dev/null || git -C "$1" fetch -q --depth 1 "$2" "$3"
-    git -C "$1" checkout -q --force "$3"
+    git -C "$1" -c core.autocrlf=false checkout -q --force "$3"
 }
 
 build_whisper() { # prints the folder with the finished programs
@@ -36,6 +36,7 @@ build_whisper() { # prints the folder with the finished programs
         # CMake on Windows does not know the paths of Git Bash.
         if [ "$system" = windows ]; then work=$(cygpath -m "$work"); fi
         checkout "$work" https://github.com/ggml-org/whisper.cpp "$whisper_commit"
+        git -C "$work" apply "$PWD/$ours/whisper.patch"
 
         local options=(-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF "-DWHISPER_SOURCE=$work")
         if [ "$system" = macos ]; then
