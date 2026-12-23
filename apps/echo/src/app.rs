@@ -14,7 +14,7 @@ use echo_core::documents;
 use echo_core::download::{Download, LARGE_TURBO, Model};
 use echo_core::library::new_recording_dir;
 use echo_core::live;
-use echo_core::model::{Folder, SUPPORTED_EXTENSIONS, new_id};
+use echo_core::model::{SUPPORTED_EXTENSIONS, new_id};
 use echo_core::queue::{Event, Job, Queue, Source};
 use echo_core::settings::Settings;
 use echo_core::text::{self, SpeakerNames};
@@ -131,6 +131,8 @@ pub enum Action {
         entry: String,
         name: String,
     },
+    /// Takes a recording into the memory of its project or folder, or out of it.
+    Remember(String, bool),
     CreateFolder {
         parent: Option<String>,
         name: String,
@@ -633,6 +635,10 @@ impl EchoApp {
                 let color = COLORS[self.meta.tags.len() % COLORS.len()];
                 self.store.change(move |library| toggle_tag(library, &entry, library.create_tag(&name, color)?.id));
             }
+            Action::Remember(id, remembered) => {
+                self.change_entry(&id, |entry| entry.in_project_memory = remembered);
+                self.store.change(move |library| library.set_in_project_memory(&id, remembered).map(drop));
+            }
             Action::CreateFolder { parent, name } => {
                 if let Some(parent) = &parent {
                     self.sidebar.expanded.insert(parent.clone());
@@ -1133,33 +1139,14 @@ impl EchoApp {
         if !self.settings.live_text || self.tools.live.is_none() || self.tools.model.is_none() {
             return None;
         }
-        let same_folder = |entry: &&Arc<Entry>| folder.is_some() && entry.folder_id.as_deref() == folder;
-        let earlier = |entry: &Arc<Entry>| {
-            let day = entry.created_at.get(..10).unwrap_or_default();
-            let summary = entry.summary.as_ref()?.text.clone();
-            Some(talk::Earlier { name: format!("{}, {day}", entry.base_name()), summary })
-        };
         let setup = talk::Setup {
             options: live::Options { language: self.settings.language.clone(), use_gpu: self.settings.use_gpu },
             connection: ai::connection(&self.settings, Purpose::Hints),
             library: self.library.clone(),
-            project: self.project_of(folder),
-            earlier: self.entries.iter().filter(same_folder).filter_map(earlier).take(5).collect(),
+            project: self.meta.project_of(folder).cloned(),
+            earlier: talk::earlier(&self.meta, self.entries.iter().map(Arc::as_ref), folder),
         };
         Some(Talk::start(&self.tools, setup, waker(ctx)))
-    }
-
-    /// The project a folder belongs to: the folder itself, or the nearest one around it.
-    fn project_of(&self, folder: Option<&str>) -> Option<Folder> {
-        let mut folder = self.meta.folder(folder?)?;
-        // A damaged file could make a folder its own ancestor.
-        for _ in 0..self.meta.folders.len() {
-            if folder.is_project() {
-                return Some(folder.clone());
-            }
-            folder = self.meta.folder(folder.parent_id.as_deref()?)?;
-        }
-        None
     }
 
     fn stop_call(&mut self) {
@@ -1379,7 +1366,7 @@ impl EchoApp {
 
     fn material(&self, id: &str) -> Option<Material> {
         let entry = self.entry(id)?.clone();
-        let project = self.project_of(entry.folder_id.as_deref());
+        let project = self.meta.project_of(entry.folder_id.as_deref()).cloned();
         Some(Material { entry, library: self.library.clone(), project })
     }
 

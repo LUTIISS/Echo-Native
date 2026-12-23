@@ -485,17 +485,73 @@ fn boxed(ui: &mut Ui, rect: Rect, id: &str, edit: egui::TextEdit, size: f32) -> 
 
 /// On or off. Returns the new value after a click.
 pub fn switch(ui: &Ui, right_center: Pos2, id: &str, label: &str, on: bool) -> Option<bool> {
+    Switch::new(label, on).show(ui, right_center, id).0
+}
+
+/// A switch at the right end of a row, for one that needs more than [`switch`] gives.
+pub struct Switch<'a> {
+    label: &'a str,
+    on: bool,
+    hint: Option<&'a str>,
+    is_named: bool,
+}
+
+impl<'a> Switch<'a> {
     const SIZE: Vec2 = vec2(36.0, 20.0);
-    let palette = colors(ui);
-    let rect = Rect::from_min_size(right_center - vec2(SIZE.x, SIZE.y / 2.0), SIZE);
-    let response = clickable(ui, rect.expand(6.0), ("switch", id), label);
-    response.widget_info(|| WidgetInfo::selected(Role::Switch, ui.is_enabled(), on, label));
-    let slid = ui.ctx().animate_bool_with_time(response.id.with("on"), on, FAST);
-    let track = blend(palette.border_strong, palette.foreground, slid);
-    ui.painter().rect_filled(rect, SIZE.y / 2.0, track);
-    let knob = pos2(lerp(rect.left() + 10.0..=rect.right() - 10.0, slid), rect.center().y);
-    ui.painter().circle_filled(knob, 7.0, blend(palette.canvas, palette.background, slid));
-    response.clicked().then_some(!on)
+    /// Between the name and the switch.
+    const GAP: f32 = 10.0;
+
+    pub fn new(label: &'a str, on: bool) -> Self {
+        Self { label, on, hint: None, is_named: false }
+    }
+
+    /// What the switch means, in a sentence: a tooltip for the pointer, and what a screen reader says after the name.
+    pub fn hint(mut self, hint: &'a str) -> Self {
+        self.hint = Some(hint);
+        self
+    }
+
+    /// Writes the label before the switch, where a click on it counts as well. Without room for that, the switch
+    /// stands alone and is still called by its label.
+    pub fn named(mut self, is_named: bool) -> Self {
+        self.is_named = is_named;
+        self
+    }
+
+    fn name(&self, ui: &Ui) -> Arc<Galley> {
+        line(ui, self.label, font(13.0, Weight::Regular), colors(ui).foreground, f32::INFINITY)
+    }
+
+    /// How wide the switch is with its label written before it, and without it.
+    pub fn widths(&self, ui: &Ui) -> (f32, f32) {
+        (self.name(ui).size().x + Self::GAP + Self::SIZE.x, Self::SIZE.x)
+    }
+
+    /// Returns the new value after a click, and the place that the switch takes together with its label.
+    pub fn show(self, ui: &Ui, right_center: Pos2, id: &str) -> (Option<bool>, Rect) {
+        let palette = colors(ui);
+        let rect = Rect::from_min_size(right_center - vec2(Self::SIZE.x, Self::SIZE.y / 2.0), Self::SIZE);
+        let name = self.is_named.then(|| self.name(ui));
+        let place = match &name {
+            Some(name) => rect.with_min_x(rect.left() - Self::GAP - name.size().x),
+            None => rect,
+        };
+        let mut response = clickable(ui, place.expand(6.0), ("switch", id), self.label);
+        response.widget_info(|| WidgetInfo::selected(Role::Switch, ui.is_enabled(), self.on, self.label));
+        if let Some(hint) = self.hint {
+            // egui also hands the words of a tooltip to screen readers, as what is said after the name.
+            response = response.on_hover_text(hint);
+        }
+        if let Some(name) = name {
+            paint(ui.painter(), name, Align2::LEFT_CENTER, place.left_center());
+        }
+        let slid = ui.ctx().animate_bool_with_time(response.id.with("on"), self.on, FAST);
+        let track = blend(palette.border_strong, palette.foreground, slid);
+        ui.painter().rect_filled(rect, Self::SIZE.y / 2.0, track);
+        let knob = pos2(lerp(rect.left() + 10.0..=rect.right() - 10.0, slid), rect.center().y);
+        ui.painter().circle_filled(knob, 7.0, blend(palette.canvas, palette.background, slid));
+        (response.clicked().then_some(!self.on), place)
+    }
 }
 
 /// Parts of a screen, side by side. A part may have a number after its name, such as how many notes it holds.

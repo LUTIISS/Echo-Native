@@ -127,7 +127,8 @@ impl Project {
         introduction
     }
 
-    fn readable(&self) -> impl Iterator<Item = &Document> {
+    /// The documents that have text. Only these can be told to a model: whole, or by their beginnings and passages.
+    pub fn readable(&self) -> impl Iterator<Item = &Document> {
         self.documents.iter().filter(|document| !document.text.is_empty())
     }
 

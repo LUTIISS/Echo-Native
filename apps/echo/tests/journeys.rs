@@ -6,7 +6,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{ANSWER, Screen, connected};
+use common::{ANSWER, Screen, connected, id, sum_up};
 use echo::app::{Action, Call, Status, View};
 use echo::talk;
 use echo_capture::Recorder;
@@ -106,6 +106,138 @@ fn a_call_from_the_first_click_to_its_summary() {
     assert!(!folder.join("mic.wav").exists() && !folder.join("system.wav").exists(), "and the raw tracks are gone");
     assert_eq!(screen.names().len(), 8);
     assert!(screen.app().call.is_none() && screen.app().talk.is_none() && screen.app().live.is_none());
+}
+
+/// A project remembers its calls for the model of the next one. What the user has taken out of that memory never
+/// reaches a model. The stand-in for Claude Code says back what it was told, word for word.
+#[test]
+fn a_call_in_a_project_tells_the_model_what_the_project_remembers() {
+    let dir = tempfile::tempdir().unwrap();
+    // Nobody asks anything in this call, so the only question is the one that is typed below.
+    std::fs::write(dir.path().join("whisper-live-says"), "Добрый день.\nЗдравствуйте.\n").unwrap();
+    let mut screen = Screen::with_tools(true, tools(dir.path()));
+    connected(&mut screen);
+    screen.app().recorder = Recorder::start_made_up;
+
+    // "Работа" is a project with one document. Two recordings lie in "Созвоны" inside it, and the interview joins
+    // them in the project itself. The lecture is in "Учёба", which is no project.
+    let brief = dir.path().join("Бриф.txt");
+    std::fs::write(&brief, "Срок 12 дней").unwrap();
+    let library = screen.app().library.clone();
+    library.set_project(&id(901), "Редизайн карточки товара".into(), vec![brief]).unwrap();
+    library.move_to_folder(&id(2), Some(&id(901))).unwrap();
+    sum_up(&mut screen, &[1, 2, 5, 6]);
+    // The user takes the oldest one out, with the switch of that recording.
+    screen.act(Action::Show(View::Entry(id(6))));
+    screen.click("В памяти проекта");
+    assert!(!library.entry(&id(6)).unwrap().in_project_memory);
+
+    // The next call of the project is recorded into "Созвоны".
+    screen.app().settings.call_folder = Some(id(902));
+    screen.click("Записать созвон");
+    screen.click("Начать запись");
+    screen.wait("the recorder", |app| matches!(app.call, Some(Call::Running(..))));
+    screen.act(Action::Help(talk::Kind::Aside("stand-in, say it back".into())));
+    screen.wait("the answer", |app| {
+        let hints = &app.talk.as_ref().unwrap().hints;
+        hints.last().is_some_and(|hint| hint.state == talk::State::Done)
+    });
+    let talk = screen.app().talk.as_ref().unwrap();
+    let told = talk.hints.last().unwrap().answer.clone();
+    assert!(told.starts_with("# Project: Работа\n\nРедизайн карточки товара\n"), "{told}");
+    assert!(told.contains("\n## Бриф.txt\nСрок 12 дней\n"), "the document of the project:\n{told}");
+    let place = |words: &str| told.find(words).unwrap_or_else(|| panic!("{words:?} is missing in:\n{told}"));
+    let (first, second) = (
+        place("\n## Созвон по редизайну, 2026-12-22\n## Кратко\nИтоги записи 1: берём первый вариант."),
+        place("\n## Интервью с пользователем, 2026-12-22\n## Кратко\nИтоги записи 2: берём первый вариант."),
+    );
+    assert!(place("# Notes from earlier calls of this project, the newest first") < first && first < second, "{told}");
+    assert!(!told.contains("Планёрка") && !told.contains("Итоги записи 6"), "taken out of the memory:\n{told}");
+    assert!(!told.contains("Лекция") && !told.contains("Итоги записи 5"), "of no project:\n{told}");
+    // The numbers for the screen are the numbers of what was told.
+    assert_eq!(talk.known(), Some(talk::Known { documents: 1, calls: 2 }));
+
+    // This call ends in the same folder, and once it is summed up the project remembers it as well.
+    screen.click("Остановить");
+    screen.wait("the call in the library", |app| {
+        app.call.is_none()
+            && app.sessions.is_empty()
+            && app.entries.first().is_some_and(|entry| entry.summary.is_some())
+    });
+    let call = newest(&mut screen);
+    assert_eq!((call.folder_id.as_deref(), call.in_project_memory), (Some(id(902).as_str()), true));
+    let app = screen.app();
+    assert_eq!(app.meta.remembers(&call).map(|project| project.name.as_str()), Some("Работа"));
+    let remembered: Vec<&str> = app
+        .meta
+        .memory(&id(901), app.entries.iter().map(|entry| entry.as_ref()))
+        .map(|entry| entry.base_name())
+        .collect();
+    assert_eq!(
+        remembered.len(),
+        3,
+        "the new call and the two from before, not the one that was taken out: {remembered:?}"
+    );
+    assert!(!remembered.contains(&"Планёрка"));
+}
+
+/// A folder that is no project remembers its own calls, as it did before a recording could be taken out of a memory.
+/// There are no documents then, and the numbers for the screen say so.
+#[test]
+fn a_call_in_a_folder_that_is_no_project_tells_the_model_about_the_earlier_calls_of_that_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("whisper-live-says"), "Добрый день.\nЗдравствуйте.\n").unwrap();
+    let mut screen = Screen::with_tools(true, tools(dir.path()));
+    connected(&mut screen);
+    screen.app().recorder = Recorder::start_made_up;
+
+    // Nothing in the made-up library is a project. "Созвоны" holds two recordings, and the voice note joins them.
+    // The lecture is in another folder, "Учёба", and the interview in none.
+    let library = screen.app().library.clone();
+    library.move_to_folder(&id(3), Some(&id(902))).unwrap();
+    sum_up(&mut screen, &[1, 2, 3, 5, 6]);
+    // The user takes the voice note out, with the switch that a recording in a folder has.
+    screen.act(Action::Show(View::Entry(id(3))));
+    screen.click("В памяти проекта");
+    assert!(!library.entry(&id(3)).unwrap().in_project_memory);
+
+    screen.app().settings.call_folder = Some(id(902));
+    screen.click("Записать созвон");
+    screen.click("Начать запись");
+    screen.wait("the recorder", |app| matches!(app.call, Some(Call::Running(..))));
+    screen.act(Action::Help(talk::Kind::Aside("stand-in, say it back".into())));
+    screen.wait("the answer", |app| {
+        let hints = &app.talk.as_ref().unwrap().hints;
+        hints.last().is_some_and(|hint| hint.state == talk::State::Done)
+    });
+    let talk = screen.app().talk.as_ref().unwrap();
+    let told = talk.hints.last().unwrap().answer.clone();
+    assert!(told.starts_with("# Notes from earlier calls"), "no project and no documents come first:\n{told}");
+    let place = |words: &str| told.find(words).unwrap_or_else(|| panic!("{words:?} is missing in:\n{told}"));
+    let (first, second) = (
+        place("\n## Созвон по редизайну, 2026-12-22\n## Кратко\nИтоги записи 1: берём первый вариант."),
+        place("\n## Планёрка, 2026-12-07\n## Кратко\nИтоги записи 6: берём первый вариант."),
+    );
+    assert!(first < second, "the newest first:\n{told}");
+    assert!(
+        !told.contains("Голосовая заметка") && !told.contains("Итоги записи 3"),
+        "taken out of the memory:\n{told}"
+    );
+    assert!(!told.contains("Лекция") && !told.contains("Итоги записи 5"), "of another folder:\n{told}");
+    assert!(!told.contains("Интервью") && !told.contains("Итоги записи 2"), "of no folder:\n{told}");
+    assert_eq!(talk.known(), Some(talk::Known { documents: 0, calls: 2 }));
+
+    // This call ends in the same folder, and once it is summed up the folder remembers it as well.
+    screen.click("Остановить");
+    screen.wait("the call in the library", |app| {
+        app.call.is_none()
+            && app.sessions.is_empty()
+            && app.entries.first().is_some_and(|entry| entry.summary.is_some())
+    });
+    let call = newest(&mut screen);
+    let app = screen.app();
+    assert_eq!(app.meta.remembers(&call).map(|folder| folder.name.as_str()), Some("Созвоны"));
+    assert_eq!(app.meta.memory(&id(902), app.entries.iter().map(|entry| entry.as_ref())).count(), 3);
 }
 
 #[test]

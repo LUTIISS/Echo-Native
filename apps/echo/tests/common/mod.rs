@@ -10,6 +10,7 @@ use echo::app::Action;
 use echo::record::Live;
 use echo_ai::chat::Model;
 use echo_capture::{App, TrackStatus};
+use echo_core::Summary;
 use echo_core::live::Text;
 use echo_core::settings::Settings;
 use echo_core::tools::Tools;
@@ -339,6 +340,18 @@ impl Screen {
         self.settle();
     }
 
+    /// Takes whatever is at one point with the mouse and lets it go at another: an edge that can be moved.
+    pub fn pull(&mut self, from: egui::Pos2, to: egui::Pos2) {
+        self.harness.hover_at(from);
+        self.harness.drag_at(from);
+        for step in 1..=4 {
+            self.harness.hover_at(from + (to - from) * (step as f32 / 4.0));
+        }
+        self.harness.run_steps(2);
+        self.harness.drop_at(to);
+        self.settle();
+    }
+
     /// The names of the recordings that can be seen in the list on the left, from the top.
     pub fn listed(&mut self) -> Vec<String> {
         let today = self.app().today();
@@ -386,6 +399,15 @@ impl Picture {
         let inside = (top..bottom).flat_map(|y| (left..right).map(move |x| (x, y)));
         inside.filter(|(x, y)| is_wanted([0, 1, 2].map(|part| self.0.get_pixel(*x, *y)[part]))).count()
     }
+
+    /// Whether `place` looks the same in both pictures, dot for dot: nothing there was moved, cut or painted over.
+    pub fn is_same(&self, other: &Self, place: egui::Rect) -> bool {
+        let dot = |point: f32, most: u32| ((point * 2.0).round().max(0.0) as u32).min(most);
+        let (width, height) = (self.0.width().min(other.0.width()), self.0.height().min(other.0.height()));
+        let mut dots = (dot(place.top(), height)..dot(place.bottom(), height))
+            .flat_map(|y| (dot(place.left(), width)..dot(place.right(), width)).map(move |x| (x, y)));
+        dots.all(|(x, y)| self.0.get_pixel(x, y) == other.0.get_pixel(x, y))
+    }
 }
 
 /// A color as designers write it, for [`Picture::dots`]: `is(0xf5d90a)`.
@@ -421,6 +443,28 @@ pub fn connected(screen: &mut Screen) {
     let app = screen.app();
     app.settings.ai.service = Some("claude".into());
     app.ai.state = State::Ready(models.map(|(id, name)| Model { id: id.into(), name: name.into() }).to_vec());
+}
+
+/// Makes folders of the made-up library projects: a few words about each are enough for that.
+pub fn projects(screen: &mut Screen, folders: &[u32]) {
+    let library = screen.app().library.clone();
+    for folder in folders {
+        library
+            .set_project(&id(*folder), "Редизайн карточки товара. Решения принимает Марина.".into(), Vec::new())
+            .unwrap();
+    }
+    screen.act(Action::OpenLibrary);
+}
+
+/// Gives recordings of the made-up library what a model would have written about them.
+pub fn sum_up(screen: &mut Screen, entries: &[u32]) {
+    let library = screen.app().library.clone();
+    for entry in entries {
+        let text = format!("## Кратко\nИтоги записи {entry}: берём первый вариант. [00:01]");
+        let summary = Summary { text, model: "Claude Opus".into(), created_at: "2026-12-22T17:05:00Z".into() };
+        library.set_summary(&id(*entry), summary).unwrap();
+    }
+    screen.act(Action::OpenLibrary);
 }
 
 pub fn call_text(screen: &mut Screen) -> Text {

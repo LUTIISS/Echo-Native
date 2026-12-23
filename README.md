@@ -27,9 +27,11 @@ Optional. Without one Echo records, writes down and exports. Settings, AI connec
 | Ollama or LM Studio | A model on this computer. Then the text stays here too |
 | Any server that speaks the OpenAI API | Its address |
 
-During a call the model sees the text of both sides, the documents of the project and the summaries of its earlier calls. It answers when the others ask something (this can be switched off), when you press "Hint" (Ctrl+Option+H on a Mac, Ctrl+Alt+H on Windows, also while the browser is in front), or when you type a question. After the call it writes a summary with decisions, tasks and open questions.
+During a call the model sees the text of both sides, the documents of the project and what is remembered there: the summaries of the earlier recordings, the newest first. It answers when the others ask something (this can be switched off), when you press "Hint" (Ctrl+Option+H on a Mac, Ctrl+Alt+H on Windows, also while the browser is in front), or when you type a question. After the call it writes a summary with decisions, tasks and open questions.
 
-A folder becomes a project through its menu: a few words about it, and files or whole folders with documents (PDF, Word, PowerPoint, Excel, plain text). They are read on this computer.
+A folder becomes a project through its menu: a few words about it, and files or whole folders with documents (PDF, Word, PowerPoint, Excel, plain text). They are read on this computer. The folders inside it belong to it, unless they are projects themselves.
+
+Every recording that lies in a folder has a switch at the right end of its title, "In project memory". The memory belongs to the project of the folder, with everything in it, or, outside every project, to the folder alone. Taken out, the summary of a recording is not shown to a model again, in any later call there. The list on the left says which recordings are remembered. Until a recording has a summary there is nothing of it to remember, and a recording in no folder is in nobody's memory.
 
 ## Develop
 
@@ -80,7 +82,7 @@ The fast tests run the same way on a Mac and on Windows, and they keep to their 
 | `apps/echo/tests/journeys.rs` | A whole call and a whole file, from the first click to the library, with every part in its place |
 | `apps/echo/tests/screens.rs` | Every screen in both themes and four languages, as pictures |
 | `apps/echo/tests/first_run.rs` | A new computer: the three first steps, the download of the model and what a failed one says |
-| `apps/echo/tests/{files,call,list,reading,settings}.rs` | One area each, by clicking: what is taken and refused, questions before anything is lost, the small window, picking and moving, restarts, every kind of file that a recording is saved as |
+| `apps/echo/tests/{files,call,list,reading,settings}.rs` | One area each, by clicking: what is taken and refused, questions before anything is lost, the small window, picking and moving, restarts, every kind of file that a recording is saved as, the memory of a project |
 | `crates/echo-core/tests` | The library on disk, the queue, interrupted calls, any path, and the documents for export, read back by Echo's own reader |
 | `crates/echo-ai/tests` | Every service and every program of a subscription, against local stand-ins |
 | `crates/echo-capture` | Tracks, clocks and devices that disappear, with made-up sound |
@@ -91,7 +93,7 @@ The fast tests run the same way on a Mac and on Windows, and they keep to their 
 
 - **egui, from crates.io.** It draws every pixel itself, so the app looks the same everywhere. The ArtCraft libraries are not used: they build on their own forks of egui and winit, and we would have to follow every step of those forks.
 - **The core has no interface.** Widgets and iPhone apps can only be written in Swift. They can sit on `echo-core` later without a rewrite.
-- **The library format has not changed.** Both apps can open the same folder. Unknown fields survive an edit, files are replaced atomically, and a damaged file is skipped, never overwritten.
+- **The library format has not changed.** Both apps can open the same folder. Unknown fields survive an edit, files are replaced atomically, and a damaged file is skipped, never overwritten. What this app adds is written only where it says something: a recording that was taken out of the memory of its project or folder has `inProjectMemory: false` in its file, and one that is in has nothing.
 - **Programs instead of linked libraries** for ffmpeg and whisper.cpp. A crash in a decoder or a model does not take a recording down.
 - **Both sides of a call are separate tracks.** "Me" and "Others" are known without a model. Words that reach the microphone through the speakers are removed from "Me".
 - **Tracks are plain WAV while recording,** with a header that is brought up to date every two seconds. After a crash the call is found and finished at the next start. A lock in its folder shows that a call is still being recorded or worked on, also to a second Echo.
@@ -104,6 +106,7 @@ The fast tests run the same way on a Mac and on Windows, and they keep to their 
 - **Exported documents are written by hand.** Markdown, Word and PDF leave `echo-core` as text or bytes, so any interface can offer them. The words around the recording come with the request: the window passes the names of the speakers, the headings, the date and the length in its own language. A PDF is put together with `pdf-writer` and `subsetter` and holds only the letters it uses. They come from static cuts of Inter, because a PDF cannot hold a variable font. Every sign has a number of its own in the file, so what is copied or searched there is what was said. The times stand close to their text, and so do the signs of a list: further apart, Preview and Safari read them as a separate column.
 - **In Word and PDF the summary stands before the conversation.** The first page says what was decided, and the lines below it say how. Markdown has the lines first, then the summary and the questions. In Word a point of a list is a plain paragraph with its sign written out, and no tab follows that sign: the previews of macOS and iOS make every tab half an inch wide, which suits a time and would tear a point from its sign.
 - **The menu of "Export" only asks where the file shall go.** The file is made and written on a thread of its own, and the window says when it is there, or why it is not. Tests answer in the place of the save dialog (`EchoApp::save_dialog`), so none of them opens one.
+- **A project remembers what the user lets it.** The model of a call gets the summary of every recording that is in the memory of the project, the newest first, as far as its room allows: the oldest are the ones that do not fit. A folder that is no project and lies in none remembers its own recordings in the same way, as it did before there was a switch. A recording takes its answer along when it is moved, so it is in the memory of its new place if it was in before. `talk::known` counts the documents and the earlier calls that a model is really told, after that limit, and a number on a screen comes from there, so it is never a guess.
 - **Documents go in whole up to 200 KB.** Longer ones are searched, and only the passages that fit the question are sent. A second Echo without a window reads them (`--read-document`), because a broken PDF can end the program that opens it.
 - **The window does not have to be seen.** During a call the browser covers Echo, and then nothing is drawn. Everything that a call needs happens in `EchoApp::work`, not in the screens.
 - **Echo is visible to everybody.** The small window during a call can be seen when the screen is shared. That is on purpose.

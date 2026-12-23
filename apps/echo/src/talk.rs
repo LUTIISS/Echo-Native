@@ -1,9 +1,9 @@
 //! What happens around a call while it is being recorded: its text, and the hints.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use echo_ai::chat::{Connection, Effort, Problem};
@@ -11,9 +11,9 @@ use echo_ai::{Assistant, Event, Role, prompts};
 use echo_capture::{Heard, Listener, Side};
 use echo_core::documents::Project;
 use echo_core::live::{self, Live, Sound};
-use echo_core::model::Folder;
+use echo_core::model::{Folder, Metadata};
 use echo_core::text::{self, SpeakerNames};
-use echo_core::{Library, Note, Segment, Speaker};
+use echo_core::{Entry, Library, Note, Segment, Speaker};
 
 /// What the models call the two sides. They are told so in `echo_ai::prompts`.
 const NAMES: Option<SpeakerNames> = Some(SpeakerNames { me: "Me", others: "Others" });
@@ -38,6 +38,8 @@ pub struct Talk {
     earlier: Vec<Earlier>,
     /// The assistant knows the documents from the beginning, as far as they fit into `room`.
     knows_project: Arc<AtomicBool>,
+    /// The notes of how many earlier calls the assistant was given. Empty until it has been given them.
+    told: Arc<OnceLock<usize>>,
     room: usize,
     /// Passages that the assistant has been shown since then.
     shown: HashSet<String>,
@@ -90,11 +92,21 @@ impl Hint {
     }
 }
 
-/// What the assistant needs to know about earlier calls of the same project.
-#[derive(Clone)]
+/// What the assistant needs to know about earlier calls of the same project, or of the same folder without one.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Earlier {
     pub name: String,
     pub summary: String,
+}
+
+/// How much a model is told before the first word of a call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Known {
+    /// The documents of the project that could be read. The model has them whole, or their beginnings and, with
+    /// every question, the passages that matter. A folder that is no project has none.
+    pub documents: usize,
+    /// The earlier calls whose notes it was given: those that fit into its room, not all that are in the memory.
+    pub calls: usize,
 }
 
 /// How a call begins.
@@ -167,14 +179,17 @@ impl Talk {
         (self.assistant, self.problem, self.waiting) = (None, None, None);
         let Some(connection) = connection else { return };
         let room = background_room(&connection);
-        let knows_project = Arc::new(AtomicBool::new(false));
-        (self.room, self.knows_project) = (room, knows_project.clone());
+        let (knows_project, told) = (Arc::new(AtomicBool::new(false)), Arc::new(OnceLock::new()));
+        (self.room, self.knows_project, self.told) = (room, knows_project.clone(), told.clone());
         self.untold = self.text.phrases.clone();
         self.shown.clear();
         let (project, earlier) = (self.project.clone(), self.earlier.clone());
         let background = move || {
             let project = project.or_else(|| opened?.recv_timeout(PATIENCE).ok());
             knows_project.store(project.is_some(), Ordering::Relaxed);
+            let known = known(project.as_deref(), &earlier, room);
+            let _ = told.set(known.calls);
+            log::info!("the assistant knows {} documents and {} earlier calls", known.documents, known.calls);
             background(project.as_deref(), &earlier, room)
         };
         let role =
@@ -203,6 +218,15 @@ impl Talk {
 
     pub fn connection(&self) -> Option<&Connection> {
         self.connection.as_ref()
+    }
+
+    /// How much the assistant of this call knows besides the call itself, for a screen that wants to say so. `None`
+    /// without an assistant, and until it has been told: a project with many documents takes a moment to open.
+    pub fn known(&self) -> Option<Known> {
+        self.assistant.as_ref()?;
+        let calls = *self.told.get()?;
+        // Documents that were opened too late for the beginning still reach the assistant, with its questions.
+        Some(Known { documents: known(self.project.as_deref(), &[], self.room).documents, calls })
     }
 
     /// Takes in what has happened since the last frame.
@@ -361,18 +385,64 @@ pub fn background_room(connection: &Connection) -> usize {
     (connection.room() / 3).min(200_000)
 }
 
+/// What a call in this folder tells its model about earlier calls: the notes of every recording that the project of
+/// the folder remembers, the newest first. A folder outside every project remembers its own recordings, and a call
+/// that goes into no folder has no earlier calls.
+pub fn earlier<'a>(
+    meta: &'a Metadata,
+    entries: impl IntoIterator<Item = &'a Entry>,
+    folder: Option<&str>,
+) -> Vec<Earlier> {
+    let Some(keeper) = meta.memory_of(folder) else { return Vec::new() };
+    let mut remembered: Vec<&Entry> = meta.memory(&keeper.id, entries).collect();
+    remembered.sort_by(|one, other| other.created_at.cmp(&one.created_at));
+    let notes = |entry: &Entry| {
+        let day = entry.created_at.get(..10).unwrap_or_default();
+        let summary = entry.summary.as_ref()?.text.clone();
+        Some(Earlier { name: format!("{}, {day}", entry.base_name()), summary })
+    };
+    remembered.into_iter().filter_map(notes).collect()
+}
+
+const EARLIER: &str = "\n# Notes from earlier calls of this project, the newest first\n";
+
+/// The notes of an earlier call as they stand in the background.
+fn chapter(call: &Earlier) -> String {
+    format!("\n## {}\n{}\n", call.name, call.summary)
+}
+
+/// The earlier calls whose notes a model with this much room is given, behind `taken` bytes about the project itself.
+/// The newest come first, so the oldest are the ones that are left out. Together with the project they may take a
+/// quarter more than the room.
+fn fitting(taken: usize, earlier: &[Earlier], room: usize) -> &[Earlier] {
+    let mut length = taken + EARLIER.len();
+    let has_room = |call: &&Earlier| {
+        let before = length;
+        length += chapter(call).len();
+        before + call.summary.len() <= room + room / 4
+    };
+    &earlier[..earlier.iter().take_while(has_room).count()]
+}
+
 pub fn background(project: Option<&Project>, earlier: &[Earlier], room: usize) -> String {
     let mut background = project.map(|project| project.background(room)).unwrap_or_default();
+    let earlier = fitting(background.len(), earlier, room);
+    // Notes are not announced when there is no room for a single one.
     if !earlier.is_empty() {
-        background += "\n# Notes from earlier calls of this project, the newest first\n";
+        background += EARLIER;
     }
-    for call in earlier {
-        if background.len() + call.summary.len() > room + room / 4 {
-            break;
-        }
-        background += &format!("\n## {}\n{}\n", call.name, call.summary);
-    }
+    earlier.iter().for_each(|call| background += &chapter(call));
     background
+}
+
+/// How many documents and how many earlier calls [`background`] tells a model with this much room. Whatever shows or
+/// writes down such a number asks here, so that it is the number of what the model really gets.
+pub fn known(project: Option<&Project>, earlier: &[Earlier], room: usize) -> Known {
+    let documents = project.map_or(0, |project| project.readable().count());
+    // Without earlier calls nothing has to be measured, and a screen may ask for every picture it draws.
+    let taken = || project.map_or(0, |project| project.background(room).len());
+    let calls = if earlier.is_empty() { 0 } else { fitting(taken(), earlier, room).len() };
+    Known { documents, calls }
 }
 
 /// The sentences of a phrase that ask something. Short ones, such as "Yes?" or "Really?", need no help.
@@ -555,5 +625,165 @@ mod tests {
         assert!(text.contains("## Созвон 1\nДоговорились") && text.contains("Созвон 2"));
         assert!(!background(None, &[earlier("Созвон 1"), earlier("Созвон 2")], 100).contains("Созвон 2"));
         assert_eq!(background(None, &[], 100), "");
+        // Without room for a single call the notes are not announced either.
+        assert_eq!(background(None, &[earlier("Созвон 1")], 10), "");
+    }
+
+    /// The project "shop" with a folder inside it, and two folders that belong to no project, one inside the other.
+    fn folders() -> Metadata {
+        let json = r#"{"folders": [
+            {"id": "shop", "name": "Магазин", "createdAt": "", "about": "Редизайн магазина"},
+            {"id": "calls", "name": "Созвоны", "createdAt": "", "parentId": "shop"},
+            {"id": "private", "name": "Личное", "createdAt": ""},
+            {"id": "diary", "name": "Дневник", "createdAt": "", "parentId": "private"}
+        ]}"#;
+        serde_json::from_str(json).unwrap()
+    }
+
+    /// A recording made on a day of December, with what a model wrote about it.
+    fn recording(name: &str, day: u32, folder: &str) -> Entry {
+        let json = format!(
+            r#"{{"id": "{name}", "fileName": "{name}.m4a", "createdAt": "2026-12-{day:02}T09:30:00.000Z",
+                "folderId": "{folder}", "summary": {{"text": "Итоги: {name}", "model": "", "createdAt": ""}}}}"#
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    fn names(earlier: &[Earlier]) -> Vec<&str> {
+        earlier.iter().map(|call| call.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_call_is_told_what_its_project_remembers_the_newest_first_and_nothing_that_was_taken_out() {
+        let meta = folders();
+        // In no order at all: the library sorts its recordings, and a screen may show them in another order.
+        let mut entries = vec![
+            recording("Планёрка", 7, "shop"),
+            recording("Демо", 21, "calls"),
+            recording("Убрали из памяти", 22, "shop"),
+            recording("Интервью", 14, "shop"),
+            recording("Без итогов", 20, "shop"),
+            recording("Личное", 23, "private"),
+        ];
+        entries[2].in_project_memory = false;
+        entries[4].summary = None;
+
+        let told = earlier(&meta, &entries, Some("shop"));
+        assert_eq!(names(&told), ["Демо, 2026-12-21", "Интервью, 2026-12-14", "Планёрка, 2026-12-07"]);
+        let text = background(None, &told, 10_000);
+        assert!(text.contains("\n## Демо, 2026-12-21\nИтоги: Демо\n"), "{text}");
+        let place = |name: &str| text.find(name).unwrap_or_else(|| panic!("{name} is missing in:\n{text}"));
+        assert!(place("Демо") < place("Интервью") && place("Интервью") < place("Планёрка"), "the newest first");
+        // What was taken out, what has no summary, and what lies in a folder outside the project.
+        for left_out in ["Убрали из памяти", "Без итогов", "Личное"] {
+            assert!(!text.contains(left_out), "{left_out} is in:\n{text}");
+        }
+        // A call in a folder of the project is a call of the project.
+        assert_eq!(earlier(&meta, &entries, Some("calls")), told);
+
+        // Taken back in, and the one with the newest day is told first.
+        entries[2].in_project_memory = true;
+        let told = earlier(&meta, &entries, Some("shop"));
+        assert_eq!(names(&told)[..2], ["Убрали из памяти, 2026-12-22", "Демо, 2026-12-21"]);
+        assert!(background(None, &told, 10_000).contains("## Убрали из памяти, 2026-12-22\nИтоги: Убрали из памяти"));
+
+        // A call that goes into no folder, or into one that is gone, has no earlier calls.
+        assert_eq!(earlier(&meta, &entries, None), []);
+        assert_eq!(earlier(&meta, &entries, Some("no such folder")), []);
+    }
+
+    /// Outside every project a folder remembers its own recordings, as it did before a recording could be taken out.
+    #[test]
+    fn a_call_in_a_folder_of_no_project_is_told_about_the_earlier_calls_of_that_folder() {
+        let meta = folders();
+        let mut entries = vec![
+            recording("Врач", 3, "private"),
+            recording("Банк", 19, "private"),
+            recording("Убрали из памяти", 12, "private"),
+            recording("Без итогов", 21, "private"),
+            recording("Запись в дневнике", 22, "diary"),
+            recording("Планёрка", 7, "shop"),
+            recording("Без папки", 23, "private"),
+        ];
+        entries[2].in_project_memory = false;
+        entries[3].summary = None;
+        entries[6].folder_id = None;
+
+        let told = earlier(&meta, &entries, Some("private"));
+        assert_eq!(names(&told), ["Банк, 2026-12-19", "Врач, 2026-12-03"], "the newest first, and no others");
+        let text = background(None, &told, 10_000);
+        assert!(text.contains("\n## Банк, 2026-12-19\nИтоги: Банк\n\n## Врач, 2026-12-03\nИтоги: Врач\n"), "{text}");
+        for left_out in ["Убрали из памяти", "Без итогов", "Запись в дневнике", "Планёрка", "Без папки"]
+        {
+            assert!(!text.contains(left_out), "{left_out} is in:\n{text}");
+        }
+        // The number for a screen is true here as well: no documents, and the calls that were really given.
+        assert_eq!(known(None, &told, 10_000), Known { documents: 0, calls: 2 });
+        let little = 80;
+        assert_eq!(known(None, &told, little), Known { documents: 0, calls: 1 }, "one fits, so one is counted");
+        let text = background(None, &told, little);
+        assert!(text.contains("## Банк") && !text.contains("## Врач"), "and it is the newest one:\n{text}");
+
+        // Each folder keeps its own: the one inside it, and the project next to it.
+        assert_eq!(names(&earlier(&meta, &entries, Some("diary"))), ["Запись в дневнике, 2026-12-22"]);
+        assert_eq!(names(&earlier(&meta, &entries, Some("shop"))), ["Планёрка, 2026-12-07"]);
+        // Back in the memory, the recording is told again.
+        entries[2].in_project_memory = true;
+        assert_eq!(names(&earlier(&meta, &entries, Some("private"))).len(), 3);
+    }
+
+    /// A project with two documents that can be read and one that cannot.
+    fn project(dir: &std::path::Path) -> Project {
+        let files = dir.join("Документы");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("Бриф.txt"), "Срок 12 дней. ".repeat(40)).unwrap();
+        std::fs::write(files.join("Смета.md"), "Цена 180 000").unwrap();
+        std::fs::write(files.join("Скан.pdf"), "not a pdf").unwrap();
+        let library = Library::open(dir.join("library")).unwrap();
+        let folder = library.create_folder("Пекарня", None).unwrap();
+        Project::open(&library, &Folder { documents: vec![files], ..folder }, |_, _| {}).unwrap()
+    }
+
+    #[test]
+    fn what_a_model_knows_is_counted_as_it_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project(dir.path());
+        let call = |number: usize| Earlier {
+            name: format!("Созвон {number}"), summary: "Договорились. ".repeat(20)
+        };
+        let calls: Vec<Earlier> = (1..=6).map(call).collect();
+        assert_eq!(known(None, &[], 10_000), Known::default());
+        assert_eq!(known(Some(&project), &[], 10_000), Known { documents: 2, calls: 0 }, "only what could be read");
+        assert_eq!(known(Some(&project), &calls, 100_000), Known { documents: 2, calls: 6 }, "everything fits");
+        assert_eq!(known(None, &calls, 0), Known::default(), "nothing fits");
+
+        // Whatever the room is, the number of calls is the number of calls that the model is told about, and the
+        // newest are the ones that stay.
+        let mut seen = std::collections::BTreeSet::new();
+        for room in (0..6000).step_by(50) {
+            for project in [None, Some(&project)] {
+                let (text, known) = (background(project, &calls, room), known(project, &calls, room));
+                let told = calls.iter().take_while(|call| text.contains(&format!("\n## {}\n", call.name))).count();
+                assert_eq!(known.calls, told, "{room} bytes:\n{text}");
+                assert_eq!(text.matches("\n## Созвон ").count(), told, "{room} bytes: none but the newest");
+                assert_eq!(text.contains(EARLIER), told > 0, "{room} bytes: notes are announced only if some follow");
+                assert_eq!(known.documents, if project.is_some() { 2 } else { 0 }, "a passage can come from each");
+                seen.insert(told);
+            }
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 6], "every number was looked at");
+        // The documents come first, so behind them there is room for fewer calls.
+        let room = 1500;
+        assert!(known(Some(&project), &calls, room).calls < known(None, &calls, room).calls);
+    }
+
+    /// A call that has no model gives nothing to anybody, so it has no number to show.
+    #[test]
+    fn a_call_without_a_model_knows_nothing() {
+        let talk = Talk {
+            earlier: vec![Earlier { name: "Созвон".into(), summary: "Итоги".into() }],
+            ..Talk::default()
+        };
+        assert_eq!(talk.known(), None);
     }
 }

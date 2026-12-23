@@ -194,6 +194,11 @@ impl Library {
         self.update(id, |entry| entry.tag_ids = tag_ids)
     }
 
+    /// Takes a recording out of the memory of its project or folder, or back into it.
+    pub fn set_in_project_memory(&self, id: &str, remembered: bool) -> Result<Entry> {
+        self.update(id, |entry| entry.in_project_memory = remembered)
+    }
+
     /// Fills in what a transcription has found out. Whatever the user has changed in the meantime stays.
     pub(crate) fn set_transcript(&self, id: &str, change: impl FnOnce(&mut Entry)) -> Result<Entry> {
         let entry = self.update(id, change)?;

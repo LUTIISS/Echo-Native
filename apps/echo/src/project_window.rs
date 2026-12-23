@@ -11,6 +11,7 @@ use egui::{Align2, Color32, Frame, Id, Modal, Rect, ScrollArea, Stroke, Ui, Vec2
 
 use crate::app::{Action, EchoApp, strip};
 use crate::i18n::fill;
+use crate::talk;
 use crate::theme::{IconStyle, Weight, colors, font, icons, radius};
 use crate::widgets::{self, Button, ButtonKind, icon, line, paint, paragraph, row_icon_button};
 
@@ -204,18 +205,55 @@ fn reading_state(window: &ProjectWindow, ui: &Ui, area: Rect, t: &crate::i18n::S
         return;
     }
     let Some(project) = &window.project else { return };
-    let (good, bad): (Vec<_>, Vec<_>) = project.documents.iter().partition(|document| document.problem.is_none());
-    let mut text = fill(&t.documents_read, &[("n", &good.len().to_string())]);
-    if !bad.is_empty() {
-        let names: Vec<String> = bad.iter().take(3).map(|document| document.name()).collect();
+    let text =
+        paragraph(ui, &read_state(project, t), font(12.0, Weight::Regular), palette.secondary, area.width(), 17.0);
+    paint(&ui.painter().with_clip_rect(area), text, Align2::LEFT_TOP, area.min);
+}
+
+/// How many documents were read, and which of them could not be.
+fn read_state(project: &Project, t: &crate::i18n::Strings) -> String {
+    // The number that a call of this project works with: only what was read can be told to a model.
+    let read = talk::known(Some(project), &[], 0).documents;
+    let mut text = fill(&t.documents_read, &[("n", &read.to_string())]);
+    let unread = project.documents.iter().filter(|document| document.problem.is_some());
+    let names: Vec<String> = unread.take(3).map(|document| document.name()).collect();
+    if !names.is_empty() {
         text += &format!(", {}", fill(&t.documents_unread, &[("names", &names.join(", "))]));
     }
-    let text = paragraph(ui, &text, font(12.0, Weight::Regular), palette.secondary, area.width(), 17.0);
-    paint(&ui.painter().with_clip_rect(area), text, Align2::LEFT_TOP, area.min);
+    text
 }
 
 /// For tests, which must not read files.
 #[doc(hidden)]
 pub fn for_test(folder: Folder, progress: Option<(usize, usize)>) -> ProjectWindow {
     ProjectWindow { folder, reading: None, progress, project: None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Language;
+
+    /// The window of a project and the hints of a call count the same documents: those that have text.
+    #[test]
+    fn the_window_counts_the_documents_that_a_model_can_be_told_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("Документы");
+        std::fs::create_dir_all(&files).unwrap();
+        for (name, text) in [("Бриф.txt", "Срок 12 дней"), ("Смета.md", "Цена 180 000"), ("Скан.pdf", "not a pdf")]
+        {
+            std::fs::write(files.join(name), text).unwrap();
+        }
+        let library = Library::open(dir.path().join("library")).unwrap();
+        let folder = library.create_folder("Пекарня", None).unwrap();
+        let open = |documents| Project::open(&library, &Folder { documents, ..folder.clone() }, |_, _| {}).unwrap();
+
+        let project = open(vec![files.clone()]);
+        assert_eq!(talk::known(Some(&project), &[], 0).documents, 2);
+        let said = read_state(&project, Language::Russian.strings());
+        assert_eq!(said, "Прочитано: 2 документа, не удалось прочитать: Скан.pdf");
+        let alone = |file: &str, language: Language| read_state(&open(vec![files.join(file)]), language.strings());
+        assert_eq!(alone("Бриф.txt", Language::Russian), "Прочитано: 1 документ");
+        assert_eq!(alone("Скан.pdf", Language::English), "0 documents read, could not be read: Скан.pdf");
+    }
 }

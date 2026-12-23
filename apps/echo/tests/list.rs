@@ -2,10 +2,10 @@
 
 mod common;
 
-use common::{Screen, id};
+use common::{Screen, id, projects, sum_up};
 use echo::app::{Action, View};
 use echo::sidebar::{DateFilter, SortField};
-use egui::Modifiers;
+use egui::{Modifiers, Rect};
 
 /// The folders take half of the list's room. Without them more recordings can be seen at once.
 fn with_a_long_list() -> Screen {
@@ -188,7 +188,7 @@ fn tags_are_made_used_as_a_filter_and_removed_everywhere() {
     assert_eq!(screen.listed().len(), 7, "the filter went with the tag");
 }
 
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
 #[test]
 fn the_list_is_narrowed_by_day_by_words_and_put_in_order() {
@@ -289,6 +289,170 @@ fn tags_can_be_clicked_however_many_there_are() {
     screen.click("личное");
     let last = screen.app().meta.tags.last().unwrap().id.clone();
     assert_eq!(screen.app().sidebar.tag, Some(last));
+}
+
+// The memory of a project
+
+/// What a recording says at the end of its second line when its project remembers it.
+const MARK: &str = "в памяти";
+const SWITCH: &str = "В памяти проекта";
+
+/// The recordings on the screen, by their names.
+fn rows(screen: &Screen) -> Vec<(String, Rect)> {
+    let rows = screen.harness.query_all_by_role(egui::accesskit::Role::ListBoxOption);
+    rows.map(|row| (row.accesskit_node().label().unwrap_or_default(), row.rect())).collect()
+}
+
+/// The recordings that say that their project remembers them, from the top, each with the place of its mark.
+fn marked(screen: &Screen) -> Vec<(String, Rect)> {
+    let rows = rows(screen);
+    let row_of = |mark: Rect| {
+        let row = rows.iter().find(|(_, row)| row.contains_rect(mark));
+        row.unwrap_or_else(|| panic!("a mark at {mark:?} belongs to no recording")).0.clone()
+    };
+    let mut marked: Vec<_> =
+        screen.harness.query_all_by_label(MARK).map(|mark| (row_of(mark.rect()), mark.rect())).collect();
+    marked.sort_by(|one, other| one.1.top().total_cmp(&other.1.top()));
+    marked
+}
+
+fn remembered(screen: &Screen) -> Vec<String> {
+    marked(screen).into_iter().map(|(name, _)| name).collect()
+}
+
+#[test]
+fn the_list_says_which_recordings_are_remembered() {
+    let mut screen = with_a_long_list();
+    assert_eq!(rows(&screen).len(), 7, "every recording can be seen");
+    assert_eq!(remembered(&screen), [""; 0], "nobody has summed anything up, so there is nothing to remember");
+
+    // No folder is a project. Each folder remembers its own recordings, and the interview lies in none.
+    sum_up(&mut screen, &[1, 2, 5]);
+    assert_eq!(remembered(&screen), ["Созвон по редизайну.m4a", "Лекция. Сетки и ритм.mov"]);
+    assert!(rows(&screen).iter().any(|(name, _)| name == "Интервью с пользователем.m4a"), "it is there, unmarked");
+    sum_up(&mut screen, &[6]);
+    let three = ["Созвон по редизайну.m4a", "Лекция. Сетки и ритм.mov", "Планёрка.wav"];
+    assert_eq!(remembered(&screen), three, "a summary gives something to remember");
+
+    // Taken out with the switch of the open recording, it stops saying so at once. The others go on.
+    screen.click("Планёрка.wav");
+    screen.click(SWITCH);
+    assert_eq!(remembered(&screen), three[..2]);
+    screen.click(SWITCH);
+    assert_eq!(remembered(&screen), three);
+
+    // "Работа" becomes a project. That changes who remembers the two recordings inside it, not whether.
+    projects(&mut screen, &[901]);
+    assert_eq!(remembered(&screen), three);
+    // Moved out of every folder, the lecture is in nobody's memory. Back in a folder, it is in again.
+    screen.act(Action::Move(vec![id(5)], None));
+    assert_eq!(remembered(&screen), ["Созвон по редизайну.m4a", "Планёрка.wav"]);
+    screen.act(Action::Move(vec![id(5)], Some(id(903))));
+    assert_eq!(remembered(&screen), three);
+}
+
+/// "31 мин 32 с · 22.12.2026" fills the second line of the narrowest list. The words of the mark would cut the date.
+#[test]
+fn in_a_narrow_list_a_sign_stands_for_the_words_and_the_date_keeps_its_place() {
+    let mut screen = with_a_long_list();
+    projects(&mut screen, &[901]);
+    sum_up(&mut screen, &[1]);
+    let row = screen.harness.get_by_label("Созвон по редизайну.m4a").rect();
+    let [(name, sign)] = &marked(&screen)[..] else { panic!("one recording is remembered") };
+    assert_eq!(name, "Созвон по редизайну.m4a");
+    assert!(sign.width() < 30.0, "a sign, not the words: {sign:?}");
+    assert!(sign.right() <= row.right() - 16.0, "inside the line: {sign:?} in {row:?}");
+    let with_the_sign = screen.picture();
+    assert!(with_the_sign.dots(sign.shrink2(egui::vec2(0.0, 3.0)), common::is(0x999999)) > 10, "and it is drawn");
+
+    // Without the mark the line looks the same up to where the sign began: the date was neither moved nor cut.
+    screen.act(Action::Remember(id(1), false));
+    assert_eq!(remembered(&screen), [""; 0]);
+    let without = screen.picture();
+    let date = Rect::from_min_max(egui::pos2(row.left() + 62.0, sign.top()), egui::pos2(sign.left(), sign.bottom()));
+    assert!(date.width() > 130.0 && with_the_sign.is_same(&without, date), "{date:?}");
+    assert_eq!(without.dots(*sign, |color| !common::is(0x111111)(color)), 0, "and nothing is left of the sign");
+    screen.act(Action::Remember(id(1), true));
+
+    // The sign is called what the words say, also for the pointer that rests on it.
+    assert_eq!(screen.harness.query_all_by_label(MARK).count(), 1);
+    screen.harness.hover_at(sign.center());
+    screen.settle();
+    assert_eq!(screen.harness.query_all_by_label(MARK).count(), 2, "the sign and its tooltip");
+    // A click on it is a click on the recording, as anywhere else in its row.
+    screen.harness.get_all_by_label(MARK).find(|mark| mark.rect() == *sign).expect("the sign is where it was").click();
+    screen.settle();
+    assert_eq!(screen.app().view, View::Entry(id(1)));
+
+    // A wider list has room for the words. The edge between the list and the recording can be moved.
+    screen.pull(egui::pos2(262.0, 300.0), egui::pos2(320.0, 300.0));
+    let row = screen.harness.get_by_label("Созвон по редизайну.m4a").rect();
+    assert_eq!(row.width(), 300.0, "the list is as wide as it gets");
+    let [(_, words)] = &marked(&screen)[..] else { panic!("one recording is remembered") };
+    assert!(words.width() > 50.0 && words.right() <= row.right() - 16.0, "the words, inside the line: {words:?}");
+    // And while several recordings are picked, each line gives room to a box: then the date comes first.
+    screen.pull(egui::pos2(302.0, 300.0), egui::pos2(200.0, 300.0));
+    screen.click_with("Голосовая заметка.m4a", Modifiers::COMMAND);
+    assert_eq!(remembered(&screen), [""; 0], "rather no mark than a date that is cut");
+    screen.click("Отмена");
+    assert_eq!(remembered(&screen), ["Созвон по редизайну.m4a"]);
+}
+
+/// What a recording says about the memory is its own, and it takes it along.
+#[test]
+fn a_recording_moved_to_another_project_is_remembered_there_if_it_was_remembered_before() {
+    let mut screen = Screen::new(true);
+    projects(&mut screen, &[901, 903]);
+    sum_up(&mut screen, &[1, 6]);
+    screen.act(Action::Remember(id(6), false));
+    let switch = |screen: &Screen| {
+        let switch = screen.harness.query_by_label(SWITCH)?.accesskit_node();
+        Some((switch.toggled() == Some(egui::accesskit::Toggled::True), switch.description().unwrap_or_default()))
+    };
+    let in_memory = |screen: &mut Screen, entry: u32| screen.app().library.entry(&id(entry)).unwrap().in_project_memory;
+
+    // The call is in the memory of "Работа". Dragged to "Учёба", it is in the memory of that project.
+    screen.click("Созвон по редизайну.m4a");
+    assert!(switch(&screen).is_some_and(|(on, meaning)| on && meaning.ends_with("проекта «Работа».")));
+    screen.drag("Созвон по редизайну.m4a", "Учёба");
+    assert_eq!(screen.app().entry(&id(1)).unwrap().folder_id, Some(id(903)));
+    assert!(
+        switch(&screen).is_some_and(|(on, meaning)| on && meaning.ends_with("проекта «Учёба».")),
+        "{:?}",
+        switch(&screen)
+    );
+    assert!(in_memory(&mut screen, 1) && remembered(&screen).contains(&"Созвон по редизайну.m4a".to_owned()));
+
+    // The other one was taken out. Moved the way its menu moves it, it is out in the new project as well.
+    screen.act(Action::Show(View::Entry(id(6))));
+    screen.act(Action::Move(vec![id(6)], Some(id(903))));
+    assert_eq!(screen.app().entry(&id(6)).unwrap().folder_id, Some(id(903)));
+    assert!(
+        switch(&screen).is_some_and(|(on, meaning)| !on && meaning.ends_with("проекта «Учёба».")),
+        "{:?}",
+        switch(&screen)
+    );
+    assert!(!in_memory(&mut screen, 6));
+
+    // A folder that is no project keeps a memory of its own: the switch is there, and it names the folder.
+    screen.act(Action::CreateFolder { parent: None, name: "Разное".into() });
+    let plain = screen.app().meta.folders.iter().find(|folder| folder.name == "Разное").unwrap().id.clone();
+    screen.act(Action::Move(vec![id(1), id(6)], Some(plain)));
+    assert!(
+        switch(&screen).is_some_and(|(on, meaning)| !on && meaning.ends_with("папки «Разное».")),
+        "{:?}",
+        switch(&screen)
+    );
+    assert!(remembered(&screen).contains(&"Созвон по редизайну.m4a".to_owned()), "the other one is in, there too");
+
+    // Outside every folder there is no switch and no mark. The recordings keep their answers for later.
+    screen.act(Action::Move(vec![id(1), id(6)], None));
+    assert!(switch(&screen).is_none() && remembered(&screen).is_empty());
+    assert!(in_memory(&mut screen, 1) && !in_memory(&mut screen, 6));
+    screen.act(Action::Move(vec![id(1), id(6)], Some(id(901))));
+    assert!(switch(&screen).is_some_and(|(on, meaning)| !on && meaning.ends_with("проекта «Работа».")));
+    screen.act(Action::Show(View::Entry(id(1))));
+    assert!(switch(&screen).is_some_and(|(on, _)| on));
 }
 
 /// Something has gone wrong on disk. The user is told, and the list is still what it was.

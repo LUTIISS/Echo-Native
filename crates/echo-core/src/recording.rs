@@ -152,6 +152,7 @@ impl Recording {
             kind: Some(EntryKind::Meeting),
             summary: None,
             notes: self.notes.clone(),
+            in_project_memory: true,
             extra: serde_json::Map::new(),
         }
     }

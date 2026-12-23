@@ -21,7 +21,7 @@ use crate::sidebar;
 use crate::study::{self, Tab};
 use crate::theme::{IconStyle, Weight, colors, font, icons, mono, radius};
 use crate::video::Video;
-use crate::widgets::{self, Button, ButtonKind, MenuItem, clickable, icon, icon_button, line, paint};
+use crate::widgets::{self, Button, ButtonKind, MenuItem, Switch, clickable, icon, icon_button, line, paint};
 
 #[derive(Default)]
 pub struct Transcript {
@@ -286,27 +286,113 @@ fn skip(app: &mut EchoApp, seconds: f64) {
     app.transcript.sound(|player| player.seek(player.position() + seconds));
 }
 
-fn header(app: &EchoApp, ui: &mut Ui, entry: &Entry) {
+/// How much of the right end of the title row is written out: the language of the recording, the words that say that
+/// its text is being made exact, and the name of the switch for the memory of its project or folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TitleRow {
+    language: bool,
+    refining_words: bool,
+    switch_name: bool,
+}
+
+impl TitleRow {
+    /// The name of the recording keeps at least this much of its row.
+    const NAME: f32 = 180.0;
+    /// Between the language and the name before it.
+    const LANGUAGE_GAP: f32 = 10.0;
+    /// Before the words about the text. Their turning sign stands in it.
+    const REFINING_GAP: f32 = 36.0;
+    /// Before the switch and its name.
+    const SWITCH_GAP: f32 = 20.0;
+
+    /// Chooses what is written out in a row with this much room. `language` is the room that the language takes,
+    /// and the other two come as a pair: the room they take when written out, and when cut down to their sign.
+    ///
+    /// Beside a large video, or in a small window with long words, the name of the recording would be left with
+    /// nothing. Then the language goes first, then the words about the text, and at last the name of the switch. The
+    /// turning sign with its number and the switch itself always stay: one says that the text will change, and the
+    /// other is the only place where the memory can be set.
+    fn fitting(room: f32, language: f32, refining: Option<(f32, f32)>, switch: Option<(f32, f32)>) -> Self {
+        // What is not in the row takes no room.
+        let (refining, switch) = (refining.unwrap_or_default(), switch.unwrap_or_default());
+        let step = |language, refining_words, switch_name| Self { language, refining_words, switch_name };
+        // From everything to the bare signs, each step with the room that it takes beside the name.
+        let steps = [
+            (step(true, true, true), language + refining.0 + switch.0),
+            (step(false, true, true), refining.0 + switch.0),
+            (step(false, false, true), refining.1 + switch.0),
+            (step(false, false, false), refining.1 + switch.1),
+        ];
+        let leaves_the_name_its_room = |(_, taken): &(Self, f32)| room - taken >= Self::NAME;
+        steps.into_iter().find(leaves_the_name_its_room).unwrap_or(steps[3]).0
+    }
+}
+
+fn header(app: &mut EchoApp, ui: &mut Ui, entry: &Entry) {
     let t = app.t();
     let palette = colors(ui);
     let row = strip(ui, 56.0);
-    let mut right = row.right() - PAD;
+    let y = row.center().y;
+    let small = |text: &str| line(ui, text, font(12.0, Weight::Regular), palette.secondary, 240.0);
     // The exact transcript is still being made, and meanwhile the text from the call is shown.
     let refining = app.sessions.iter().find(|session| session.entry.as_deref() == Some(&entry.id));
-    if let Some(session) = refining.filter(|session| !matches!(session.status, Status::Failed(_))) {
-        let label = format!("{} {:.0}%", t.refining_text, session.fraction * 100.0);
-        let text = line(ui, &label, font(12.0, Weight::Regular), palette.secondary, 200.0);
-        let place = paint(ui.painter(), text, Align2::RIGHT_CENTER, pos2(right, row.center().y));
-        widgets::read_aloud(ui, place, "refining", &label);
-        widgets::spinner(ui, pos2(place.left() - 14.0, row.center().y), 13.0, palette.secondary);
-        right = place.left() - 36.0;
+    let refining = refining.filter(|session| !matches!(session.status, Status::Failed(_))).map(|session| {
+        let percent = format!("{:.0}%", session.fraction * 100.0);
+        (format!("{} {percent}", t.refining_text), percent)
+    });
+    // Only a recording in a folder has a memory to be in: that of its project, or of the folder itself where there
+    // is no project. What the switch means also depends on whether there is anything to remember yet: it can be set
+    // either way, because the summary may come later.
+    let memory = app.meta.memory_of(entry.folder_id.as_deref()).map(|keeper| {
+        let (hint, kind) = match (keeper.is_project(), entry.summary.is_some()) {
+            (true, true) => (&t.project_memory_hint, "project"),
+            (true, false) => (&t.project_memory_waits, "project"),
+            (false, true) => (&t.folder_memory_hint, "folder"),
+            (false, false) => (&t.folder_memory_waits, "folder"),
+        };
+        fill(hint, &[(kind, &keeper.name)])
+    });
+    let switch = |hint| Switch::new(&t.project_memory, entry.in_project_memory).hint(hint);
+    let language = entry.detected_language.as_deref();
+    let badge = language.map(|language| small(language).size().x + 16.0 + TitleRow::LANGUAGE_GAP);
+    let shown = TitleRow::fitting(
+        row.width() - 2.0 * PAD,
+        badge.unwrap_or(0.0),
+        refining.as_ref().map(|(words, percent)| {
+            (small(words).size().x + TitleRow::REFINING_GAP, small(percent).size().x + TitleRow::REFINING_GAP)
+        }),
+        memory.as_deref().map(|hint| {
+            let (named, alone) = switch(hint).widths(ui);
+            (named + TitleRow::SWITCH_GAP, alone + TitleRow::SWITCH_GAP)
+        }),
+    );
+
+    // From the right edge inwards. The switch never moves, whatever comes and goes beside it.
+    let mut right = row.right() - PAD;
+    if let Some(hint) = memory.as_deref() {
+        let (chosen, place) = switch(hint).named(shown.switch_name).show(ui, pos2(right, y), "memory");
+        if let Some(remembered) = chosen {
+            app.act(Action::Remember(entry.id.clone(), remembered));
+        }
+        right = place.left() - TitleRow::SWITCH_GAP;
     }
-    let badge = entry.detected_language.as_deref();
-    let width = right - row.left() - PAD - if badge.is_some() { 110.0 } else { 0.0 };
+    if let Some((words, percent)) = &refining {
+        let text = small(if shown.refining_words { words } else { percent });
+        let place = paint(ui.painter(), text, Align2::RIGHT_CENTER, pos2(right, y));
+        // Whoever listens to the screen hears the whole sentence, also where only its number is written.
+        let said = widgets::read_aloud(ui, place, "refining", words);
+        if !shown.refining_words {
+            said.on_hover_text(words);
+        }
+        widgets::spinner(ui, pos2(place.left() - 14.0, y), 13.0, palette.secondary);
+        right = place.left() - TitleRow::REFINING_GAP;
+    }
+    let badge = badge.filter(|_| shown.language);
+    let width = right - row.left() - PAD - badge.unwrap_or(0.0);
     let name = line(ui, &entry.file_name, font(20.0, Weight::Semibold), palette.foreground, width);
-    let name = paint(ui.painter(), name, Align2::LEFT_CENTER, pos2(row.left() + PAD, row.center().y));
-    if let Some(language) = badge {
-        widgets::badge(ui, pos2(name.right() + 10.0, row.center().y), language, 12.0, palette.surface);
+    let name = paint(ui.painter(), name, Align2::LEFT_CENTER, pos2(row.left() + PAD, y));
+    if let Some(language) = language.filter(|_| shown.language) {
+        widgets::badge(ui, pos2(name.right() + TitleRow::LANGUAGE_GAP, y), language, 12.0, palette.surface);
     }
 }
 
@@ -663,6 +749,30 @@ mod tests {
         assert_eq!(my_share(&call[1..]), None);
         assert_eq!(my_share(&[line(None, 5.0, "Привет"), line(None, 5.0, "Привет")]), None);
         assert_eq!(my_share(&[]), None);
+    }
+
+    /// The name of a recording keeps its room. What stands beside it gives way in a fixed order.
+    #[test]
+    fn a_narrow_title_row_writes_less_at_its_right_end_before_the_name_loses_its_room() {
+        let row = |language, refining_words, switch_name| TitleRow { language, refining_words, switch_name };
+        let (language, refining, switch) = (70.0, Some((160.0, 66.0)), Some((190.0, 56.0)));
+        let fitting = |room: f32| TitleRow::fitting(room, language, refining, switch);
+        // Everything written out, and the name: 70 + 160 + 190 + 180.
+        assert_eq!(fitting(600.0), row(true, true, true));
+        assert_eq!(fitting(599.0), row(false, true, true), "the language goes first");
+        assert_eq!(fitting(530.0), row(false, true, true));
+        assert_eq!(fitting(529.0), row(false, false, true), "then the words about the text");
+        assert_eq!(fitting(436.0), row(false, false, true));
+        assert_eq!(fitting(435.0), row(false, false, false), "and at last the name of the switch");
+        assert_eq!(fitting(0.0), row(false, false, false), "the signs stay, however little room there is");
+
+        // What is not in the row takes no room, and nothing gives way to it.
+        assert_eq!(TitleRow::fitting(250.0, 70.0, None, None), row(true, true, true));
+        assert!(!TitleRow::fitting(249.0, 70.0, None, None).language);
+        assert_eq!(TitleRow::fitting(370.0, 0.0, None, switch), row(true, true, true));
+        assert!(!TitleRow::fitting(369.0, 0.0, None, switch).switch_name);
+        assert_eq!(TitleRow::fitting(340.0, 0.0, refining, None), row(true, true, true));
+        assert!(!TitleRow::fitting(339.0, 0.0, refining, None).refining_words);
     }
 
     /// Lines from another program may have no length, or end before they begin.

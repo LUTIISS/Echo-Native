@@ -869,6 +869,181 @@ fn says_the_same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     }
 }
 
+// The memory of a project
+
+fn summed_up(library: &Library, id: &str) {
+    let summary =
+        Summary {
+            text: "## Кратко\nДоговорились".into(), model: "Claude".into(), created_at: "2026-12-22".into()
+        };
+    library.set_summary(id, summary).unwrap();
+}
+
+/// A recording is in the memory of its project until the user takes it out, and only then its file says so. A
+/// library in which nobody has answered that question is stored the way every earlier version stored it.
+#[test]
+fn a_recording_taken_out_of_the_memory_says_so_in_its_file_and_one_that_is_in_says_nothing() {
+    let (_dir, library) = library();
+    let added = add(&library, "a", "talk.m4a");
+    assert!(added.in_project_memory && library.entry("a").unwrap().in_project_memory, "nobody was asked: it is in");
+    let file = library.root().join(".echo/a.json");
+    let stored = || -> serde_json::Value { serde_json::from_slice(&fs::read(&file).unwrap()).unwrap() };
+    let untouched = stored();
+    assert!(untouched.get("inProjectMemory").is_none(), "{untouched:#}");
+
+    assert!(!library.set_in_project_memory("a", false).unwrap().in_project_memory);
+    let mut taken_out = stored();
+    assert_eq!(taken_out["inProjectMemory"], false);
+    assert_eq!(taken_out["futureField"], serde_json::json!({"keep": true}), "the field of another version is there");
+    taken_out.as_object_mut().unwrap().remove("inProjectMemory");
+    assert!(says_the_same(&taken_out, &untouched), "nothing else has changed:\n{taken_out:#}\n{untouched:#}");
+    assert!(!library.entry("a").unwrap().in_project_memory && !library.entries()[0].in_project_memory);
+
+    // Whatever else happens to the recording, it stays out.
+    library.rename("a", "Итоги.m4a").unwrap();
+    library.set_tags("a", vec!["tag".into()]).unwrap();
+    summed_up(&library, "a");
+    library.add_note("a", Note { question: "Когда?".into(), answer: "В пятницу".into(), at: None }).unwrap();
+    let after = stored();
+    assert_eq!((&after["inProjectMemory"], &after["futureField"]), (&false.into(), &untouched["futureField"]));
+    assert!(!library.entry("a").unwrap().in_project_memory);
+
+    // Taken in again, its file is silent about it, like a file that was never asked.
+    assert!(library.set_in_project_memory("a", true).unwrap().in_project_memory);
+    assert!(stored().get("inProjectMemory").is_none() && stored()["futureField"] == untouched["futureField"]);
+    assert!(library.entry("a").unwrap().in_project_memory);
+    assert!(library.set_in_project_memory("no such recording", false).is_err());
+}
+
+/// The entry as versions 0.2.0 and 0.2.1 read and wrote it: the code of today without the memory of a project.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EntryBeforeTheMemory {
+    id: String,
+    file_name: String,
+    #[serde(default)]
+    file_extension: Option<String>,
+    #[serde(default)]
+    source_file_path: Option<String>,
+    created_at: String,
+    #[serde(default)]
+    detected_language: Option<String>,
+    #[serde(default)]
+    audio_duration: Option<f64>,
+    #[serde(default)]
+    transcription_duration: Option<f64>,
+    #[serde(default)]
+    word_count: Option<u64>,
+    #[serde(default)]
+    character_count: Option<u64>,
+    #[serde(default)]
+    segments: Vec<Segment>,
+    #[serde(default)]
+    folder_id: Option<String>,
+    #[serde(default)]
+    tag_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<EntryKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<Summary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<Note>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Both apps and every version open the same folder. What this version writes there is read by the older ones, and a
+/// recording that was taken out of the memory is still out when one of them has changed something else about it.
+#[test]
+fn an_older_version_and_the_electron_app_read_what_this_one_writes_and_give_the_memory_back() {
+    let (_dir, library) = library();
+    add(&library, "in", "in.m4a");
+    add(&library, "out", "out.m4a");
+    for id in ["in", "out"] {
+        summed_up(&library, id);
+    }
+    library.set_in_project_memory("out", false).unwrap();
+    let file = |id: &str| library.root().join(".echo").join(format!("{id}.json"));
+    let bytes = |id: &str| fs::read(file(id)).unwrap();
+    let value = |id: &str| -> serde_json::Value { serde_json::from_slice(&bytes(id)).unwrap() };
+
+    // A recording that is in the memory has nothing in its file that the older code would not have written itself.
+    let known: EntryBeforeTheMemory = serde_json::from_slice(&bytes("in")).unwrap();
+    assert_eq!(known.extra.keys().collect::<Vec<_>>(), ["futureField"], "only the field of the made-up future");
+    assert!(says_the_same(&serde_json::to_value(&known).unwrap(), &value("in")));
+
+    // One that is out is read as well, with every field in its place. The "no" is a field the older code does not
+    // know, and it writes such fields back as they are.
+    let mut older: EntryBeforeTheMemory = serde_json::from_slice(&bytes("out")).unwrap();
+    assert_eq!((older.id.as_str(), older.file_name.as_str(), older.segments.len()), ("out", "out.m4a", 1));
+    assert_eq!(older.summary.as_ref().map(|summary| summary.model.as_str()), Some("Claude"));
+    assert_eq!(older.extra.get("inProjectMemory"), Some(&false.into()));
+    older.tag_ids.push("tagged by 0.2.1".into());
+    older.file_name = "Переименовано в 0.2.1.m4a".into();
+    fs::write(file("out"), serde_json::to_vec_pretty(&older).unwrap()).unwrap();
+    let back = library.entry("out").unwrap();
+    assert!(!back.in_project_memory, "still out");
+    assert_eq!(
+        (back.file_name.as_str(), &back.tag_ids[..]),
+        ("Переименовано в 0.2.1.m4a", &["tagged by 0.2.1".to_owned()][..])
+    );
+    assert!(back.extra.contains_key("futureField") && !back.extra.contains_key("inProjectMemory"));
+
+    // The Electron app reads a file as it is, changes what it was asked to change, and writes all of it back.
+    let mut electron = value("out");
+    electron["folderId"] = "a folder of the Electron app".into();
+    fs::write(file("out"), serde_json::to_string_pretty(&electron).unwrap()).unwrap();
+    let back = library.entry("out").unwrap();
+    assert!(!back.in_project_memory && back.folder_id.as_deref() == Some("a folder of the Electron app"));
+    assert!(library.entry("in").unwrap().in_project_memory);
+}
+
+/// What a recording says about the memory is its own. In another project it says the same.
+#[test]
+fn a_recording_moved_to_another_project_is_in_the_memory_there_if_it_was_in_before() {
+    let (_dir, library) = library();
+    let project = |name: &str| {
+        let folder = library.create_folder(name, None).unwrap();
+        library.set_project(&folder.id, format!("О проекте «{name}»"), Vec::new()).unwrap();
+        folder.id
+    };
+    let (shop, blog) = (project("Магазин"), project("Блог"));
+    for id in ["in", "out"] {
+        add(&library, id, &format!("{id}.m4a"));
+        summed_up(&library, id);
+        library.move_to_folder(id, Some(&shop)).unwrap();
+    }
+    library.set_in_project_memory("out", false).unwrap();
+    let memory = |project: &str| {
+        let (meta, entries) = (library.metadata(), library.entries());
+        let mut ids: Vec<String> = meta.memory(project, &entries).map(|entry| entry.id.clone()).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!((memory(&shop), memory(&blog)), (vec!["in".to_owned()], Vec::new()));
+
+    for id in ["in", "out"] {
+        library.move_to_folder(id, Some(&blog)).unwrap();
+    }
+    assert_eq!((memory(&shop), memory(&blog)), (Vec::new(), vec!["in".to_owned()]), "each as it was, in the new one");
+    assert!(!library.entry("out").unwrap().in_project_memory && library.entry("in").unwrap().in_project_memory);
+    library.set_in_project_memory("out", true).unwrap();
+    assert_eq!(memory(&blog), ["in", "out"]);
+
+    // A folder that is no project keeps a memory of its own, as it did before a recording could be taken out.
+    let plain = library.create_folder("Разное", None).unwrap();
+    library.move_to_folder("in", Some(&plain.id)).unwrap();
+    assert_eq!((memory(&plain.id), memory(&blog)), (vec!["in".to_owned()], vec!["out".to_owned()]));
+    library.set_in_project_memory("in", false).unwrap();
+    assert_eq!(memory(&plain.id), [""; 0], "and a recording can be taken out of that one as well");
+    library.set_in_project_memory("in", true).unwrap();
+    // Only what lies in no folder at all is in nobody's memory. The recording still says what it said.
+    library.move_to_folder("in", None).unwrap();
+    assert_eq!((memory(&plain.id), memory(&shop), memory(&blog)), (Vec::new(), Vec::new(), vec!["out".to_owned()]));
+    assert!(library.metadata().remembers(&library.entry("in").unwrap()).is_none());
+    assert!(library.entry("in").unwrap().in_project_memory);
+}
+
 // Recorded calls
 
 /// What version 0.2.0 leaves next to the tracks of a call, and what 0.1 left there.

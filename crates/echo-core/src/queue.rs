@@ -145,6 +145,7 @@ fn transcribe_file(job: &Job, path: &Path, scratch: &Scratch, send: &dyn Fn(Even
         kind: None,
         summary: None,
         notes: Vec::new(),
+        in_project_memory: true,
         extra: serde_json::Map::new(),
     };
     fill(&mut entry, transcript, started);

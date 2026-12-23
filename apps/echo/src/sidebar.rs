@@ -882,11 +882,59 @@ fn history_row(app: &mut EchoApp, ui: &mut Ui, entry: &Entry, index: usize, visi
     }
     let details = details(app.language, entry);
     let details = line(ui, &details, font(12.0, Weight::Regular), palette.secondary, width);
-    paint(ui.painter(), details, Align2::LEFT_CENTER, pos2(left, top + 26.5));
+    let details = paint(ui.painter(), details, Align2::LEFT_CENTER, pos2(left, top + 26.5));
+    if app.meta.remembers(entry).is_some() {
+        memory_mark(ui, details, left + width, &app.t().in_memory, &entry.id);
+    }
     labels(ui, pos2(left, top + 34.0 + extra / 2.0 + 1.0), folder.as_deref(), &tags);
 
     on_row_click(app, ui, &response, entry, index, visible);
     entry_menu(app, &response, entry);
+}
+
+/// How a recording says that it is remembered: by its project, or by its folder where there is no project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark {
+    /// " · в памяти", after the date.
+    Words,
+    /// A small sign in their place, for a line in which the words do not fit.
+    Sign,
+}
+
+impl Mark {
+    /// How large the sign is. A dot parts it from the date, as it parts the words.
+    const SIGN: f32 = 13.0;
+
+    /// The date is never pushed or cut for the mark. In the room that the date leaves the words stand if they fit,
+    /// or else the sign, and where not even that fits the line says nothing about the memory.
+    fn fitting(room: f32, words: f32, sign: f32) -> Option<Self> {
+        [(Self::Words, words), (Self::Sign, sign)].into_iter().find(|(_, width)| *width <= room).map(|(mark, _)| mark)
+    }
+}
+
+/// Says at the end of the second line of a recording that it is remembered. `details` is where the length and the
+/// date stand, and `right` where the line ends.
+fn memory_mark(ui: &Ui, details: Rect, right: f32, words: &str, row: &str) {
+    let palette = colors(ui);
+    let small = |text: &str| line(ui, text, font(12.0, Weight::Regular), palette.secondary, f32::INFINITY);
+    let (dot, said) = (small(" · "), small(&format!(" · {words}")));
+    let sign = dot.size().x + Mark::SIGN;
+    let Some(mark) = Mark::fitting(right - details.right(), said.size().x, sign) else { return };
+    let at = details.right_center();
+    let place = match mark {
+        Mark::Words => paint(ui.painter(), said, Align2::LEFT_CENTER, at),
+        Mark::Sign => {
+            let dot = paint(ui.painter(), dot, Align2::LEFT_CENTER, at);
+            let center = pos2(dot.right() + Mark::SIGN / 2.0, at.y);
+            icon(ui.painter(), center, icons::BRAIN, Mark::SIGN, IconStyle::Bold, palette.secondary);
+            dot.with_max_x(dot.right() + Mark::SIGN)
+        }
+    };
+    // The sign has the name of the words, for a screen reader and for whoever lets the pointer rest on it.
+    let response = widgets::read_aloud(ui, place, ("in memory", row), words);
+    if mark == Mark::Sign {
+        response.on_hover_text(words);
+    }
 }
 
 fn labels(ui: &Ui, at: egui::Pos2, folder: Option<&str>, tags: &[(Color32, String)]) {
@@ -1239,6 +1287,49 @@ mod tests {
         assert_eq!(details(Language::English, &call), "31 min 32 s · 12/22/2026");
         let silent = entry("b", "Пусто.m4a", "2026-12-22", 0.0);
         assert_eq!(details(Language::Russian, &silent), "22.12.2026");
+    }
+
+    /// The second line of a recording says that it is remembered only in the room that the date leaves. Here that
+    /// room is measured with the fonts and the words of Echo, in the narrowest list.
+    #[test]
+    fn in_a_narrow_list_the_mark_of_the_memory_gives_way_to_the_date() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        // One frame, so that the fonts are loaded. Its pictures are of no use to anybody here.
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let width = |text: &str| {
+            let text = text.to_owned();
+            ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, font(12.0, Weight::Regular), Color32::WHITE).size().x)
+        };
+        // The line begins after the picture of the recording and ends at the edge, as `history_row` draws it.
+        let line = |sidebar: f32| sidebar - PAD - 36.0 - 10.0 - PAD;
+        let (narrowest, widest, picking) = (line(Sidebar::MIN_WIDTH), line(Sidebar::MAX_WIDTH), 28.0);
+        let call = entry("a", "Созвон.m4a", "2026-12-22", 1892.0);
+        let note = entry("b", "Заметка.m4a", "2026-12-22", 12.0);
+        let mark = |language: Language, entry: &Entry, line: f32| {
+            let words = width(&format!(" · {}", language.strings().in_memory));
+            let room = line - width(&details(language, entry));
+            assert!(room >= 0.0, "{language:?}: the date itself has room in a line of {line}");
+            Mark::fitting(room, words, width(" · ") + Mark::SIGN)
+        };
+        // "31 мин 32 с · 22.12.2026" fills the narrowest line: the words would cut the date, so the sign stands for
+        // them. A wider list, or a shorter line, has room for the words.
+        assert_eq!(mark(Language::Russian, &call, narrowest), Some(Mark::Sign));
+        assert_eq!(mark(Language::Russian, &call, widest), Some(Mark::Words));
+        assert_eq!(mark(Language::Russian, &note, narrowest), Some(Mark::Words));
+        for (language, code, _) in Language::ALL {
+            // Other languages have longer words, and all of them say it one way or the other.
+            assert_eq!(mark(language, &call, narrowest), Some(Mark::Sign), "{code}");
+            assert!(mark(language, &call, widest).is_some() && mark(language, &note, narrowest).is_some(), "{code}");
+            // While several recordings are picked, every line gives room to a box.
+            assert_eq!(mark(language, &call, narrowest - picking), None, "{code}: rather nothing than a cut date");
+        }
+        // The rule itself: the words, or else the sign, or else nothing, each only where it fits as a whole.
+        assert_eq!(Mark::fitting(60.0, 60.0, 20.0), Some(Mark::Words));
+        assert_eq!(Mark::fitting(59.9, 60.0, 20.0), Some(Mark::Sign));
+        assert_eq!(Mark::fitting(20.0, 60.0, 20.0), Some(Mark::Sign));
+        assert_eq!(Mark::fitting(19.9, 60.0, 20.0), None);
+        assert_eq!(Mark::fitting(-5.0, 60.0, 20.0), None);
     }
 
     #[test]

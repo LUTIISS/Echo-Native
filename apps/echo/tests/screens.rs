@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{ANSWER, Screen, call_text, connected, id, talking};
+use common::{ANSWER, Screen, call_text, connected, id, projects, sum_up, talking};
 use echo::ai::State;
 use echo::app::{Access, Action, Before, View};
 use echo::record::Live;
@@ -201,6 +201,39 @@ fn a_recording_can_be_summed_up_and_questioned() {
         screen.app().studies.insert(id(1), study);
         screen.click("Итоги");
         screen.save(&format!("summary-writing-{theme}"));
+    }
+}
+
+/// A recording in a project: the switch for the memory at the right end of its title row, and the list on the left
+/// saying which recordings the project remembers.
+#[test]
+fn a_recording_in_a_project_says_whether_the_project_remembers_it() {
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let mut screen = Screen::new(dark);
+        // "Работа" with "Созвоны" inside it, and "Учёба". The interview joins the two recordings of the first one.
+        projects(&mut screen, &[901, 903]);
+        screen.act(Action::Move(vec![id(2)], Some(id(901))));
+        sum_up(&mut screen, &[1, 2, 5]);
+        screen.act(Action::Remember(id(2), false));
+        screen.act(Action::Show(View::Entry(id(1))));
+        assert!(screen.has("В памяти проекта"));
+        screen.save(&format!("transcript-memory-{theme}"));
+        // What the switch means, for the pointer that rests on it.
+        screen.harness.get_by_label("В памяти проекта").hover();
+        screen.settle();
+        assert!(screen.shows("в следующих созвонах проекта «Работа»"));
+        screen.save(&format!("transcript-memory-hint-{theme}"));
+
+        // The smallest window, right after a call: its text is still being made exact.
+        let call = screen.app().entry(&id(1)).unwrap().as_ref().clone();
+        let session = screen.app().add_session_for_test("Созвон по редизайну", Source::File("call.m4a".into()));
+        for event in [Event::Started, Event::Saved(Box::new(call)), Event::Fraction { fraction: 0.4, eta: None }] {
+            screen.app().on_event(&session, event);
+        }
+        screen.harness.set_size(echo::app::MIN_SIZE);
+        screen.settle();
+        assert!(screen.has("Уточняю текст 40%") && screen.has("В памяти проекта"));
+        screen.save_any(&format!("transcript-memory-small-{theme}"));
     }
 }
 

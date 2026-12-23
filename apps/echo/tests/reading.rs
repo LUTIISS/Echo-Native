@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{ANSWER, Screen, connected, id, is};
+use common::{ANSWER, Screen, connected, id, is, projects, sum_up};
 use echo::EchoApp;
 use echo::app::{Action, MIN_SIZE, View};
 use echo::export::Format;
@@ -16,6 +16,7 @@ use echo::i18n::Language;
 use echo::study::Tab;
 use echo_ai::chat::Problem;
 use echo_core::queue::{Event, Source};
+use echo_core::settings::Settings;
 use echo_core::text::SpeakerNames;
 use echo_core::tools::Tools;
 use echo_core::{Note, Segment, Speaker, Summary};
@@ -570,11 +571,23 @@ fn a_text_that_is_still_being_made_exact_says_so_next_to_the_name_of_the_recordi
     assert_eq!(screen.app().view, View::Entry(id(1)));
     let (said, tabs, field) = (place(&screen, "Уточняю текст 40%"), place(&screen, "Текст"), place(&screen, FIELD));
     assert!(said.bottom() <= tabs.top().min(field.top()), "above the tabs and the field, where it is in nobody's way");
-    assert!((said.right() - field.right()).abs() < 1.0, "at the right edge");
+    // This call lies in a folder, so the switch for its memory has the right edge, and the words stand before it.
+    let switch = place(&screen, SWITCH);
+    assert!((switch.right() - 6.0 - field.right()).abs() < 1.0, "the switch is at the right edge");
+    assert!(
+        (switch.left() - said.right() - 14.0).abs() < 1.0,
+        "and the words are right before it: {said:?} {switch:?}"
+    );
     for part in ["Итоги", "Вопросы", "Текст"] {
         screen.click(part);
         assert_eq!(place(&screen, "Уточняю текст 40%"), said, "{part}: and it stays there, whichever part is open");
     }
+
+    // A recording that lies in no folder has no switch. There the words have the right edge to themselves.
+    screen.act(Action::Show(View::Entry(id(3))));
+    refining(&mut screen, 3, 0.4);
+    let (alone, field) = (place(&screen, "Уточняю текст 40%"), place(&screen, FIELD));
+    assert!(remembered(&screen).is_none() && (alone.right() - field.right()).abs() < 1.0, "at the right edge");
 }
 
 #[test]
@@ -790,6 +803,287 @@ fn the_tab_of_the_questions_says_how_many_notes_are_kept() {
     screen.click("Вопросы 1");
     assert_eq!(screen.app().tab, Tab::Questions);
     assert!(screen.shows("Берём первый вариант."), "the note that is left");
+}
+
+// The memory of a project
+
+const SWITCH: &str = "В памяти проекта";
+
+/// What the switch at the right end of the title row says, to a screen reader as well. `None` if there is no switch.
+fn remembered(screen: &Screen) -> Option<bool> {
+    let switch = screen.harness.query_by_label(SWITCH)?.accesskit_node();
+    assert_eq!(switch.role(), egui::accesskit::Role::Switch);
+    Some(switch.toggled() == Some(egui::accesskit::Toggled::True))
+}
+
+/// What a screen reader says after the name of the switch, and what the tooltip shows.
+fn meaning(screen: &Screen) -> String {
+    screen.harness.get_by_label(SWITCH).accesskit_node().description().expect("the switch explains itself")
+}
+
+/// What the file of a recording says about the memory: nothing, unless the recording was taken out.
+fn on_disk(screen: &mut Screen, entry: u32) -> Option<bool> {
+    let file = screen.app().library.root().join(".echo").join(format!("{}.json", id(entry)));
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    stored.get("inProjectMemory").map(|answer| answer.as_bool().expect("yes or no"))
+}
+
+/// The text of a call is there, and the exact one is still being made.
+fn refining(screen: &mut Screen, entry: u32, fraction: f32) {
+    let call = screen.app().entry(&id(entry)).unwrap().as_ref().clone();
+    let session = screen.app().add_session_for_test(&call.file_name.clone(), Source::File("call.m4a".into()));
+    for event in [Event::Started, Event::Saved(Box::new(call)), Event::Fraction { fraction, eta: None }] {
+        screen.app().on_event(&session, event);
+    }
+    screen.settle();
+}
+
+#[test]
+fn the_switch_takes_a_recording_out_of_the_memory_of_its_project_and_back_in() {
+    let mut screen = Screen::new(true);
+    // "Работа" becomes a project. The call lies in "Созвоны", a folder inside it.
+    projects(&mut screen, &[901]);
+    sum_up(&mut screen, &[1]);
+    screen.act(Action::Show(View::Entry(id(1))));
+    assert_eq!(remembered(&screen), Some(true), "nobody has taken it out");
+    assert_eq!(on_disk(&mut screen, 1), None, "and its file is the file of any earlier version");
+
+    screen.click(SWITCH);
+    assert_eq!(remembered(&screen), Some(false));
+    assert!(!screen.app().entry(&id(1)).unwrap().in_project_memory);
+    assert_eq!(on_disk(&mut screen, 1), Some(false), "on disk at once, not when Echo is closed");
+    screen.click(SWITCH);
+    assert_eq!(remembered(&screen), Some(true));
+    assert_eq!(on_disk(&mut screen, 1), None, "back in, its file says nothing about it again");
+
+    // Without a mouse: the space bar sets the switch that has the focus, and does not start the player instead.
+    screen.harness.get_by_label(SWITCH).focus();
+    screen.settle();
+    screen.press(Key::Space);
+    assert_eq!((remembered(&screen), on_disk(&mut screen, 1)), (Some(false), Some(false)));
+    assert!(screen.has("Слушать") && !screen.has("Пауза"), "the key was meant for the switch");
+
+    // The switch belongs to the recording, not to one of its parts: it stays where it is, and as it is.
+    let at = place(&screen, SWITCH);
+    for part in ["Итоги", "Вопросы", "Текст"] {
+        screen.click(part);
+        assert_eq!((place(&screen, SWITCH), remembered(&screen)), (at, Some(false)), "{part}");
+    }
+    // Another recording of the project has its own answer.
+    sum_up(&mut screen, &[6]);
+    screen.act(Action::Show(View::Entry(id(6))));
+    assert_eq!(remembered(&screen), Some(true));
+    assert_eq!((on_disk(&mut screen, 6), on_disk(&mut screen, 1)), (None, Some(false)));
+}
+
+#[test]
+fn a_recording_taken_out_of_the_memory_is_still_out_after_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let settings = Settings { ui_language: Some("ru".into()), dark: Some(true), ..Settings::default() };
+    settings.save(&home.path().join("settings.json")).unwrap();
+    let mut screen = Screen::start(home.path());
+    projects(&mut screen, &[901]);
+    sum_up(&mut screen, &[1, 6]);
+    screen.act(Action::Show(View::Entry(id(1))));
+    screen.click(SWITCH);
+    assert_eq!(remembered(&screen), Some(false));
+    drop(screen);
+
+    let mut screen = Screen::start(home.path());
+    screen.act(Action::Show(View::Entry(id(1))));
+    assert_eq!(remembered(&screen), Some(false), "found the way it was left");
+    screen.act(Action::Show(View::Entry(id(6))));
+    assert_eq!(remembered(&screen), Some(true), "and nothing else was taken out with it");
+    // Taken in again, it is in after the next start as well.
+    screen.act(Action::Show(View::Entry(id(1))));
+    screen.click(SWITCH);
+    drop(screen);
+    let mut screen = Screen::start(home.path());
+    screen.act(Action::Show(View::Entry(id(1))));
+    assert_eq!(remembered(&screen), Some(true));
+}
+
+#[test]
+fn the_switch_says_in_a_tooltip_what_it_means_and_names_the_project() {
+    let mut screen = Screen::new(true);
+    projects(&mut screen, &[901]);
+    sum_up(&mut screen, &[1]);
+    screen.act(Action::Show(View::Entry(id(1))));
+    let hint = "Пока включено, нейросеть учитывает итоги этой записи в следующих созвонах проекта «Работа».";
+    assert_eq!(meaning(&screen), hint, "a screen reader says it after the name of the switch");
+    assert!(!screen.has(hint), "and nobody else is bothered with it");
+    screen.harness.get_by_label(SWITCH).hover();
+    screen.settle();
+    assert!(screen.has(hint), "until the pointer rests on the switch or on its name");
+
+    // The recording is in "Созвоны". Once that folder is a project of its own, it is the one that remembers.
+    projects(&mut screen, &[902]);
+    screen.act(Action::Show(View::Entry(id(1))));
+    assert!(meaning(&screen).ends_with("проекта «Созвоны»."), "{}", meaning(&screen));
+
+    // A recording that nobody has summed up has nothing to remember yet. Its switch says so, and can be set all the
+    // same: the summary may come later.
+    screen.act(Action::Show(View::Entry(id(6))));
+    assert_eq!(remembered(&screen), Some(true));
+    let waits = "У этой записи пока нет итогов. Когда они появятся, нейросеть будет учитывать их в следующих созвонах \
+                 проекта «Созвоны», если переключатель включён.";
+    assert_eq!(meaning(&screen), waits);
+    screen.click(SWITCH);
+    assert_eq!((remembered(&screen), on_disk(&mut screen, 6)), (Some(false), Some(false)));
+    // The summary arrives, and the answer that was given before is still there.
+    sum_up(&mut screen, &[6]);
+    screen.act(Action::Show(View::Entry(id(6))));
+    assert_eq!(remembered(&screen), Some(false));
+    assert!(meaning(&screen).starts_with("Пока включено, нейросеть учитывает итоги"), "{}", meaning(&screen));
+}
+
+#[test]
+fn only_a_recording_in_no_folder_has_no_switch_and_a_quiet_title_row() {
+    let mut screen = Screen::new(true);
+    sum_up(&mut screen, &[1, 2, 5]);
+    // Nothing but the name and the language may be in the row: the right half of it is empty.
+    let is_quiet = |screen: &mut Screen| {
+        // The pointer is drawn into the picture as well, so it waits somewhere else meanwhile.
+        screen.harness.hover_at(egui::pos2(700.0, 400.0));
+        screen.settle();
+        let beside = Rect::from_min_max(egui::pos2(800.0, 4.0), egui::pos2(1296.0, 52.0));
+        screen.picture().dots(beside, |color| !is(0x1f1f1f)(color)) == 0
+    };
+    // The interview lies in no folder. Nobody keeps its memory, so there is nothing to switch.
+    screen.act(Action::Show(View::Entry(id(2))));
+    assert_eq!(remembered(&screen), None);
+    assert!(is_quiet(&mut screen), "nothing takes the place of the switch");
+
+    // "Учёба" is a folder and no project. It remembers its own recordings, as it did before there was a switch, and
+    // the switch says so by the name of the folder.
+    screen.act(Action::Show(View::Entry(id(5))));
+    assert_eq!(remembered(&screen), Some(true));
+    assert!(!is_quiet(&mut screen));
+    let hint = "Пока включено, нейросеть учитывает итоги этой записи в следующих созвонах папки «Учёба».";
+    assert_eq!(meaning(&screen), hint);
+    screen.harness.get_by_label(SWITCH).hover();
+    screen.settle();
+    assert!(screen.has(hint), "the tooltip");
+    screen.click(SWITCH);
+    assert_eq!((remembered(&screen), on_disk(&mut screen, 5)), (Some(false), Some(false)));
+
+    // "Созвоны" lies inside "Работа", and neither is a project: each folder keeps its own memory.
+    screen.act(Action::Show(View::Entry(id(1))));
+    assert!(meaning(&screen).ends_with("в следующих созвонах папки «Созвоны»."), "{}", meaning(&screen));
+    // The other recording of that folder has no summary yet.
+    screen.act(Action::Show(View::Entry(id(6))));
+    let waits = "У этой записи пока нет итогов. Когда они появятся, нейросеть будет учитывать их в следующих созвонах \
+                 папки «Созвоны», если переключатель включён.";
+    assert_eq!((remembered(&screen), meaning(&screen).as_str()), (Some(true), waits));
+    // Once "Работа" is a project, everything inside it is in the memory of that project.
+    projects(&mut screen, &[901]);
+    screen.act(Action::Show(View::Entry(id(1))));
+    assert!(meaning(&screen).ends_with("в следующих созвонах проекта «Работа»."), "{}", meaning(&screen));
+
+    // Moved out of every folder, the lecture has no switch any more. It keeps its answer for the next folder.
+    screen.act(Action::Move(vec![id(5)], None));
+    screen.act(Action::Show(View::Entry(id(5))));
+    assert_eq!((remembered(&screen), on_disk(&mut screen, 5)), (None, Some(false)));
+    assert!(is_quiet(&mut screen));
+    screen.act(Action::Move(vec![id(5)], Some(id(902))));
+    screen.act(Action::Show(View::Entry(id(5))));
+    assert_eq!(remembered(&screen), Some(false));
+}
+
+/// The canvas under the title row, and the letters of the name on it.
+const CANVAS: u32 = 0x1f1f1f;
+const LETTERS: u32 = 0xf0f0f0;
+
+/// Looks at the title row of the open recording: the words about the text and the switch stand side by side, in
+/// one row, with empty canvas before each of them, and the name has kept its room. Returns the places of the two.
+fn title_row_is_in_order(screen: &mut Screen, language: Language, ends_at: f32, what: &str) -> (Rect, Rect) {
+    let t = language.strings();
+    let (switch, note) = (place(screen, &t.project_memory), place(screen, &format!("{} 100%", t.refining_text)));
+    assert!(switch.right() <= ends_at - 8.0, "{what}: the switch is inside its side of the window: {switch:?}");
+    assert!(
+        note.right() + 12.0 <= switch.left(),
+        "{what}: the words end at {} and the switch begins at {}",
+        note.right(),
+        switch.left()
+    );
+    assert!((note.center().y - switch.center().y).abs() < 1.0, "{what}: in one row");
+    // The recording begins 16 points after the line that parts the list from it.
+    let begins_at = screen.harness.get_by_label(&t.tab_text).rect().left();
+    let name = note.left() - 36.0 - begins_at;
+    assert!(name >= 180.0, "{what}: {name} points are left for the name");
+    let seen = screen.picture();
+    let band = |from: f32, to: f32| Rect::from_x_y_ranges(from..=to, switch.y_range());
+    let (before_note, before_switch) =
+        (band(note.left() - 34.0, note.left() - 23.0), band(note.right() + 2.0, switch.left()));
+    for (gap, name) in [(before_note, "the words"), (before_switch, "the switch")] {
+        assert_eq!(seen.dots(gap, |color| !is(CANVAS)(color)), 0, "{what}: nothing runs into {name}");
+    }
+    let begins = band(begins_at, begins_at + 150.0);
+    assert!(seen.dots(begins, is(LETTERS)) > 200, "{what}: the name can be read");
+    (switch, note)
+}
+
+#[test]
+fn the_title_row_has_room_for_the_words_about_the_text_and_for_the_switch_in_the_smallest_window() {
+    for (language, code, _) in Language::ALL {
+        let mut screen = Screen::new(true);
+        screen.app().language = language;
+        projects(&mut screen, &[901]);
+        // A name that would fill the whole row if it were let.
+        let library = screen.app().library.clone();
+        library.rename(&id(1), "Созвон по редизайну карточки товара со всеми подрядчиками и заказчиком.m4a").unwrap();
+        sum_up(&mut screen, &[1]);
+        screen.harness.set_size(MIN_SIZE);
+        screen.act(Action::Show(View::Entry(id(1))));
+        refining(&mut screen, 1, 1.0);
+        let (switch, note) = title_row_is_in_order(&mut screen, language, MIN_SIZE.x, code);
+        // Here there is room for everything: the switch has its name before it, and the number its words.
+        assert!(switch.width() > 120.0 && note.width() > 90.0, "{code}: {switch:?} {note:?}");
+        assert!((switch.right() - 6.0 - (MIN_SIZE.x - 16.0)).abs() < 1.0, "{code}: the switch is at the right edge");
+
+        // The exact text is there: the words go, and the switch has not moved.
+        let session = screen.app().sessions[0].id.clone();
+        let exact = screen.app().entry(&id(1)).unwrap().as_ref().clone();
+        screen.app().on_event(&session, Event::Done(Box::new(exact)));
+        screen.settle();
+        assert!(!screen.shows(&language.strings().refining_text));
+        assert_eq!(place(&screen, &language.strings().project_memory), switch, "{code}");
+    }
+}
+
+/// Beside a video the text has half of the window, and beside a large one much less.
+#[test]
+fn beside_a_video_the_title_row_writes_less_and_keeps_the_switch_and_the_name() {
+    let mut screen = Screen::new(true);
+    let film = screen.app().library.media_dir().join(format!("{}.mov", id(5)));
+    std::fs::write(film, "").unwrap();
+    projects(&mut screen, &[903]);
+    sum_up(&mut screen, &[5]);
+    screen.harness.set_size(MIN_SIZE);
+    screen.act(Action::Show(View::Entry(id(5))));
+    refining(&mut screen, 5, 1.0);
+    let picture = |screen: &Screen| {
+        let places = screen.harness.get_all_by_label("Слушать").map(|node| node.rect());
+        places.max_by(|one, other| one.area().total_cmp(&other.area())).unwrap()
+    };
+    let ends_at = picture(&screen).left();
+    let (switch, note) = title_row_is_in_order(&mut screen, Language::Russian, ends_at, "beside a video");
+    assert!(switch.width() > 120.0, "the switch still has its name: {switch:?}");
+    assert!(note.width() < 50.0, "the words about the text have gone, their number has stayed: {note:?}");
+
+    screen.click("Увеличить видео");
+    let ends_at = picture(&screen).left();
+    let (switch, note) = title_row_is_in_order(&mut screen, Language::Russian, ends_at, "beside a large video");
+    assert!(switch.width() < 60.0 && note.width() < 50.0, "only the signs are left: {switch:?} {note:?}");
+    // The switch is still the switch: it has its name for a screen reader, says what it means, and can be set.
+    assert_eq!(remembered(&screen), Some(true));
+    assert!(meaning(&screen).ends_with("проекта «Учёба»."));
+    screen.click(SWITCH);
+    assert_eq!((remembered(&screen), on_disk(&mut screen, 5)), (Some(false), Some(false)));
+    // What the number stands for is told to whoever lets the pointer rest on it.
+    screen.harness.get_by_label("Уточняю текст 100%").hover();
+    screen.settle();
+    assert_eq!(screen.harness.query_all_by_label("Уточняю текст 100%").count(), 2, "the number and its tooltip");
 }
 
 // Saving a recording as a file

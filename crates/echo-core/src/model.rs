@@ -61,9 +61,24 @@ pub struct Entry {
     /// Questions and answers, in the order in which they were asked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Note>,
+    /// Whether the models may be told about this recording in later calls of the project it lies in, or of its
+    /// folder where there is no project. Only a "no" is written down. So a recording that nobody has taken out of
+    /// the memory is stored the way it was before anybody could, and the Electron app and older versions of this one
+    /// keep a "no" like any field they do not know.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub in_project_memory: bool,
     /// Fields written by another version of Echo. Kept as they are, so saving an entry never loses them.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// serde hands every field over by reference.
+fn is_yes(answer: &bool) -> bool {
+    *answer
 }
 
 /// What a recording comes down to, written by a language model.
@@ -207,6 +222,43 @@ impl Metadata {
         children
     }
 
+    /// The project a folder belongs to: the folder itself, or the nearest one around it.
+    pub fn project_of(&self, folder: Option<&str>) -> Option<&Folder> {
+        let mut folder = self.folder(folder?)?;
+        // A damaged file could make a folder its own ancestor.
+        for _ in 0..self.folders.len() {
+            if folder.is_project() {
+                return Some(folder);
+            }
+            folder = self.folder(folder.parent_id.as_deref()?)?;
+        }
+        None
+    }
+
+    /// Who keeps the memory of the recordings in a folder: the project that the folder belongs to, with everything
+    /// in it, or, outside every project, the folder alone. A recording that lies in no folder has no memory.
+    pub fn memory_of(&self, folder: Option<&str>) -> Option<&Folder> {
+        self.project_of(folder).or_else(|| self.folder(folder?))
+    }
+
+    /// The project or the folder that remembers a recording: the keeper of its memory, unless the user has taken the
+    /// recording out, or there is no summary yet that could be told. Only these recordings reach a model in later
+    /// calls of that project or folder.
+    pub fn remembers(&self, entry: &Entry) -> Option<&Folder> {
+        let has_something_to_tell = entry.in_project_memory && entry.summary.is_some();
+        self.memory_of(entry.folder_id.as_deref()).filter(|_| has_something_to_tell)
+    }
+
+    /// The memory that a project or a folder keeps: the recordings that it remembers, in the order in which they
+    /// come.
+    pub fn memory<'a>(
+        &'a self,
+        keeper: &str,
+        entries: impl IntoIterator<Item = &'a Entry>,
+    ) -> impl Iterator<Item = &'a Entry> {
+        entries.into_iter().filter(move |entry| self.remembers(entry).is_some_and(|found| found.id == keeper))
+    }
+
     /// The folder itself and everything nested in it.
     pub fn subtree(&self, id: &str) -> Vec<String> {
         let mut ids = vec![id.to_owned()];
@@ -256,6 +308,7 @@ mod tests {
             kind: None,
             summary: None,
             notes: Vec::new(),
+            in_project_memory: true,
             extra: Map::new(),
         }
     }
@@ -378,6 +431,115 @@ mod tests {
         assert!(!folder("a", None, 0).is_project());
         assert!(Folder { about: "Приложение для пекарни".into(), ..folder("a", None, 0) }.is_project());
         assert!(Folder { documents: vec!["offer.pdf".into()], ..folder("a", None, 0) }.is_project());
+    }
+
+    /// A library with two projects, one of them inside the other, and folders that are none.
+    fn projects() -> Metadata {
+        let project = |id: &str, parent: Option<&str>| Folder { about: id.into(), ..folder(id, parent, 0) };
+        Metadata {
+            folders: vec![
+                project("shop", None),
+                folder("calls", Some("shop"), 0),
+                folder("march", Some("calls"), 0),
+                project("blog", Some("shop")),
+                folder("drafts", Some("blog"), 0),
+                folder("private", None, 0),
+                folder("diary", Some("private"), 0),
+            ],
+            ..Metadata::default()
+        }
+    }
+
+    #[test]
+    fn a_folder_belongs_to_the_nearest_project_around_it() {
+        let meta = projects();
+        let project = |folder: &str| meta.project_of(Some(folder)).map(|project| project.id.as_str());
+        assert_eq!(project("shop"), Some("shop"), "a project is its own");
+        assert_eq!((project("calls"), project("march")), (Some("shop"), Some("shop")), "however deep the folder is");
+        assert_eq!(
+            (project("blog"), project("drafts")),
+            (Some("blog"), Some("blog")),
+            "the nearest one, not the outer"
+        );
+        assert_eq!((project("private"), project("no such folder")), (None, None));
+        assert!(meta.project_of(None).is_none(), "a recording in no folder is in no project");
+
+        // Each the parent of the other, and neither a project: the search still ends.
+        let circle =
+            Metadata { folders: vec![folder("a", Some("b"), 0), folder("b", Some("a"), 0)], ..Metadata::default() };
+        assert!(circle.project_of(Some("a")).is_none());
+    }
+
+    fn summed_up(id: &str, folder: Option<&str>) -> Entry {
+        let summary =
+            Summary { text: "Договорились".into(), model: String::new(), created_at: String::new() };
+        Entry { id: id.into(), folder_id: folder.map(str::to_owned), summary: Some(summary), ..entry(id, None) }
+    }
+
+    /// A project keeps the memory of everything in it. Outside every project each folder keeps its own.
+    #[test]
+    fn the_memory_of_a_recording_is_kept_by_its_project_or_else_by_its_folder() {
+        let meta = projects();
+        let keeper = |folder: &str| meta.memory_of(Some(folder)).map(|keeper| keeper.id.as_str());
+        assert_eq!((keeper("shop"), keeper("calls"), keeper("march")), (Some("shop"), Some("shop"), Some("shop")));
+        assert_eq!((keeper("blog"), keeper("drafts")), (Some("blog"), Some("blog")), "the nearest project");
+        assert_eq!(keeper("private"), Some("private"), "a folder outside every project keeps its own memory");
+        assert_eq!(keeper("diary"), Some("diary"), "and so does a folder inside such a folder");
+        assert_eq!(keeper("no such folder"), None);
+        assert!(meta.memory_of(None).is_none(), "a recording in no folder has no memory");
+    }
+
+    #[test]
+    fn only_recordings_that_have_a_summary_and_were_not_taken_out_are_remembered() {
+        let meta = projects();
+        let remembered = |entry: &Entry| meta.remembers(entry).map(|keeper| keeper.id.clone());
+        assert_eq!(remembered(&summed_up("a", Some("shop"))).as_deref(), Some("shop"));
+        assert_eq!(remembered(&summed_up("a", Some("march"))).as_deref(), Some("shop"), "also from a folder inside it");
+        assert_eq!(remembered(&summed_up("a", Some("drafts"))).as_deref(), Some("blog"));
+        assert_eq!(remembered(&summed_up("a", Some("private"))).as_deref(), Some("private"), "by its folder");
+        assert_eq!(remembered(&summed_up("a", None)), None, "nobody keeps what lies in no folder");
+        for folder in ["shop", "private"] {
+            let taken_out = Entry { in_project_memory: false, ..summed_up("a", Some(folder)) };
+            let not_summed_up = Entry { summary: None, ..summed_up("a", Some(folder)) };
+            assert_eq!((remembered(&taken_out), remembered(&not_summed_up)), (None, None), "{folder}");
+        }
+
+        // A memory is what its keeper remembers, and nothing of the project or the folder inside it or around it.
+        let entries = [
+            summed_up("in the project", Some("shop")),
+            summed_up("in a folder of it", Some("march")),
+            Entry { in_project_memory: false, ..summed_up("taken out", Some("shop")) },
+            Entry { summary: None, ..summed_up("not summed up", Some("calls")) },
+            summed_up("in the inner project", Some("drafts")),
+            summed_up("in a folder of no project", Some("private")),
+            Entry { in_project_memory: false, ..summed_up("taken out of that folder", Some("private")) },
+            summed_up("in a folder inside it", Some("diary")),
+            summed_up("in no folder", None),
+        ];
+        let memory = |keeper| meta.memory(keeper, &entries).map(|entry| entry.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(memory("shop"), ["in the project", "in a folder of it"], "in the order in which they came");
+        assert_eq!(memory("blog"), ["in the inner project"]);
+        assert_eq!(memory("private"), ["in a folder of no project"], "the recordings of the same folder, no others");
+        assert_eq!(memory("diary"), ["in a folder inside it"]);
+        assert!(memory("calls").is_empty(), "what lies in a folder of a project is kept by the project");
+    }
+
+    /// The file of a recording says "no" and nothing else: a "yes" is what every file said before the question.
+    #[test]
+    fn only_a_recording_taken_out_of_the_memory_says_so_in_its_file() {
+        let written = |entry: &Entry| serde_json::to_value(entry).unwrap();
+        let kept = entry("x", None);
+        assert!(kept.in_project_memory && written(&kept).get("inProjectMemory").is_none());
+        let taken_out = Entry { in_project_memory: false, ..entry("x", None) };
+        assert_eq!(written(&taken_out)["inProjectMemory"], Value::Bool(false));
+
+        let read = |json: &str| serde_json::from_str::<Entry>(json).unwrap();
+        let old = r#"{"id":"a","fileName":"x","createdAt":"2026-12-22T09:30:00.000Z"}"#;
+        assert!(read(old).in_project_memory, "a file from before the question is in the memory");
+        let answered = |answer: bool| old.replace('}', &format!(r#","inProjectMemory":{answer}}}"#));
+        assert!(!read(&answered(false)).in_project_memory && read(&answered(true)).in_project_memory);
+        // The field has a name of its own, so it is not kept a second time among the unknown ones.
+        assert!(read(&answered(false)).extra.is_empty());
     }
 
     #[test]

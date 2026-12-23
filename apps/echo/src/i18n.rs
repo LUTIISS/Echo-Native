@@ -194,6 +194,9 @@ strings! {
     menu_hide, menu_hide_others, menu_show_all, menu_quit, menu_window, menu_minimize,
     // What a recording can be saved as, and what is said when the file is there or is not.
     export, export_text, export_timed, export_subtitles, export_summary, export_saved, export_failed,
+    // The memory of a project, or of a folder that is none: the switch of a recording, what it means, and the mark
+    // in the list.
+    project_memory, project_memory_hint, project_memory_waits, folder_memory_hint, folder_memory_waits, in_memory,
 }
 
 /// Spoken languages offered for transcription, by Whisper's codes.
