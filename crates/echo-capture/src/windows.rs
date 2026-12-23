@@ -1,6 +1,9 @@
 //! The sound of other apps on Windows, through WASAPI process loopback (Windows 10 version 2004 and newer).
 //!
 //! Windows can record a process together with its children, or everything except one process. No permission is needed.
+//!
+//! The end of the file is the side of Windows of `system_wide.rs`: the microphone that every program gets, through
+//! the endpoints of the MMDevice API.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -9,12 +12,19 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, SessionState, StreamMode, WaveFormat};
-use windows::Win32::Foundation::CloseHandle;
+use wasapi::{
+    AudioClient, DeviceEnumerator, Direction, Role, SampleType, SessionState, StreamMode, WasapiError, WaveFormat,
+};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NOT_FOUND};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{eCommunications, eConsole, eMultimedia};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows::core::{HRESULT, HSTRING, PCWSTR};
 
+use crate::system_wide::SoundSettings;
 use crate::track::Sink;
 use crate::{App, CallSource, Opened, Stream};
 
@@ -198,6 +208,136 @@ impl Drop for Loopback {
     }
 }
 
+// The microphone of the whole system
+
+/// The sound settings of Windows.
+pub(crate) struct Endpoints(DeviceEnumerator);
+
+/// For a short-lived thread of its own, like the list of apps: COM must not be set up on the interface thread in
+/// this way.
+pub(crate) fn sound_settings() -> Result<Endpoints> {
+    let _ = wasapi::initialize_mta();
+    Ok(Endpoints(DeviceEnumerator::new()?))
+}
+
+/// Windows answers like this when no device has a role, which means that no microphone is connected at all.
+fn is_missing(error: &WasapiError) -> bool {
+    matches!(error, WasapiError::Windows(error) if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0))
+}
+
+impl Endpoints {
+    fn volume_of(&self, id: &str) -> Result<IAudioEndpointVolume> {
+        let device = self.0.get_device(id).context("this microphone is not connected")?;
+        // SAFETY: the device is alive, and this is one of the interfaces that are activated without parameters.
+        Ok(unsafe { device.as_immdevice().Activate(CLSCTX_ALL, None) }?)
+    }
+}
+
+impl SoundSettings for Endpoints {
+    fn inputs(&self) -> Result<Vec<(String, String)>> {
+        let devices = self.0.get_device_collection(Direction::Capture)?;
+        let list = (0..devices.get_nbr_devices()?).filter_map(|index| {
+            // A device may be unplugged in the meantime. Then it cannot be asked and is left out.
+            let device = devices.get_device_at_index(index).ok()?;
+            let id = device.get_id().ok()?;
+            let name = device.get_friendlyname().unwrap_or_else(|_| id.clone());
+            Some((id, name))
+        });
+        Ok(list.collect())
+    }
+
+    /// The one for everything comes first, as the settings of Windows show it. A meeting may take the one for calls.
+    fn defaults(&self) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for role in [Role::Console, Role::Multimedia, Role::Communications] {
+            match self.0.get_default_device_for_role(Direction::Capture, role) {
+                Ok(device) => {
+                    let id = device.get_id()?;
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                Err(error) if is_missing(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(ids)
+    }
+
+    fn set_default(&self, id: &str) -> Result<()> {
+        // The interface below takes any text without a word, so the device is looked up first.
+        self.0.get_device(id).context("this microphone is not connected")?;
+        make_default(id)
+    }
+
+    /// Windows gives every microphone a switch: where the device has none, the sound system mutes it itself.
+    fn mute(&self, id: &str) -> Result<Option<bool>> {
+        // SAFETY: a plain call on an interface that was just activated on this thread.
+        Ok(Some(unsafe { self.volume_of(id)?.GetMute() }?.as_bool()))
+    }
+
+    fn set_mute(&self, id: &str, muted: bool) -> Result<()> {
+        // SAFETY: as above. No context may be given: whoever listens for changes is then told that it is nobody's.
+        unsafe { self.volume_of(id)?.SetMute(muted, std::ptr::null()) }.context("cannot switch the microphone")
+    }
+}
+
+/// Windows has no documented call that makes a device the default one: the choice is meant to be the user's, made
+/// in the settings. Programs that offer it all the same go through this interface of the sound system. It is in no
+/// header of the SDK. The layout below is the one that has been passed around since Windows 7, and version 0.6.0 of
+/// the crate `com-policy-config` has the same.
+///
+/// Windows may take the interface away with any update. Then the object cannot be created or the call fails, and
+/// both are an ordinary error for whoever asked.
+#[expect(non_snake_case, reason = "the methods are called what Windows calls them")]
+mod policy {
+    use std::ffi::c_void;
+
+    use windows::Win32::Media::Audio::ERole;
+    use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, PCWSTR};
+
+    /// The class of the object that the interface is asked of.
+    pub const CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+    // SAFETY: the methods stand in the order and have the shapes of the table that Windows hands out for this number.
+    // Only one of them is ever called. The others are there because each needs its place in the table.
+    #[windows_core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+    pub unsafe trait IPolicyConfig: IUnknown {
+        fn GetMixFormat(&self, device: PCWSTR, format: *mut *mut c_void) -> HRESULT;
+        fn GetDeviceFormat(&self, device: PCWSTR, default: i32, format: *mut *mut c_void) -> HRESULT;
+        fn ResetDeviceFormat(&self, device: PCWSTR) -> HRESULT;
+        fn SetDeviceFormat(&self, device: PCWSTR, endpoint: *mut c_void, mix: *mut c_void) -> HRESULT;
+        fn GetProcessingPeriod(&self, device: PCWSTR, default: i32, usual: *mut i64, least: *mut i64) -> HRESULT;
+        fn SetProcessingPeriod(&self, device: PCWSTR, period: *mut i64) -> HRESULT;
+        fn GetShareMode(&self, device: PCWSTR, mode: *mut c_void) -> HRESULT;
+        fn SetShareMode(&self, device: PCWSTR, mode: *mut c_void) -> HRESULT;
+        fn GetPropertyValue(&self, device: PCWSTR, effects: i32, key: *const c_void, value: *mut c_void) -> HRESULT;
+        fn SetPropertyValue(&self, device: PCWSTR, effects: i32, key: *const c_void, value: *mut c_void) -> HRESULT;
+        pub fn SetDefaultEndpoint(&self, device: PCWSTR, role: ERole) -> HRESULT;
+        fn SetEndpointVisibility(&self, device: PCWSTR, visible: i32) -> HRESULT;
+    }
+
+    // The place of the one method that is called: after the three that every interface has, and ten of this one.
+    const _: () = assert!(std::mem::offset_of!(IPolicyConfig_Vtbl, SetDefaultEndpoint) == 13 * size_of::<usize>());
+}
+
+/// Windows keeps three defaults: for games and the system, for music, and for calls. A program may follow any of
+/// them, so the microphone becomes all three.
+fn make_default(id: &str) -> Result<()> {
+    let id = HSTRING::from(id);
+    // SAFETY: COM is set up on this thread. The class is asked for the interface by the number of the interface, so a
+    // Windows that has another table behind this class answers with an error and not with an object.
+    let policy: policy::IPolicyConfig = unsafe { CoCreateInstance(&policy::CLIENT, None, CLSCTX_ALL) }
+        .context("this Windows does not let a program choose the microphone of the system")?;
+    for role in [eConsole, eMultimedia, eCommunications] {
+        // SAFETY: `id` ends with a zero and outlives the call, and a role is a plain number.
+        unsafe { policy.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role) }
+            .ok()
+            .context("Windows does not change the microphone of the system")?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +418,16 @@ mod tests {
         // What the settings remember finds the program again, whatever the case.
         assert_eq!(family(&apps[1].id, &processes, &sessions), Some(40));
         assert!(list(&processes, &[], 30).is_empty());
+    }
+
+    #[test]
+    fn a_computer_without_a_microphone_is_told_apart_from_a_sound_system_that_is_broken() {
+        let answer = |code: u32| WasapiError::Windows(windows::core::Error::from_hresult(HRESULT(code as i32)));
+        // "Element not found", which is how Windows says that no device has the role that was asked for.
+        assert!(is_missing(&answer(0x8007_0490)));
+        // The sound service does not run, or the call was refused.
+        assert!(!is_missing(&answer(0x8007_0424)));
+        assert!(!is_missing(&answer(0x8007_0005)));
+        assert!(!is_missing(&WasapiError::DeviceNotFound("Микрофон".into())));
     }
 }

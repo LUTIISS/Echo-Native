@@ -3,6 +3,9 @@
 //! A tap copies what a process sends to the speakers. It cannot be read directly: a private aggregate device is built
 //! around it, and that device behaves like a microphone. The user is asked for permission when it starts. Without
 //! permission the tap works but delivers only zeros, and there is no public way to ask about it in advance.
+//!
+//! The end of the file is the Mac's side of `system_wide.rs`: the microphone that every program gets, through the
+//! properties of Core Audio's devices.
 
 use std::ffi::{CStr, c_void};
 use std::path::{Component, Path, PathBuf};
@@ -13,9 +16,10 @@ use objc2::AnyThread as _;
 use objc2::rc::Retained;
 use objc2_core_audio::*;
 use objc2_core_audio_types::{AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp, kAudioFormatFlagIsFloat};
-use objc2_core_foundation::CFDictionary;
+use objc2_core_foundation::{CFDictionary, CFRetained, CFString};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSObject, NSString};
 
+use crate::system_wide::SoundSettings;
 use crate::track::Sink;
 use crate::{App, CallSource, Opened, Stream};
 
@@ -48,13 +52,22 @@ fn address(selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress 
 /// # Safety
 /// `T` must be the type Core Audio documents for `selector`.
 unsafe fn get<T: Copy + Default>(object: AudioObjectID, selector: AudioObjectPropertySelector) -> Result<T> {
+    // SAFETY: the caller vouches for the type.
+    unsafe { get_at(object, address(selector)) }
+}
+
+/// Like [`get`], for a property on one side of a device or on one of its channels.
+///
+/// # Safety
+/// `T` must be the type Core Audio documents for the property.
+unsafe fn get_at<T: Copy + Default>(object: AudioObjectID, property: AudioObjectPropertyAddress) -> Result<T> {
     let mut value = T::default();
     let mut size = size_of::<T>() as u32;
     // SAFETY: `value` has room for `size` bytes, and the caller vouches for its type.
     let status = unsafe {
         AudioObjectGetPropertyData(
             object,
-            NonNull::from(&address(selector)),
+            NonNull::from(&property),
             0,
             std::ptr::null(),
             NonNull::from(&mut size),
@@ -65,21 +78,20 @@ unsafe fn get<T: Copy + Default>(object: AudioObjectID, selector: AudioObjectPro
     Ok(value)
 }
 
-fn process_objects() -> Result<Vec<AudioObjectID>> {
-    let system = kAudioObjectSystemObject as AudioObjectID;
-    let list = address(kAudioHardwarePropertyProcessObjectList);
+/// Reads a property that is a list of audio objects.
+fn objects(owner: AudioObjectID, list: AudioObjectPropertyAddress, what: &str) -> Result<Vec<AudioObjectID>> {
     let mut size = 0u32;
-    // SAFETY: this property has no qualifier, and `size` is a valid place for its length.
+    // SAFETY: none of the lists has a qualifier, and `size` is a valid place for the length.
     let status = unsafe {
-        AudioObjectGetPropertyDataSize(system, NonNull::from(&list), 0, std::ptr::null(), NonNull::from(&mut size))
+        AudioObjectGetPropertyDataSize(owner, NonNull::from(&list), 0, std::ptr::null(), NonNull::from(&mut size))
     };
-    check(status, "cannot list audio processes")?;
+    check(status, what)?;
     let mut objects = vec![0 as AudioObjectID; size as usize / size_of::<AudioObjectID>()];
     let Some(first) = NonNull::new(objects.as_mut_ptr()) else { return Ok(Vec::new()) };
     // SAFETY: `objects` holds `size` bytes. If the list has shrunk since, Core Audio writes less and updates `size`.
     let status = unsafe {
         AudioObjectGetPropertyData(
-            system,
+            owner,
             NonNull::from(&list),
             0,
             std::ptr::null(),
@@ -87,9 +99,14 @@ fn process_objects() -> Result<Vec<AudioObjectID>> {
             first.cast(),
         )
     };
-    check(status, "cannot list audio processes")?;
+    check(status, what)?;
     objects.truncate(size as usize / size_of::<AudioObjectID>());
     Ok(objects)
+}
+
+fn process_objects() -> Result<Vec<AudioObjectID>> {
+    let system = kAudioObjectSystemObject as AudioObjectID;
+    objects(system, address(kAudioHardwarePropertyProcessObjectList), "cannot list audio processes")
 }
 
 // Which app does a process belong to?
@@ -301,7 +318,7 @@ fn aggregate_device(tap_uid: &NSString) -> Retained<NSDictionary<NSString, NSObj
         ],
         &[
             text(&NSString::from_str("Echo")),
-            text(&NSString::from_str(&format!("com.echo.recording.{tap_uid}"))),
+            text(&NSString::from_str(&format!("{OWN_DEVICE}{tap_uid}"))),
             Retained::into_super(taps),
             yes(),
             yes(),
@@ -390,6 +407,216 @@ impl Drop for Tap {
     }
 }
 
+// The microphone of the whole system
+
+/// Echo's own recording device looks like a microphone to Core Audio, and only Echo can see it.
+const OWN_DEVICE: &str = "com.echo.recording.";
+
+/// The device as a whole. Its channels are counted from 1.
+const WHOLE: AudioObjectPropertyElement = kAudioObjectPropertyElementMain;
+
+/// The address of a property on the side of a device where sound comes in.
+fn input(selector: AudioObjectPropertySelector, element: AudioObjectPropertyElement) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress { mSelector: selector, mScope: kAudioObjectPropertyScopeInput, mElement: element }
+}
+
+/// Reads a property that is a text.
+///
+/// # Safety
+/// Core Audio must document `selector` as a `CFString` that the caller has to release.
+unsafe fn get_text(object: AudioObjectID, selector: AudioObjectPropertySelector) -> Result<String> {
+    let mut value: *mut CFString = std::ptr::null_mut();
+    let mut size = size_of_val(&value) as u32;
+    // SAFETY: `value` has room for the one pointer that the caller says the property is.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object,
+            NonNull::from(&address(selector)),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut value).cast(),
+        )
+    };
+    check(status, "cannot read an audio property")?;
+    let value = NonNull::new(value).context("an audio property is empty")?;
+    // SAFETY: Core Audio has handed the text over to the caller, and here it is released after it was copied.
+    Ok(unsafe { CFRetained::from_raw(value) }.to_string())
+}
+
+/// Changes a property that is a plain number.
+///
+/// # Safety
+/// `T` must be the type Core Audio documents for the property.
+unsafe fn set<T: Copy>(
+    object: AudioObjectID,
+    property: AudioObjectPropertyAddress,
+    value: T,
+    what: &str,
+) -> Result<()> {
+    // SAFETY: `value` holds the `size_of::<T>()` bytes that are announced, and the caller vouches for its type.
+    let status = unsafe {
+        AudioObjectSetPropertyData(
+            object,
+            NonNull::from(&property),
+            0,
+            std::ptr::null(),
+            size_of::<T>() as u32,
+            NonNull::from(&value).cast(),
+        )
+    };
+    check(status, what)
+}
+
+/// Whether a device is one that the user could make the microphone of the system.
+fn is_offered(uid: &str, can_be_default: bool) -> bool {
+    can_be_default && !uid.starts_with(OWN_DEVICE)
+}
+
+/// Devices that sound comes in on, each with the UID that stays the same when it is plugged in again.
+fn input_devices() -> Result<Vec<(AudioObjectID, String)>> {
+    let system = kAudioObjectSystemObject as AudioObjectID;
+    let devices = objects(system, address(kAudioHardwarePropertyDevices), "cannot list the microphones")?;
+    let list = devices.into_iter().filter_map(|device| {
+        // Loudspeakers are devices too, with no stream on this side. A device may also be unplugged in the meantime;
+        // then it cannot be asked and is left out.
+        if objects(device, input(kAudioDevicePropertyStreams, WHOLE), "cannot list the streams").ok()?.is_empty() {
+            return None;
+        }
+        // SAFETY: "can be the default" is a `UInt32`, and the UID of a device a `CFString`.
+        let (can_be_default, uid) = unsafe {
+            let can_be_default = get_at::<u32>(device, input(kAudioDevicePropertyDeviceCanBeDefaultDevice, WHOLE));
+            (can_be_default.unwrap_or(1) != 0, get_text(device, kAudioDevicePropertyDeviceUID).ok()?)
+        };
+        is_offered(&uid, can_be_default).then_some((device, uid))
+    });
+    Ok(list.collect())
+}
+
+fn device_of(id: &str) -> Result<AudioObjectID> {
+    let found = input_devices()?.into_iter().find(|(_, uid)| uid == id);
+    Ok(found.context("this microphone is not connected")?.0)
+}
+
+/// The numbers of the channels that sound comes in on.
+fn channels(device: AudioObjectID) -> Vec<AudioObjectPropertyElement> {
+    let streams = objects(device, input(kAudioDevicePropertyStreams, WHOLE), "cannot list the streams");
+    let of_a_stream = |stream: AudioObjectID| {
+        // SAFETY: the first channel of a stream is a `UInt32`, and its format an `AudioStreamBasicDescription`.
+        let (first, format) = unsafe {
+            (
+                get::<u32>(stream, kAudioStreamPropertyStartingChannel),
+                get::<Format>(stream, kAudioStreamPropertyVirtualFormat),
+            )
+        };
+        match (first, format) {
+            (Ok(first), Ok(format)) => first..first.saturating_add(format.0.mChannelsPerFrame),
+            _ => 0..0,
+        }
+    };
+    streams.unwrap_or_default().into_iter().flat_map(of_a_stream).collect()
+}
+
+/// Where a device has a control of this kind that can be moved: on the device as a whole, or else on each channel.
+fn controls(device: AudioObjectID, selector: AudioObjectPropertySelector) -> Vec<AudioObjectPropertyElement> {
+    let can_be_set = |element: &AudioObjectPropertyElement| {
+        let property = input(selector, *element);
+        let mut settable = 0u8;
+        // SAFETY: the address and the `Boolean` for the answer are valid during both calls.
+        unsafe {
+            AudioObjectHasProperty(device, NonNull::from(&property))
+                && AudioObjectIsPropertySettable(device, NonNull::from(&property), NonNull::from(&mut settable)) == 0
+                && settable != 0
+        }
+    };
+    if can_be_set(&WHOLE) {
+        return vec![WHOLE];
+    }
+    channels(device).into_iter().filter(can_be_set).collect()
+}
+
+/// The sound settings of a Mac. Core Audio may be asked from any thread.
+pub(crate) struct CoreAudio;
+
+pub(crate) fn sound_settings() -> Result<CoreAudio> {
+    Ok(CoreAudio)
+}
+
+impl SoundSettings for CoreAudio {
+    fn inputs(&self) -> Result<Vec<(String, String)>> {
+        let named = |(device, uid): (AudioObjectID, String)| {
+            // SAFETY: the name of an audio object is a `CFString`.
+            let name = unsafe { get_text(device, kAudioObjectPropertyName) }.unwrap_or_else(|_| uid.clone());
+            (uid, name)
+        };
+        Ok(input_devices()?.into_iter().map(named).collect())
+    }
+
+    fn defaults(&self) -> Result<Vec<String>> {
+        let system = kAudioObjectSystemObject as AudioObjectID;
+        // SAFETY: the default input device is an `AudioObjectID`.
+        let device: AudioObjectID = unsafe { get(system, kAudioHardwarePropertyDefaultInputDevice) }?;
+        if device == kAudioObjectUnknown {
+            return Ok(Vec::new());
+        }
+        // SAFETY: the UID of a device is a `CFString`.
+        Ok(vec![unsafe { get_text(device, kAudioDevicePropertyDeviceUID) }?])
+    }
+
+    fn set_default(&self, id: &str) -> Result<()> {
+        let system = kAudioObjectSystemObject as AudioObjectID;
+        let (device, default) = (device_of(id)?, address(kAudioHardwarePropertyDefaultInputDevice));
+        // SAFETY: the default input device is an `AudioObjectID`.
+        unsafe { set(system, default, device, "cannot change the microphone of the system") }
+    }
+
+    fn mute(&self, id: &str) -> Result<Option<bool>> {
+        let device = device_of(id)?;
+        let switches = controls(device, kAudioDevicePropertyMute);
+        if switches.is_empty() {
+            return Ok(None);
+        }
+        for channel in switches {
+            // SAFETY: a mute switch is a `UInt32`.
+            if unsafe { get_at::<u32>(device, input(kAudioDevicePropertyMute, channel)) }? == 0 {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(true))
+    }
+
+    fn set_mute(&self, id: &str, muted: bool) -> Result<()> {
+        let device = device_of(id)?;
+        for channel in controls(device, kAudioDevicePropertyMute) {
+            let switch = input(kAudioDevicePropertyMute, channel);
+            // SAFETY: a mute switch is a `UInt32`.
+            unsafe { set(device, switch, u32::from(muted), "cannot switch the microphone") }?;
+        }
+        Ok(())
+    }
+
+    fn volume(&self, id: &str) -> Result<Vec<f32>> {
+        let device = device_of(id)?;
+        // SAFETY: a volume from 0 to 1 is a `Float32`.
+        let level = |channel| unsafe { get_at::<f32>(device, input(kAudioDevicePropertyVolumeScalar, channel)) };
+        controls(device, kAudioDevicePropertyVolumeScalar).into_iter().map(level).collect()
+    }
+
+    fn set_volume(&self, id: &str, volume: &[f32]) -> Result<()> {
+        let device = device_of(id)?;
+        let channels = controls(device, kAudioDevicePropertyVolumeScalar);
+        if channels.len() != volume.len() {
+            bail!("the microphone has other channels than before");
+        }
+        for (channel, level) in channels.into_iter().zip(volume) {
+            let control = input(kAudioDevicePropertyVolumeScalar, channel);
+            // SAFETY: a volume from 0 to 1 is a `Float32`.
+            unsafe { set(device, control, *level, "cannot change the volume of the microphone") }?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +696,24 @@ mod tests {
         // What the settings remember is the path, which is the same after a restart of the app.
         assert_eq!(apps[0].id, "/Applications/Google Chrome.app");
         assert!(list(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn only_real_microphones_are_offered_and_never_echo_s_own_recording_device() {
+        assert!(is_offered("BuiltInMicrophoneDevice", true));
+        assert!(is_offered("AppleUSBAudioEngine:Vendor:Микрофон:14100000:2", true));
+        // While a call is recorded, the device that brings the sound of the call to Echo is on the list of Core Audio.
+        assert!(!is_offered("com.echo.recording.6F9619FF-8B86-D011-B42D-00C04FC964FF", true));
+        // What the system itself would not let anybody choose.
+        assert!(!is_offered("BuiltInMicrophoneDevice", false));
+    }
+
+    #[test]
+    fn the_microphone_is_looked_for_where_sound_comes_in() {
+        let switch = input(kAudioDevicePropertyMute, WHOLE);
+        assert_eq!((switch.mSelector, switch.mScope, switch.mElement), (0x6d75_7465, 0x696e_7074, 0));
+        // The second channel of a device that has a volume for each.
+        let volume = input(kAudioDevicePropertyVolumeScalar, 2);
+        assert_eq!((volume.mSelector, volume.mScope, volume.mElement), (0x766f_6c6d, 0x696e_7074, 2));
     }
 }

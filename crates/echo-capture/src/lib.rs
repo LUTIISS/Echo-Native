@@ -2,10 +2,14 @@
 //!
 //! The call's sound comes from one app or from the whole system, so it does not matter whether people talk in
 //! Google Meet, Zoom or Telegram. Each system has its own way to get at it: see `macos.rs` and `windows.rs`.
+//!
+//! [`system_wide`] is for what reaches beyond Echo during a call: the microphone that every program gets, and whether
+//! it is switched on.
 
 mod made_up;
 mod microphone;
 mod recorder;
+pub mod system_wide;
 mod track;
 
 #[cfg_attr(target_os = "macos", path = "macos.rs")]

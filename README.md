@@ -58,7 +58,7 @@ To release, raise the version in `Cargo.toml`, run `bundle.sh` and attach the Ma
 | --- | --- |
 | `crates/echo-core` | The library on disk, transcription, text during a call (`live`), documents of a project (`documents`), the job queue, export. Knows nothing about the interface. |
 | `crates/echo-ai` | Conversations with language models: one file per way to connect, `prompts.rs` with everything they are told, `assistant.rs` for a conversation that goes on during a call. |
-| `crates/echo-capture` | Two-track recording: the microphone and the sound of an app or the whole system. `macos.rs` and `windows.rs` do the same job in different ways. |
+| `crates/echo-capture` | Two-track recording: the microphone and the sound of an app or the whole system. `macos.rs` and `windows.rs` do the same job in different ways. `system_wide.rs` reaches beyond Echo: which microphone every program gets, and whether it is switched on. |
 | `helpers/whisper-live` | A small program that writes a call down while it goes on. Its build also makes whisper-cli, with what that needs on Windows. |
 | `apps/echo` | The window. `theme.rs` has the design tokens, `widgets.rs` the UI kit, one file per screen. `talk.rs` holds a running call together, `export.rs` knows the kinds of file a recording is saved as. |
 | `assets/i18n` | Texts in four languages, with the keys of the Electron app. |
@@ -69,6 +69,7 @@ To release, raise the version in `Cargo.toml`, run `bundle.sh` and attach the Ma
 ```bash
 cargo test                                   # fast: no devices, models, accounts or network
 cargo test -- --include-ignored              # also plays, runs Whisper and asks the real Claude Code
+cargo run -p echo-capture --example system_wide      # the microphones of the system, and whether the default one is off. Changes nothing
 cargo test -p echo-core --test paths -- --ignored    # the programs from tools.sh, in a folder with Russian letters
 ECHO_SCREENS=out cargo test -p echo --test screens   # saves every screen as a picture
 ECHO_EXPORTS=out cargo test -p echo-core --test export   # saves a made-up call as Markdown, Word and PDF
@@ -85,7 +86,7 @@ The fast tests run the same way on a Mac and on Windows, and they keep to their 
 | `apps/echo/tests/{files,call,list,reading,settings}.rs` | One area each, by clicking: what is taken and refused, questions before anything is lost, the small window, picking and moving, restarts, every kind of file that a recording is saved as, the memory of a project |
 | `crates/echo-core/tests` | The library on disk, the queue, interrupted calls, any path, and the documents for export, read back by Echo's own reader |
 | `crates/echo-ai/tests` | Every service and every program of a subscription, against local stand-ins |
-| `crates/echo-capture` | Tracks, clocks and devices that disappear, with made-up sound |
+| `crates/echo-capture` | Tracks, clocks and devices that disappear, with made-up sound. The microphone of the whole system, with made-up sound settings |
 
 `.github/workflows/tests.yml` runs the fast tests on Windows after every push to main and keeps the pictures. `build.yml` builds the release and also starts the finished programs.
 

@@ -32,3 +32,6 @@ jobs:
             }
           }
       - run: cargo test -p echo-capture --test devices -- --ignored --nocapture --test-threads 1 --skip forbidden
+      # The microphone of the whole system: switched off and on, and chosen again. Nothing else runs this part of
+      # `windows.rs`. Last, so that a failure cannot leave the recordings above without sound.
+      - run: cargo test -p echo-capture --test system_wide -- --ignored --nocapture --test-threads 1
