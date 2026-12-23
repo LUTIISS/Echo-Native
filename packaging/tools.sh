@@ -1,10 +1,11 @@
 #!/bin/bash
-# Prepares the programs that travel inside a build: whisper-cli and ffmpeg.
+# Prepares the programs that travel inside a build: whisper-cli, whisper-live and ffmpeg.
 #
 #   packaging/tools.sh macos|windows <folder>
 #
-# whisper-cli is built from a pinned commit. Older releases mix up the times of phrases when silence is cut out, and
-# a call would come out in the wrong order. ffmpeg is downloaded and checked against its checksum.
+# whisper.cpp is built from a pinned commit, together with our own whisper-live. Older releases mix up the times of
+# phrases when silence is cut out, and a call would come out in the wrong order. ffmpeg is downloaded and checked against
+# its checksum.
 #
 # On Windows this needs Git Bash, Visual Studio with C++ and, for the graphics card, the Vulkan SDK.
 set -euo pipefail
@@ -23,20 +24,20 @@ ffmpeg="https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1"
 
 checkout() { # <folder> <repository> <commit>
     if [ ! -d "$1/.git" ]; then git init -q "$1"; fi
-    git -C "$1" fetch -q --depth 1 "$2" "$3"
-    git -C "$1" checkout -q --force FETCH_HEAD
+    git -C "$1" cat-file -e "$3^{commit}" 2> /dev/null || git -C "$1" fetch -q --depth 1 "$2" "$3"
+    git -C "$1" checkout -q --force "$3"
 }
 
-build_whisper() { # prints the folder with the finished program
-    local built="$cache/whisper-$whisper_version-$system"
+build_whisper() { # prints the folder with the finished programs
+    local ours="helpers/whisper-live"
+    local built="$cache/whisper-$whisper_version-$system-$(cat $ours/* | checksum | cut -c1-8)"
     if [ ! -d "$built" ]; then
         local work="${CARGO_TARGET_DIR:-$PWD/target}/whisper-$whisper_version"
         # CMake on Windows does not know the paths of Git Bash.
         if [ "$system" = windows ]; then work=$(cygpath -m "$work"); fi
         checkout "$work" https://github.com/ggml-org/whisper.cpp "$whisper_commit"
 
-        local options=(-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF)
-        options+=(-DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF)
+        local options=(-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF "-DWHISPER_SOURCE=$work")
         if [ "$system" = macos ]; then
             options+=(-DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.4)
             options+=(-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON)
@@ -51,17 +52,20 @@ build_whisper() { # prints the folder with the finished program
                 options+=(-DGGML_VULKAN=ON "-DSPIRV-Headers_DIR=$headers/installed/share/cmake/SPIRV-Headers")
             fi
         fi
-        cmake -S "$work" -B "$work/build" "${options[@]}" >&2
-        cmake --build "$work/build" --config Release --target whisper-cli --parallel >&2
+        cmake -S "$ours" -B "$work/live" "${options[@]}" >&2
+        cmake --build "$work/live" --config Release --target whisper-cli whisper-live --parallel >&2
         mkdir -p "$built.new"
-        find "$work/build/bin" -type f \( -name 'whisper-cli' -o -name 'whisper-cli.exe' \) -exec cp {} "$built.new/" \;
+        local name
+        for name in whisper-cli whisper-live; do
+            find "$work/live/bin" -type f \( -name "$name" -o -name "$name.exe" \) -exec cp {} "$built.new/" \;
+        done
         mv "$built.new" "$built"
     fi
     echo "$built"
 }
 
-checksum() {
-    if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+checksum() { # of a file, or of what it is given
+    if command -v sha256sum > /dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi | cut -d' ' -f1
 }
 
 fetch() { # <url> <sha256>: prints the path of the verified file
@@ -82,7 +86,7 @@ case "$system" in
 macos)
     archive=$(fetch "$ffmpeg/ffmpeg-darwin-arm64.gz" 8923876afa8db5585022d7860ec7e589af192f441c56793971276d450ed3bbfa)
     gzip -dc "$archive" > "$target/ffmpeg"
-    chmod +x "$target/ffmpeg" "$target/whisper-cli"
+    chmod 755 "$target"/{ffmpeg,whisper-cli,whisper-live}
     ;;
 windows)
     archive=$(fetch "$ffmpeg/ffmpeg-win32-x64.gz" 8883a3dffbd0a16cf4ef95206ea05283f78908dbfb118f73c83f4951dcc06d77)
