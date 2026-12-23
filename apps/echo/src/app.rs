@@ -30,6 +30,7 @@ use crate::project_window::ProjectWindow;
 use crate::record::{Live, Sources};
 use crate::rows::Rows;
 use crate::settings_window::Section;
+use crate::setup::{Sound, SoundCheck};
 use crate::sidebar::Sidebar;
 use crate::store::{News, Store};
 use crate::study::{Finished, Material, Study, Tab};
@@ -37,7 +38,8 @@ use crate::talk::{self, Talk};
 use crate::theme::colors;
 use crate::transcript::Transcript;
 use crate::{
-    call_screen, drop_zone, processing, project_window, record, settings_window, sidebar, transcript, watchdog, widgets,
+    call_screen, drop_zone, processing, project_window, record, settings_window, setup, sidebar, transcript, watchdog,
+    widgets,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +112,11 @@ pub enum Action {
     PickFiles,
     DownloadModel,
     CancelDownload,
+    /// Records a few seconds to see whether the microphone and the sound of the computer arrive.
+    CheckSound,
+    /// The first steps are put aside for good, or brought back.
+    FinishSetup,
+    ShowSetup,
     AddFiles(Vec<PathBuf>),
     Retry(String),
     Transcribe(String),
@@ -176,6 +183,10 @@ pub struct EchoApp {
     pub model_source: (&'static Model, PathBuf),
     /// Why the last download did not get to its end. It stays on the screen until the next try.
     pub download_problem: Option<String>,
+    /// Whether sound can be recorded here, as the first steps have found out.
+    pub sound_check: SoundCheck,
+    /// How long that look takes. Tests are in more of a hurry.
+    pub sound_check_time: Duration,
     /// For paths only. Reading and writing go through `store`.
     pub library: Library,
     store: Store,
@@ -254,6 +265,8 @@ impl EchoApp {
             download: None,
             model_source: (&LARGE_TURBO, models_dir()),
             download_problem: None,
+            sound_check: SoundCheck::NotYet,
+            sound_check_time: Duration::from_secs(3),
             store: open_store(ctx, &library),
             access: Access::Opening(None),
             entries: Vec::new(),
@@ -338,6 +351,7 @@ impl EchoApp {
         self.receive_news(ctx);
         self.receive_events();
         self.follow_download(ctx);
+        self.sound_check.update();
         self.follow_call(ctx);
         self.follow_models(ctx);
         self.guard_close(ctx);
@@ -389,6 +403,7 @@ impl EchoApp {
 
     fn content(&mut self, ui: &mut Ui) {
         match self.view.clone() {
+            View::Drop if !self.settings.setup_done => setup::show(self, ui),
             View::Drop => drop_zone::show(self, ui),
             View::Record => record::show(self, ui),
             View::Session(id) if self.session(&id).is_some() => processing::show(self, ui, &id),
@@ -564,6 +579,9 @@ impl EchoApp {
                 self.download = Some(Download::start(model, &dir, move || ctx.request_repaint()));
             }
             Action::CancelDownload => (self.download, self.download_problem) = (None, None),
+            Action::CheckSound => self.check_sound(ctx),
+            Action::FinishSetup => self.set_setup_done(ctx, true),
+            Action::ShowSetup => self.set_setup_done(ctx, false),
             Action::AddFiles(files) => self.add_files(ctx, files),
             Action::Retry(id) => {
                 if self.can_transcribe(ctx)
@@ -717,6 +735,48 @@ impl EchoApp {
                 self.apply(Action::Show(View::Drop), ctx);
             }
         }
+    }
+
+    /// Puts the first steps aside, or brings them back to the start screen.
+    fn set_setup_done(&mut self, ctx: &Context, done: bool) {
+        self.settings.setup_done = done;
+        self.save_settings();
+        if !done {
+            self.settings_section = None;
+        }
+        self.apply(Action::Show(View::Drop), ctx);
+    }
+
+    /// Records for a moment and keeps nothing. That shows whether a call would be heard, and it is the moment for
+    /// the system to ask its questions about permissions: now, and not when a call begins.
+    fn check_sound(&mut self, ctx: &Context) {
+        if self.call.is_some() || self.sound_check.is_listening() {
+            return;
+        }
+        let (open, time, wake) = (self.recorder, self.sound_check_time, waker(ctx));
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = std::env::temp_dir().join(format!("echo-check-{}", new_id()));
+            let listen = || -> anyhow::Result<Sound> {
+                std::fs::create_dir_all(&dir)?;
+                let call = Some(CallSource::System);
+                let recorder =
+                    open(Config { dir: dir.clone(), call, microphone: Microphone::Default, listener: None })?;
+                std::thread::sleep(time);
+                let call = recorder.call().is_some_and(|track| track.heard);
+                let microphone = recorder.microphone().is_some_and(|track| track.heard);
+                recorder.stop()?;
+                Ok(Sound::Heard { call, microphone })
+            };
+            let sound = listen().unwrap_or_else(|error| {
+                log::warn!("the look at the sound failed: {error:#}");
+                if error.is::<Denied>() { Sound::Denied } else { Sound::Failed(format!("{error:#}")) }
+            });
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = sender.send(sound);
+            wake();
+        });
+        self.sound_check = SoundCheck::Listening(receiver);
     }
 
     fn report<T>(&mut self, ctx: &Context, result: anyhow::Result<T>) {

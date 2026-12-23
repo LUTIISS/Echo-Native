@@ -178,11 +178,19 @@ pub struct Button<'a> {
     size: f32,
     padding: f32,
     enabled: bool,
+    on_card: bool,
 }
 
 impl<'a> Button<'a> {
     pub fn new(label: &'a str, kind: ButtonKind) -> Self {
-        Self { label, icon: None, icon_color: None, kind, height: 30.0, size: 14.0, padding: 14.0, enabled: true }
+        let (height, size, padding) = (30.0, 14.0, 14.0);
+        Self { label, icon: None, icon_color: None, kind, height, size, padding, enabled: true, on_card: false }
+    }
+
+    /// For a button on a card. A card is as dark as a raised surface, so the usual outline disappears on it.
+    pub fn on_card(mut self) -> Self {
+        self.on_card = true;
+        self
     }
 
     pub fn icon(mut self, glyph: &'a str) -> Self {
@@ -249,15 +257,20 @@ impl<'a> Button<'a> {
             response = response.on_hover_cursor(CursorIcon::PointingHand);
         }
         let state = feedback(ui, &response);
+        let (edge, edge_hovered) = if self.on_card {
+            (palette.border_strong, palette.secondary)
+        } else {
+            (palette.border, palette.border_strong)
+        };
         let (fill, border, text) = match self.kind {
             ButtonKind::Outline | ButtonKind::Quiet => (
                 blend(Color32::TRANSPARENT, palette.surface, state.hover),
-                blend(palette.border, palette.border_strong, state.hover),
+                blend(edge, edge_hovered, state.hover),
                 if self.kind == ButtonKind::Quiet { palette.secondary } else { palette.foreground },
             ),
             ButtonKind::Raised => (
                 blend(palette.surface_raised, palette.highlight, state.hover * 0.6),
-                blend(palette.border, palette.border_strong, state.hover),
+                blend(edge, edge_hovered, state.hover),
                 palette.foreground,
             ),
             ButtonKind::Primary => {

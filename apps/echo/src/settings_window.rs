@@ -240,7 +240,7 @@ fn about(app: &mut EchoApp, ui: &mut Ui) {
     let t = app.t();
     let palette = colors(ui);
     let values = [env!("CARGO_PKG_VERSION"), "whisper.cpp, ffmpeg, Silero VAD, egui"];
-    card(ui, &[&t.version, &t.third_party_software, &t.log_file], |ui, index, place| {
+    card(ui, &[&t.version, &t.third_party_software, &t.log_file, &t.steps_title], |ui, index, place| {
         if let Some(text) = values.get(index) {
             return value(ui, place, text, palette.secondary);
         }
@@ -248,7 +248,12 @@ fn about(app: &mut EchoApp, ui: &mut Ui) {
             pos2(place.right() - 140.0, place.center().y - 14.0),
             pos2(place.right(), place.center().y + 14.0),
         );
-        if Button::new(&t.show_log, ButtonKind::Outline).small().show_in(ui, button).clicked()
+        if index == 3 {
+            // The first steps once more, for whoever has put them aside too early.
+            if Button::new(&t.steps_open, ButtonKind::Outline).small().show_in(ui, button).clicked() {
+                app.act(Action::ShowSetup);
+            }
+        } else if Button::new(&t.show_log, ButtonKind::Outline).small().show_in(ui, button).clicked()
             && let Some(file) = crate::logger::file()
         {
             app.act(Action::Reveal(file.to_owned()));

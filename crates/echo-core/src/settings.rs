@@ -23,6 +23,8 @@ pub struct Settings {
     pub call_folder: Option<String>,
     /// Shows the text of a call while it goes on.
     pub live_text: bool,
+    /// The first steps on a new computer have been seen and put aside.
+    pub setup_done: bool,
     pub ai: AiSettings,
 }
 
@@ -68,6 +70,7 @@ impl Default for Settings {
             microphone: None,
             call_folder: None,
             live_text: true,
+            setup_done: false,
             ai: AiSettings::default(),
         }
     }

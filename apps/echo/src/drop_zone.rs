@@ -94,7 +94,7 @@ fn downloading(app: &mut EchoApp, ui: &Ui, top: Pos2) {
 
 /// Why a download did not get to its end: a sentence for the user, and the last words of the program that did the
 /// work. curl says what happened with a number, and a few of them cover nearly everything that goes wrong at home.
-fn download_problem(problem: &str, size: &str, t: &i18n::Strings) -> (String, String) {
+pub fn download_problem(problem: &str, size: &str, t: &i18n::Strings) -> (String, String) {
     let code = problem.split("curl: (").nth(1).and_then(|rest| rest.split(')').next()?.parse::<u32>().ok());
     let is_damaged = problem.contains("damaged");
     let words = match code {
@@ -109,7 +109,7 @@ fn download_problem(problem: &str, size: &str, t: &i18n::Strings) -> (String, St
     (words, if is_damaged { String::new() } else { last.to_owned() })
 }
 
-fn gigabytes(bytes: u64) -> String {
+pub fn gigabytes(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / 1e9)
 }
 

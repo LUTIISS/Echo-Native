@@ -14,7 +14,7 @@ xattr -cr /Applications/Echo.app
 
 **Windows** (10 version 2004 or newer, 64-bit). Unpack `Echo-Windows.zip` and start `Echo.exe`. Windows warns about an unknown publisher: choose "More info", then "Run anyway".
 
-ffmpeg and Whisper are inside. Echo downloads the speech model (1.6 GB) once, or uses the one the Electron app already has.
+ffmpeg and Whisper are inside. The first start shows three steps, each of which can wait: the speech model (1.6 GB, downloaded once, unless the Electron app already has it), a look at whether the microphone and the sound of the computer can be recorded, and a language model for those who want one. Settings, About brings the steps back.
 
 ## Language models
 
@@ -78,7 +78,7 @@ The fast tests run the same way on a Mac and on Windows, and they keep to their 
 | --- | --- |
 | `apps/echo/tests/journeys.rs` | A whole call and a whole file, from the first click to the library, with every part in its place |
 | `apps/echo/tests/screens.rs` | Every screen in both themes and four languages, as pictures |
-| `apps/echo/tests/first_run.rs` | A new computer: the model is offered, downloaded, and a failed download says why |
+| `apps/echo/tests/first_run.rs` | A new computer: the three first steps, the download of the model and what a failed one says |
 | `apps/echo/tests/{files,call,list,reading,settings}.rs` | One area each, by clicking: what is taken and refused, questions before anything is lost, the small window, picking and moving, restarts |
 | `crates/echo-core/tests` | The library on disk, the queue, interrupted calls, any path |
 | `crates/echo-ai/tests` | Every service and every program of a subscription, against local stand-ins |
@@ -107,7 +107,7 @@ The fast tests run the same way on a Mac and on Windows, and they keep to their 
 ## Not there yet
 
 - Video of a call. Only its sound is recorded.
-- Backup and restore, the log viewer, onboarding and updates from the Electron app. A new computer gets a button for the model on the start screen and nothing else.
+- Backup and restore, the log viewer and updates from the Electron app.
 - All five filters by day in one row: the last one is reached by pushing the row sideways.
 - Texts of the interface for a screen reader: buttons, lists, questions and warnings are read aloud, most other painted text is not.
 - Linux: the app should build, but it records only the microphone.

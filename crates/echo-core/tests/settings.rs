@@ -48,6 +48,8 @@ fn everything_changed() -> Settings {
         microphone: Some("MacBook Pro Microphone".into()),
         call_folder: Some("5f0c2d1e-0000-4000-8000-000000000901".into()),
         live_text: false,
+        // Version 0.2.0 did not have the first steps, so whoever comes from it sees them once.
+        setup_done: false,
         ai: AiSettings {
             service: Some("Ollama".into()),
             models: BTreeMap::from([

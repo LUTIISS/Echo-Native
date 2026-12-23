@@ -152,6 +152,11 @@ strings! {
     opening_library, opening_hint, library_closed, show_log, log_file,
     download_model, download_hint, downloading_model, checking_model, model_needed, model_on_its_way,
     download_failed, download_no_connection, download_refused, download_no_room, download_damaged,
+    // The first steps on a new computer.
+    steps_title, steps_subtitle, steps_model, steps_model_hint, steps_model_ready, steps_download,
+    steps_sound, steps_sound_hint, steps_sound_check, steps_sound_checking, steps_sound_both, steps_sound_no_call,
+    steps_sound_no_microphone, steps_sound_nothing, steps_ai, steps_ai_hint, steps_ai_connected, steps_done,
+    steps_open,
     live_text_needs_model,
     speech_detection, show_in_finder, hide_sidebar, show_sidebar, open_library, light_mode, dark_mode, settings,
     expand, collapse, wider_video, narrower_video, back10, forward10, play, pause, position, volume, auto_detect, close, clear_search, user,

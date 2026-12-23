@@ -17,6 +17,7 @@ pub mod project_window;
 pub mod record;
 mod rows;
 pub mod settings_window;
+pub mod setup;
 pub mod sidebar;
 mod store;
 pub mod study;

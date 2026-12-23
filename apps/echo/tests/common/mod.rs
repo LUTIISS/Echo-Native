@@ -95,6 +95,21 @@ impl Screen {
             ui_language: Some("ru".into()),
             dark: Some(dark),
             library_dir: Some(library.path().to_owned()),
+            // Echo has been used here before. The first steps have tests of their own.
+            setup_done: true,
+            ..Settings::default()
+        };
+        Self::build(settings, None, tools, Some(library))
+    }
+
+    /// A computer on which Echo is opened for the very first time.
+    pub fn first_start(dark: bool, tools: Tools) -> Self {
+        let library = tempfile::tempdir().unwrap();
+        fill_library(library.path());
+        let settings = Settings {
+            ui_language: Some("ru".into()),
+            dark: Some(dark),
+            library_dir: Some(library.path().to_owned()),
             ..Settings::default()
         };
         Self::build(settings, None, tools, Some(library))

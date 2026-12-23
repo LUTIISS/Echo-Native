@@ -7,8 +7,11 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use common::Screen;
-use echo::app::View;
+use common::{Screen, connected};
+use echo::app::{Action, Call, View};
+use echo::settings_window::Section;
+use echo::setup::{Sound, SoundCheck};
+use echo_capture::{Config, Denied, Recorder};
 use echo_core::download::Model;
 use echo_core::tools::Tools;
 
@@ -162,4 +165,180 @@ fn a_download_can_be_stopped_and_files_wait_until_it_is_done() {
     assert!(screen.app().download.is_none() && screen.has(OFFER));
     assert!(begun.elapsed() < std::time::Duration::from_secs(5), "stopping must not hold up the window");
     assert!(screen.app().download_problem.is_none(), "a stop that was asked for is no failure");
+}
+
+// The first steps
+
+const DROP: &str = "Перетащите файлы или нажмите для выбора";
+
+fn listened(screen: &mut Screen) -> Option<Sound> {
+    match &screen.app().sound_check {
+        SoundCheck::Done(sound) => Some(sound.clone()),
+        _ => None,
+    }
+}
+
+/// Whether nothing of a look at the sound is left in the temporary folder of this computer. Only what has appeared
+/// since `begun` counts: an earlier run that was ended by force may have left something of its own. Another test may
+/// be listening at this very moment, so the folder gets a few seconds to become empty.
+fn nothing_is_left(begun: std::time::SystemTime) -> bool {
+    let leftovers = || {
+        let files = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten();
+        let checks = files.filter(|file| file.file_name().to_string_lossy().starts_with("echo-check-"));
+        checks.filter(|file| file.metadata().and_then(|file| file.modified()).is_ok_and(|made| made >= begun)).count()
+    };
+    let start = std::time::Instant::now();
+    while leftovers() > 0 && start.elapsed() < std::time::Duration::from_secs(15) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    leftovers() == 0
+}
+
+#[test]
+fn a_new_computer_is_led_through_three_steps() {
+    let begun = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let dir = tempfile::tempdir().unwrap();
+        let (address, _) = server(Answer::TheModel);
+        let mut screen = Screen::first_start(dark, Tools { model: None, ..common::installed() });
+        screen.app().model_source = (large(address.clone()), dir.path().join("Модели"));
+        screen.app().recorder = Recorder::start_made_up;
+        screen.app().sound_check_time = std::time::Duration::from_millis(2200);
+        screen.settle();
+        assert!(screen.shows("Начало работы") && !screen.has(DROP), "the steps take the place of the start screen");
+        assert!(screen.shows("Модель распознавания. Превращает звук в текст прямо на этом компьютере. 1.6 ГБ"));
+        assert!(screen.shows("Запись звука. Echo запишет три секунды и сразу удалит их."));
+        assert!(screen.shows("Нейросеть. Подсказывает во время созвона"));
+        screen.save(&format!("setup-{theme}"));
+
+        // The model, from the same button that the start screen has later.
+        screen.app().model_source.0 = small(address);
+        screen.settle();
+        screen.click("Скачать");
+        screen.wait("the model", |app| app.download.is_none());
+        assert!(screen.shows("Модель распознавания. Готова") && !screen.has("Скачать"));
+
+        // Three seconds of sound. The system asks for its permissions now, and not when a call begins.
+        screen.click("Проверить");
+        assert!(screen.shows("Запись звука. Слушаю…") && !screen.has("Проверить"), "one look at a time");
+        screen.save(&format!("setup-listening-{theme}"));
+        screen.wait("the look at the sound", |app| !app.sound_check.is_listening());
+        assert_eq!(listened(&mut screen), Some(Sound::Heard { call: true, microphone: true }));
+        assert!(screen.shows("Запись звука. Микрофон и звук компьютера слышно."));
+        assert!(nothing_is_left(begun), "what was recorded for it is gone");
+
+        // A language model, for those who want one.
+        screen.click("Подключить");
+        assert_eq!(screen.app().settings_section, Some(Section::Ai));
+        connected(&mut screen);
+        screen.act(Action::OpenSettings(None));
+        assert!(screen.shows("Нейросеть. Подключено: Claude"));
+        screen.save(&format!("setup-done-{theme}"));
+
+        screen.click("Начать работу");
+        assert!(screen.app().settings.setup_done && screen.has(DROP), "and the start screen is back");
+        assert!(!screen.shows("Начало работы"));
+    }
+}
+
+/// Nobody has to take a step. What is left out is offered again where it is needed.
+#[test]
+fn the_first_steps_can_be_put_aside_and_brought_back() {
+    let home = tempfile::tempdir().unwrap();
+    let russian = echo_core::settings::Settings { ui_language: Some("ru".into()), ..Default::default() };
+    russian.save(&home.path().join("settings.json")).unwrap();
+    let mut screen = Screen::start(home.path());
+    screen.app().tools.model = None;
+    screen.settle();
+    assert!(screen.shows("Начало работы"));
+    screen.click("Начать работу");
+    assert!(screen.has(OFFER), "the model is still offered on the start screen");
+    drop(screen);
+
+    // The next start does not begin with them again.
+    let mut screen = Screen::start(home.path());
+    assert!(screen.app().settings.setup_done && !screen.shows("Начало работы") && screen.has(DROP));
+    // They are in the settings for whoever wants them back.
+    screen.act(Action::OpenSettings(Some(Section::About)));
+    screen.save("settings-about-dark");
+    screen.click("Открыть");
+    assert!(screen.shows("Начало работы") && screen.app().settings_section.is_none());
+    assert!(!echo_core::settings::Settings::load(&home.path().join("settings.json")).setup_done);
+}
+
+#[test]
+fn a_look_at_the_sound_that_finds_something_wrong_says_what_to_do() {
+    let begun = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
+    let mut screen = Screen::first_start(true, common::installed());
+    let check = |screen: &mut Screen, open: fn(Config) -> anyhow::Result<Recorder>, time: u64| {
+        screen.app().recorder = open;
+        screen.app().sound_check_time = std::time::Duration::from_millis(time);
+        screen.click("Проверить");
+        screen.wait("the look at the sound", |app| !app.sound_check.is_listening());
+    };
+
+    // The made-up call begins at once, and the made-up microphone more than a second later.
+    check(&mut screen, Recorder::start_made_up, 700);
+    assert_eq!(listened(&mut screen), Some(Sound::Heard { call: true, microphone: false }));
+    assert!(screen.shows("Звук компьютера слышно, микрофон нет. Скажите что-нибудь во время проверки."));
+    assert!(screen.has("Открыть настройки системы") && screen.has("Проверить"), "and another look is possible");
+    screen.save("setup-sound-dark");
+
+    check(&mut screen, |_| Err(Denied.into()), 10);
+    assert!(screen.shows("Echo нельзя пользоваться микрофоном") && screen.has("Открыть настройки системы"));
+
+    check(&mut screen, |_| Err(anyhow::anyhow!("cannot record the microphone: no input device")), 10);
+    assert!(screen.shows("Запись звука. Запись не началась."));
+    assert!(screen.shows("cannot record the microphone: no input device"), "the reason for whoever is asked");
+    assert!(!screen.has("Открыть настройки системы"), "a permission is not what is missing");
+    assert!(nothing_is_left(begun));
+
+    // While a call is being recorded the devices are busy, and the call itself shows whether they work.
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    screen.app().call = Some(Call::Starting(receiver));
+    screen.app().sound_check = SoundCheck::NotYet;
+    screen.settle();
+    screen.click("Проверить");
+    assert!(matches!(screen.app().sound_check, SoundCheck::NotYet));
+}
+
+/// A download that fails during the first steps is told there, where the user is looking.
+#[test]
+fn the_first_steps_show_a_download_on_its_way_and_one_that_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (address, answer) = server(Answer::Silence);
+    let mut screen = Screen::first_start(true, Tools { model: None, ..common::installed() });
+    screen.app().model_source = (large(address), dir.path().join("Модели"));
+    screen.settle();
+    screen.click("Скачать");
+    assert!(screen.shows("Скачиваю модель: 0.0 из 1.6 ГБ") && !screen.has("Скачать"));
+    screen.save("setup-downloading-dark");
+    screen.click("Отмена");
+    assert!(screen.app().download.is_none() && screen.has("Скачать"));
+
+    *answer.lock().unwrap() = Answer::NotFound;
+    screen.click("Скачать");
+    screen.wait("the end of the try", |app| app.download.is_none());
+    assert!(screen.shows("Модель распознавания. Сервер с моделью ответил ошибкой. Попробуйте позже."));
+    assert!(screen.shows("curl: (22)") && screen.has("Скачать"));
+    screen.save("setup-download-failed-dark");
+
+    // A computer on which a part of Echo is missing altogether: no download would help.
+    screen.app().tools.ffmpeg = None;
+    screen.settle();
+    assert!(screen.shows("Для транскрипции не хватает: ffmpeg, модель Whisper") && !screen.has("Скачать"));
+}
+
+#[test]
+fn the_first_steps_are_there_in_every_language() {
+    for (language, code, _) in echo::i18n::Language::ALL {
+        let mut screen = Screen::first_start(false, Tools { model: None, ..common::installed() });
+        screen.app().language = language;
+        screen.settle();
+        screen.save(&format!("lang-{code}-steps"));
+        let t = language.strings();
+        for button in [&t.steps_download, &t.steps_sound_check, &t.connect_ai, &t.steps_done] {
+            assert!(screen.has(button), "{code}: {button}");
+        }
+    }
 }
