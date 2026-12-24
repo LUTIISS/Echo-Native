@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# The window of somebody else, for `floating`. In the build already, through the window of the app.
+raw-window-handle = "0.6"
 
 # All of these but one are in the build already, through the window or the recorder. Only the parts that are named
 # are built.
@@ -20,14 +22,17 @@ libc = "0.2"
 # The port that those counts are asked through. `libc` sends its users here for it.
 mach2 = "0.6"
 objc2 = "0.6"
-# The displays with the room that the Dock and the menu bar leave, the pointer, and the pasteboard with everything
-# that lies on it.
+# The displays with the room that the Dock and the menu bar leave, the pointer, the pasteboard with everything
+# that lies on it, and the window that is made to float: it is found through its view.
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "NSEvent",
     "NSPasteboard",
     "NSPasteboardItem",
+    "NSResponder",
     "NSScreen",
+    "NSView",
+    "NSWindow",
     "objc2-core-foundation",
 ] }
 # Whether Echo is trusted to control the computer, and the question of the system about it. The one crate that is

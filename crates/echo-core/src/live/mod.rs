@@ -8,8 +8,8 @@ mod ear;
 mod helper;
 mod scribe;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,8 @@ pub enum Event {
     Gone(String),
     /// The text is this many seconds late. Zero when it has caught up.
     Behind(u32),
+    /// Everything that was heard before [`Input::finish_phrase`] was called with this number has been written down.
+    Finished(u64),
     Failed(String),
 }
 
@@ -79,6 +81,8 @@ impl Text {
             }
             Event::Gone(id) => self.phrases.retain(|phrase| phrase.id != id),
             Event::Behind(seconds) => self.behind = seconds,
+            // Only whoever has asked waits for it.
+            Event::Finished(_) => {}
             Event::Failed(message) => self.problem = Some(message),
         }
     }
@@ -101,11 +105,44 @@ pub(crate) trait Recognizer: Send {
     }
 }
 
+/// What reaches the ears, in the order in which it was sent.
+pub(crate) enum Heard {
+    Sound(Sound),
+    /// Nothing more comes for now. The number comes back with [`Event::Finished`].
+    End(u64),
+}
+
+/// Where the recorder sends what it hears. Any thread may hold one.
+#[derive(Clone)]
+pub struct Input(Sender<Heard>);
+
+impl Input {
+    /// Fails when nobody listens any more. The recording goes on without its text then.
+    pub fn send(&self, sound: Sound) -> Result<(), SendError<Sound>> {
+        self.0.send(Heard::Sound(sound)).map_err(|SendError(heard)| match heard {
+            Heard::Sound(sound) => SendError(sound),
+            Heard::End(_) => unreachable!("a sound was sent"),
+        })
+    }
+
+    /// Ends the phrase that is being said at once, without waiting for a pause, and keeps the models in memory for
+    /// what comes next. [`Event::Finished`] comes with the same number when everything that was sent before is
+    /// written down, the last words included. Dictation ends this way: its user has said that it is over.
+    ///
+    /// What is sent afterwards has to begin later on the clock of [`Sound::start`] than what was sent before.
+    pub fn finish_phrase(&self, mark: u64) {
+        // Without ears there is nobody to finish anything, and `Event::Failed` has said so.
+        let _ = self.0.send(Heard::End(mark));
+    }
+}
+
 /// Running recognition. Dropping it ends it.
 pub struct Live {
-    sound: Sender<Sound>,
+    sound: Input,
     events: Receiver<Event>,
     watched: Arc<AtomicBool>,
+    /// How many windows of speech the ears have found.
+    spoken: Arc<AtomicU64>,
     names: Names,
     #[expect(dead_code, reason = "its end is the signal")]
     wanted: Wanted,
@@ -173,6 +210,7 @@ impl Live {
         let (jobs, inbox) = mpsc::channel();
         let (outbox, events) = mpsc::channel();
         let watched = Arc::new(AtomicBool::new(true));
+        let spoken = Arc::new(AtomicU64::new(0));
         let names = Names::default();
         let is_over = Arc::new(AtomicBool::new(false));
         let wanted = Wanted(is_over.clone());
@@ -183,9 +221,9 @@ impl Live {
         std::thread::Builder::new()
             .name("listening".into())
             .spawn({
-                let (send, watched) = (send.clone(), watched.clone());
+                let (send, watched, spoken) = (send.clone(), watched.clone(), spoken.clone());
                 move || {
-                    let result = speech().and_then(|speech| Ears::new(speech, jobs, watched).listen(&heard));
+                    let result = speech().and_then(|speech| Ears::new(speech, jobs, watched, spoken).listen(&heard));
                     if let Err(error) = result {
                         log::error!("listening for speech failed: {error:#}");
                         send(Event::Failed(format!("{error:#}")));
@@ -209,11 +247,11 @@ impl Live {
                 }
             })
             .expect("the system allows one more thread");
-        Self { sound, events, watched, names, wanted }
+        Self { sound: Input(sound), events, watched, spoken, names, wanted }
     }
 
     /// Where the recorder sends what it hears.
-    pub fn input(&self) -> Sender<Sound> {
+    pub fn input(&self) -> Input {
         self.sound.clone()
     }
 
@@ -239,6 +277,13 @@ impl Live {
                 Err(RecvTimeoutError::Timeout) => return log::warn!("the live text was not finished in {patience:?}"),
             }
         }
+    }
+
+    /// How much speech has been found so far, written down or not. It is known as soon as it is heard, however
+    /// long the text takes, so whoever asks twice knows whether anybody is talking: a dictation in which nobody
+    /// does ends by itself.
+    pub fn spoken(&self) -> Duration {
+        Duration::from_secs_f64(self.spoken.load(Ordering::Relaxed) as f64 * ear::SECONDS)
     }
 
     /// Drafts of unfinished phrases cost power, and nobody needs them while the text is not on the screen.

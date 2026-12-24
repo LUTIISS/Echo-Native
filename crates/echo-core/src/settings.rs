@@ -33,7 +33,35 @@ pub struct Settings {
     pub hide_window: bool,
     /// The keys that work while another program is in front: a hint, the recording, the microphone, the bar.
     pub global_keys: bool,
+    /// Dictation into any program.
+    pub dictation: DictationSettings,
     pub ai: AiSettings,
+}
+
+/// Dictation: what is said goes where the cursor is, in any program.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DictationSettings {
+    /// Off until somebody switches it on: before that no key is listened to and no microphone is opened.
+    pub enabled: bool,
+    /// What begins and ends a dictation. `None` is what suits this system best.
+    pub gesture: Option<DictationGesture>,
+    /// Through the clipboard also where keys would do.
+    pub paste: bool,
+    /// A thin strip above the Dock while Echo waits for the gesture.
+    pub strip: bool,
+}
+
+/// What is done to a key to begin and end a dictation. Which of them a system offers is the business of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DictationGesture {
+    OptionTwice,
+    ControlTwice,
+    HoldRightOption,
+    HoldRightCommand,
+    HoldGlobe,
+    HoldRightControl,
 }
 
 /// The place of the navigation in the window.
@@ -119,6 +147,7 @@ impl Default for Settings {
             bar: BarSettings::default(),
             hide_window: false,
             global_keys: true,
+            dictation: DictationSettings::default(),
             ai: AiSettings::default(),
         }
     }
@@ -145,6 +174,9 @@ impl Settings {
         }
         if let Some(serde_json::Value::Object(bar)) = written.remove("bar") {
             written.insert("bar".into(), readable::<BarSettings>(bar).into());
+        }
+        if let Some(serde_json::Value::Object(dictation)) = written.remove("dictation") {
+            written.insert("dictation".into(), readable::<DictationSettings>(dictation).into());
         }
         serde_json::from_value(readable::<Self>(written).into()).unwrap_or_default()
     }

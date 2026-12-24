@@ -1,4 +1,5 @@
-//! Stand-ins for the programs Echo starts: ffmpeg, whisper-cli, whisper-live, Claude Code, Codex and Antigravity.
+//! Stand-ins for the programs Echo starts: ffmpeg, whisper-cli, whisper-live, Claude Code, Codex, Antigravity, and
+//! Echo itself as the bubble of a dictation.
 //!
 //! Tests must not need a model, an account or a network, and they have to run on Windows as well as on a Mac. A shell
 //! script cannot do that, so there is one small program here, compiled for the system the tests run on. Copied into a
@@ -43,7 +44,7 @@ pub fn place(dir: &Path, name: &str) -> PathBuf {
 }
 
 /// The programs that have a stand-in.
-pub const NAMES: [&str; 6] = ["ffmpeg", "whisper-cli", "whisper-live", "claude", "codex", "agy"];
+pub const NAMES: [&str; 7] = ["ffmpeg", "whisper-cli", "whisper-live", "claude", "codex", "agy", "echo"];
 
 #[cfg(test)]
 mod tests {

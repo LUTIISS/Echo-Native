@@ -29,6 +29,7 @@ use crate::ai::{self, Ai, Purpose};
 use crate::bar::{self, Bar, Hiding, Units};
 use crate::chat::{self, Chat};
 use crate::chooser::Chooser;
+use crate::dictation::{self, Dictation};
 use crate::export::{self, Format};
 use crate::hotkey::{Key, Keys};
 use crate::i18n::{Language, Strings, fill};
@@ -62,10 +63,12 @@ pub enum Mode {
     Overview,
     /// A conversation with a model about a project, a folder or all recordings, without a call.
     Chat,
+    /// Dictation into any program: where it is switched on, tried and looked back at.
+    Dictation,
 }
 
 impl Mode {
-    pub const ALL: [Self; 5] = [Self::Records, Self::Live, Self::Media, Self::Overview, Self::Chat];
+    pub const ALL: [Self; 6] = [Self::Records, Self::Live, Self::Media, Self::Overview, Self::Chat, Self::Dictation];
 
     pub fn name(self, t: &Strings) -> &str {
         match self {
@@ -74,6 +77,7 @@ impl Mode {
             Self::Media => &t.mode_media,
             Self::Overview => &t.mode_overview,
             Self::Chat => &t.mode_chat,
+            Self::Dictation => &t.mode_dictation,
         }
     }
 
@@ -85,6 +89,7 @@ impl Mode {
             Self::Media => egui::Key::Num3,
             Self::Overview => egui::Key::Num4,
             Self::Chat => egui::Key::Num5,
+            Self::Dictation => egui::Key::Num6,
         }
     }
 }
@@ -106,6 +111,8 @@ pub enum View {
     Overview,
     /// "Чат": the conversation about the chosen folder, or about all recordings.
     Chat,
+    /// "Диктовка": its switch, its state, a field to try it in and what was dictated.
+    Dictation,
 }
 
 /// Something that is being transcribed, or waits for it, or has failed.
@@ -286,6 +293,8 @@ pub enum Action {
     OpenPrivacySettings,
     OpenSettings(Option<Section>),
     SaveSettings,
+    /// Something about dictation: its switch, its history, the key that begins and ends it.
+    Dictation(dictation::screen::Change),
     SetDark(bool),
     ChooseLibrary,
     /// Tries again to open the library, for example after the user has allowed it.
@@ -360,6 +369,11 @@ pub struct EchoApp {
     is_hidden: bool,
     /// The keys that work while another program is in front.
     pub keys: Keys,
+    /// Dictation into any program. In a window that is made for a test it touches nothing of the system: the one
+    /// that is started for a user gets the real keys, microphone and clipboard in `main.rs`.
+    pub dictation: Dictation,
+    /// What the mode "Диктовка" remembers between two pictures.
+    pub dictation_screen: dictation::screen::Screen,
     /// The microphone that every program gets: whether it is switched on, and which one it is.
     pub microphone: SystemWide,
     /// The recorder is opening another device in the middle of the call: what for, and where it will say whether
@@ -457,6 +471,8 @@ impl EchoApp {
             displays: Box::new(echo_keys::screen::desktop),
             is_hidden: false,
             keys: Keys::default(),
+            dictation: Dictation::made_up(&dictation::screen::folder(settings_path.as_deref()), waker(ctx)),
+            dictation_screen: dictation::screen::Screen::default(),
             // Nobody is asked until a window is given sound settings: the one that is started for a user gets
             // those of the computer, a test makes some up.
             microphone: SystemWide::new(Arc::new(microphone::Unconnected), notes_folder(settings_path.as_deref())),
@@ -532,6 +548,7 @@ impl EchoApp {
             Mode::Media => self.watched.clone().map_or(View::Media, View::Session),
             Mode::Overview => View::Overview,
             Mode::Chat => View::Chat,
+            Mode::Dictation => View::Dictation,
         }
     }
 
@@ -600,6 +617,7 @@ impl EchoApp {
         self.follow_bar(ctx);
         self.follow_microphone(ctx);
         self.follow_keys(ctx);
+        dictation::screen::follow(self, ctx);
         self.follow_models(ctx);
         self.follow_chat(ctx);
         self.guard_close(ctx);
@@ -661,6 +679,7 @@ impl EchoApp {
             View::Session(id) if self.session(&id).is_some() => media::one(self, ui, &id),
             View::Overview => overview::show(self, ui),
             View::Chat => chat::show(self, ui),
+            View::Dictation => dictation::screen::show(self, ui),
             // What was shown is gone, for example deleted. Its mode stays open.
             View::Entry(_) => self.act(Action::Show(View::Records)),
             View::Session(_) => self.act(Action::Show(View::Media)),
@@ -684,6 +703,7 @@ impl EchoApp {
                 self.act(Action::Switch(mode));
             }
         }
+        dictation::screen::escape(self, ui);
     }
 
     fn accept_dropped_files(&mut self, ui: &Ui) {
@@ -1094,6 +1114,7 @@ impl EchoApp {
                 self.save_settings();
                 self.follow_settings(ctx);
             }
+            Action::Dictation(change) => dictation::screen::apply(self, change, ctx),
             Action::SetDark(dark) => {
                 self.settings.dark = Some(dark);
                 ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
@@ -1148,6 +1169,7 @@ impl EchoApp {
             View::Session(id) => (app.mode, app.watched) = (Mode::Media, Some(id)),
             View::Overview => app.mode = Mode::Overview,
             View::Chat => app.mode = Mode::Chat,
+            View::Dictation => app.mode = Mode::Dictation,
         });
     }
 
@@ -1857,6 +1879,8 @@ impl EchoApp {
                 Key::Record => self.act(Action::RecordFromElsewhere),
                 Key::Microphone if in_call => self.act(Action::ToggleMicrophone),
                 Key::Bar if in_call => self.act(Action::ToggleBar),
+                // A dictation begins, or the one that listens ends. During a call it says why it does not.
+                Key::Dictation => self.act(Action::Dictation(dictation::screen::Change::Toggle)),
                 // Outside a call there is nobody to ask, no microphone to keep silent and no bar.
                 Key::Hint | Key::Microphone | Key::Bar => {}
             }
@@ -2258,6 +2282,8 @@ impl eframe::App for EchoApp {
         if let Some(bar) = self.bar.take() {
             self.remember_bar(&bar);
         }
+        // The microphone of a dictation closes, and its bubble ends with the window.
+        self.dictation.quit();
         // curl is stopped. What has arrived stays, and the next download goes on from there.
         self.download = None;
         for session in &self.sessions {

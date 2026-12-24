@@ -975,7 +975,8 @@ fn the_keys_of_the_settings_are_named_in_every_language_without_a_word_cut_short
         let seen = screen.picture();
         let ink = |[red, green, blue]: [u8; 3]| red > 0x60 && green > 0x60 && blue > 0x60;
         let mut above = switch.bottom();
-        for (key, does) in Key::ALL.into_iter().zip([&t.key_hint, &t.key_record, &t.key_microphone, &t.key_bar]) {
+        let does = [&t.key_hint, &t.key_record, &t.key_microphone, &t.key_bar, &t.key_dictation];
+        for (key, does) in Key::ALL.into_iter().zip(does) {
             let row = place(&screen, &format!("{does}{}{}", if code == "fr" { " : " } else { ": " }, key.name()));
             assert!(settings.contains_rect(row) && row.top() >= above && row.height() == 44.0, "{code}: {row:?}");
             above = row.bottom();

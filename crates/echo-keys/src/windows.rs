@@ -1,6 +1,6 @@
 //! What Windows is asked: the keys through Raw Input, typing through `SendInput`, the clipboard through the
-//! `arboard` crate, the displays through the monitors of GDI, and the memory through `GlobalMemoryStatusEx`. Windows
-//! has no permissions for any of it.
+//! `arboard` crate, the displays through the monitors of GDI, a window that floats through its extended styles, and
+//! the memory through `GlobalMemoryStatusEx`. Windows has no permissions for any of it.
 //!
 //! Everything that decides something is in the files next to this one, and is told there what the system has said.
 //! Nobody has run this file on a real Windows yet: see "Not there yet" in the README.
@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use arboard::SetExtWindows as _;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WAIT_FAILED, WPARAM};
+use raw_window_handle::RawWindowHandle;
+use windows::Win32::Foundation::{
+    ERROR_SUCCESS, GetLastError, HWND, LPARAM, POINT, RECT, SetLastError, WAIT_FAILED, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::System::DataExchange::{CountClipboardFormats, GetClipboardSequenceNumber};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -30,12 +33,14 @@ use windows::Win32::UI::Input::{
     RIM_TYPEKEYBOARD, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetCursorPos, HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE,
-    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_INPUT, WM_QUIT,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GetCursorPos, GetWindowLongW, HWND_MESSAGE, MSG,
+    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT,
+    SetWindowLongW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
+use crate::floating::{self, style};
 use crate::insert::{self, Clipboard, Kept, LineBreak, Lost, Pace, Stroke};
 use crate::memory::{self, Memory};
 use crate::permission::{Permission, State};
@@ -334,6 +339,11 @@ pub(crate) fn paste(text: &str, pace: &Pace) -> Result<Clipboard> {
     Ok(give_back(&mut board, earlier))
 }
 
+pub(crate) fn copy(text: &str) -> Result<()> {
+    let mut board = arboard::Clipboard::new().context("Windows does not open the clipboard")?;
+    board.set_text(text).context("Windows does not take the text on the clipboard")
+}
+
 /// The number that Windows raises with every change of the clipboard.
 fn count() -> u32 {
     // SAFETY: the function takes nothing and returns a number.
@@ -441,6 +451,41 @@ impl Drop for RealPixels {
             unsafe { SetThreadDpiAwarenessContext(self.0) };
         }
     }
+}
+
+// A window that floats
+
+// What `floating.rs` decides with are the numbers of the headers.
+const _: () = assert!(
+    style::TOOL_WINDOW == WS_EX_TOOLWINDOW.0
+        && style::APP_WINDOW == WS_EX_APPWINDOW.0
+        && style::NO_ACTIVATE == WS_EX_NOACTIVATE.0
+);
+
+pub(crate) fn float(window: RawWindowHandle) -> Result<()> {
+    let RawWindowHandle::Win32(handle) = window else { bail!("this is no window of Windows") };
+    let window = HWND(handle.hwnd.get() as *mut std::ffi::c_void);
+    // SAFETY: the handle is lent by whoever owns the window, for as long as this call lasts. Reading a style
+    // changes nothing, and a handle that names no window any more is answered with zero and an error. The error
+    // of the thread is cleared first, because zero is also a style that a window can have.
+    let (now, problem) = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        (GetWindowLongW(window, GWL_EXSTYLE) as u32, GetLastError())
+    };
+    if now == 0 && problem != ERROR_SUCCESS {
+        bail!("Windows does not tell the styles of the window: {problem:?}");
+    }
+    let Some(wanted) = floating::styled(now) else { return Ok(()) };
+    // SAFETY: as above. The window gets the extended styles that it has with three bits changed, which is what
+    // `SetWindowLongW` is for. This is the thread of the window, so none of its messages is handled meanwhile.
+    let (before, problem) = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        (SetWindowLongW(window, GWL_EXSTYLE, wanted as i32), GetLastError())
+    };
+    if before == 0 && problem != ERROR_SUCCESS {
+        bail!("Windows does not take the styles of a floating window: {problem:?}");
+    }
+    Ok(())
 }
 
 // The permissions

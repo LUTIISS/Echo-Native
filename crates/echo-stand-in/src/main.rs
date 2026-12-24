@@ -6,6 +6,7 @@ use std::path::PathBuf;
 mod agy;
 mod claude;
 mod codex;
+mod echo;
 mod ffmpeg;
 mod whisper_cli;
 mod whisper_live;
@@ -19,6 +20,7 @@ fn main() {
         "agy" => agy::run(&arguments),
         "claude" => claude::run(&arguments),
         "codex" => codex::run(&arguments),
+        "echo" => echo::run(&arguments),
         "ffmpeg" => ffmpeg::run(&arguments),
         "whisper-cli" => whisper_cli::run(&arguments),
         "whisper-live" => whisper_live::run(&arguments),

@@ -1005,7 +1005,9 @@ fn in_the_smallest_window_nothing_lies_on_anything_else_in_any_language() {
 fn the_names_of_the_modes_fit_in_both_places_in_every_language() {
     for (language, code, _) in Language::ALL {
         let t = language.strings();
-        let modes = [t.mode_records.as_str(), &t.mode_live, &t.mode_media];
+        let modes =
+            [t.mode_records.as_str(), &t.mode_live, &t.mode_media, &t.mode_overview, &t.mode_chat, &t.mode_dictation];
+        assert_eq!(modes.len(), Mode::ALL.len());
         // In the bar a tab is as wide as its word, so the row grows with the words. It has to end before the chooser.
         let mut screen = Screen::top(true);
         screen.app().language = language;
@@ -1023,7 +1025,10 @@ fn the_names_of_the_modes_fit_in_both_places_in_every_language() {
                 assert_eq!(written, 0, "{code}: {mode} runs into the edge of its tab");
             }
         }
-        assert!(tabs[2].right() + 16.0 <= place(&screen, &t.choose_project).left() + 0.5, "{code}");
+        let chooser = place(&screen, &t.choose_project);
+        assert!(tabs[5].right() + 16.0 <= chooser.left() + 0.5, "{code}");
+        let room = chooser.right() - tabs[5].right() - 16.0;
+        assert!(room >= 180.0, "{code}: {room} points are left for the name of a project");
         // The time of the call stands in the tab of the call, and the tab is wider by that much.
         assert!(tabs[1].width() > tabs[0].width().max(tabs[2].width()), "{code}: {tabs:?}");
     }

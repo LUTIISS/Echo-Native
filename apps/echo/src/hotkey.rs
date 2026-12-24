@@ -15,21 +15,26 @@ pub enum Key {
     Microphone,
     /// Takes the control bar off the screen and puts it back, during a call.
     Bar,
+    /// Begins a dictation, or ends the one that listens. The gesture on a modifier key needs a permission of the
+    /// system, and this needs none.
+    Dictation,
 }
 
 /// Held together with the letter of a key, in the words of this system.
 const HELD: &str = if cfg!(target_os = "macos") { "Ctrl+Option" } else { "Ctrl+Alt" };
 
 impl Key {
-    pub const ALL: [Self; 4] = [Self::Hint, Self::Record, Self::Microphone, Self::Bar];
+    pub const ALL: [Self; 5] = [Self::Hint, Self::Record, Self::Microphone, Self::Bar, Self::Dictation];
 
-    /// Not E and not M: on Windows Ctrl+Alt is AltGr, which makes the euro sign and the mu of those two.
+    /// Not E and not M: on Windows Ctrl+Alt is AltGr, which makes the euro sign and the mu of those two. And not S,
+    /// which it turns into a letter of its own on a Polish keyboard.
     pub fn letter(self) -> char {
         match self {
             Self::Hint => 'H',
             Self::Record => 'R',
             Self::Microphone => 'D',
             Self::Bar => 'B',
+            Self::Dictation => 'T',
         }
     }
 
@@ -135,6 +140,7 @@ mod system {
             Key::Record => Code::KeyR,
             Key::Microphone => Code::KeyD,
             Key::Bar => Code::KeyB,
+            Key::Dictation => Code::KeyT,
         };
         HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), code)
     }
@@ -219,8 +225,13 @@ mod tests {
     #[test]
     fn every_key_has_a_letter_of_its_own_and_none_that_altgr_turns_into_a_sign() {
         let letters: Vec<char> = Key::ALL.iter().map(|key| key.letter()).collect();
-        assert_eq!(letters, ['H', 'R', 'D', 'B']);
+        assert_eq!(letters, ['H', 'R', 'D', 'B', 'T']);
         assert!(!letters.contains(&'E') && !letters.contains(&'M'), "the euro sign and the mu");
+        assert!(!letters.contains(&'S'), "a letter of its own on some keyboards");
+        let mut different = letters.clone();
+        different.sort_unstable();
+        different.dedup();
+        assert_eq!(different.len(), Key::ALL.len(), "no two keys share a letter");
         let held = if cfg!(target_os = "macos") { "Ctrl+Option" } else { "Ctrl+Alt" };
         assert_eq!(Key::Record.name(), format!("{held}+R"));
     }

@@ -3,6 +3,7 @@
 //! Nothing here knows about egui, so the same core can later sit under a SwiftUI app or a command line tool.
 
 pub mod chat;
+pub mod dictation;
 pub mod documents;
 pub mod download;
 pub mod export;

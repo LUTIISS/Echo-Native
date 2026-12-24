@@ -73,6 +73,7 @@ fn mode_sign(ui: &Ui, center: Pos2, mode: Mode, size: f32, color: egui::Color32,
         Mode::Media => icon(ui.painter(), center, icons::MONITOR_PLAY, size, IconStyle::Bold, color),
         Mode::Overview => icon(ui.painter(), center, icons::CHART_BAR, size, IconStyle::Bold, color),
         Mode::Chat => icon(ui.painter(), center, icons::CHATS_CIRCLE, size, IconStyle::Bold, color),
+        Mode::Dictation => icon(ui.painter(), center, icons::MICROPHONE, size, IconStyle::Bold, color),
         Mode::Live => {
             let unit = size / 20.0;
             ui.painter().circle_stroke(center, 7.4 * unit, Stroke::new(1.7 * unit, color));

@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use echo_core::settings::{AiSettings, BarSettings, Models, Navigation, Settings, default_library_dir};
+use echo_core::settings::{
+    AiSettings, BarSettings, DictationGesture, DictationSettings, Models, Navigation, Settings, default_library_dir,
+};
 
 /// The file of a user who has changed everything, as version 0.2.0 writes it.
 const WRITTEN_BY_0_2_0: &str = r#"{
@@ -61,6 +63,8 @@ fn everything_changed() -> Settings {
         hide_window: false,
         // Nor keys for the whole computer: they work, as on a new computer.
         global_keys: true,
+        // Nor dictation: it is off until somebody switches it on, as on a new computer.
+        dictation: DictationSettings::default(),
         ai: AiSettings {
             service: Some("Ollama".into()),
             models: BTreeMap::from([
@@ -358,4 +362,32 @@ fn what_the_user_says_about_hiding_the_bar_is_kept_and_what_an_older_version_wro
         assert!(!on_disk.contains("\"hide\""), "{on_disk}");
         assert_eq!(Settings::load(&file).bar, bar, "{written}");
     }
+}
+
+/// Dictation listens to keys, so nothing about it is on before somebody has said so. And a file that says something
+/// this version cannot read costs that one choice and no other.
+#[test]
+fn dictation_is_off_until_somebody_switches_it_on_and_its_choices_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    assert!(!WRITTEN_BY_0_2_0.contains("dictation"), "the old file does not know it");
+    fs::write(&file, WRITTEN_BY_0_2_0).unwrap();
+    let mut settings = Settings::load(&file);
+    assert_eq!(settings.dictation, DictationSettings { enabled: false, gesture: None, paste: false, strip: false });
+    assert_eq!(Settings::default().dictation, settings.dictation);
+
+    settings.dictation =
+        DictationSettings { enabled: true, gesture: Some(DictationGesture::HoldRightOption), paste: true, strip: true };
+    settings.save(&file).unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let on_disk = serde_json::json!({"enabled": true, "gesture": "holdRightOption", "paste": true, "strip": true});
+    assert_eq!(written["dictation"], on_disk);
+    assert_eq!(Settings::load(&file), settings);
+
+    // A gesture of a later version: the switch and the rest are kept, and so is everything around them.
+    let later = fs::read_to_string(&file).unwrap().replace("holdRightOption", "tapTheNose");
+    fs::write(&file, later).unwrap();
+    let read = Settings::load(&file);
+    assert_eq!(read.dictation, DictationSettings { gesture: None, ..settings.dictation.clone() });
+    assert_eq!((read.language, read.use_gpu), (settings.language, settings.use_gpu));
 }

@@ -234,6 +234,19 @@ strings! {
     mode_chat, chat_new, chat_new_title, chat_new_text, chat_new_action, chat_ask_folder, chat_ask_all,
     chat_empty_hint, chat_suggest_decided, chat_suggest_tasks, chat_suggest_prepare, chat_needs_ai,
     chat_knows_nothing, chat_searches, chat_stop, chat_from, chat_open_source, answers_model, ai_answers_model,
+    // Dictation: what its bubble above the Dock says, and why a dictation did not begin or did not arrive.
+    dictation_waiting, dictation_opening, dictation_listening, dictation_writing, dictation_inserted,
+    dictation_copied, dictation_call, dictation_memory, dictation_model, dictation_microphone, dictation_nothing,
+    dictation_silence, dictation_recognition, dictation_typing, dictation_clipboard,
+    // Dictation in the window: its mode, what is missing for it, its history, its section in the settings, and
+    // its key among the keys of the whole computer.
+    mode_dictation, dictation_enabled, dictation_about, dictation_how_twice, dictation_how_hold, dictation_turn_on,
+    dictation_idle, dictation_try, dictation_try_hint, dictation_needs_model, dictation_open_mode,
+    dictation_low_memory, dictation_permission_title, dictation_no_gesture, dictation_use_keys, dictation_no_typing,
+    dictation_ask, dictation_history, dictation_history_empty, dictation_was_inserted, dictation_was_copied,
+    dictation_was_kept, dictation_clear, dictation_clear_title, dictation_clear_text, dictation_gesture,
+    dictation_twice, dictation_hold, key_right, key_globe, dictation_paste, dictation_strip, dictation_like_calls,
+    key_dictation,
 }
 
 /// Spoken languages offered for transcription, by Whisper's codes.

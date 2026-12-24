@@ -2,20 +2,20 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use super::{Sound, Speech};
+use super::{Heard, Sound, Speech};
 use crate::model::Speaker;
 
 /// What the models work with.
 pub(crate) const RATE: u32 = 16_000;
 /// Speech is judged in steps of this many samples, 32 ms.
 pub(crate) const WINDOW: usize = 512;
-const SECONDS: f64 = WINDOW as f64 / RATE as f64;
+pub(crate) const SECONDS: f64 = WINDOW as f64 / RATE as f64;
 
 const fn windows(milliseconds: usize) -> usize {
     milliseconds * RATE as usize / 1000 / WINDOW
@@ -60,26 +60,31 @@ pub(crate) enum Kind {
     Finished,
     /// The microphone only heard the others through the speakers.
     Echo,
+    /// No words: everything that was heard before it has been sent. `phrase` is the number of the mark.
+    Mark,
 }
 
 pub(crate) struct Ears {
     speech: Box<dyn Speech>,
     jobs: Sender<Job>,
     watched: Arc<AtomicBool>,
+    /// Counts the windows with speech, for whoever asks [`super::Live::spoken`].
+    spoken: Arc<AtomicU64>,
     me: Track,
     others: Track,
 }
 
 impl Ears {
-    pub fn new(speech: Box<dyn Speech>, jobs: Sender<Job>, watched: Arc<AtomicBool>) -> Self {
-        Self { speech, jobs, watched, me: Track::new(Speaker::Me), others: Track::new(Speaker::Others) }
+    pub fn new(speech: Box<dyn Speech>, jobs: Sender<Job>, watched: Arc<AtomicBool>, spoken: Arc<AtomicU64>) -> Self {
+        Self { speech, jobs, watched, spoken, me: Track::new(Speaker::Me), others: Track::new(Speaker::Others) }
     }
 
-    pub fn listen(mut self, sound: &Receiver<Sound>) -> Result<()> {
+    pub fn listen(mut self, sound: &Receiver<Heard>) -> Result<()> {
         const TICK: Duration = Duration::from_millis(50);
         loop {
             match sound.recv_timeout(TICK) {
-                Ok(sound) => self.hear(&sound)?,
+                Ok(Heard::Sound(sound)) => self.hear(&sound)?,
+                Ok(Heard::End(mark)) => self.end(mark),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     let last = [self.others.finish(), self.me.finish()];
@@ -97,6 +102,31 @@ impl Ears {
                 }
             }
         }
+    }
+
+    /// Somebody has said that nothing more comes for now. What is being said ends here, and a mark follows it.
+    pub fn end(&mut self, mark: u64) {
+        for speaker in [Speaker::Others, Speaker::Me] {
+            let track = self.track(speaker);
+            let last = track.finish();
+            // The next words may come minutes later, and they do not begin with the end of these.
+            track.before.clear();
+            track.rest.clear();
+            if let Some(job) = last {
+                self.send(job);
+            }
+        }
+        let at = self.me.heard.max(self.others.heard);
+        let mark = Job {
+            speaker: Speaker::Me,
+            kind: Kind::Mark,
+            phrase: mark,
+            spoken: 0,
+            start: at,
+            end: at,
+            samples: vec![],
+        };
+        let _ = self.jobs.send(mark);
     }
 
     fn track(&mut self, speaker: Speaker) -> &mut Track {
@@ -119,6 +149,9 @@ impl Ears {
             self.speech.judge(sound.speaker, &fresh)?
         };
         for (window, odds) in fresh.as_chunks::<WINDOW>().0.iter().zip(odds) {
+            if odds >= GOES_ON {
+                self.spoken.fetch_add(1, Ordering::Relaxed);
+            }
             if let Some(job) = self.track(sound.speaker).listen(window, odds, watched) {
                 self.send(job);
             }
@@ -467,7 +500,7 @@ mod tests {
             let speech = Loud::default();
             let judged = speech.judged.clone();
             let (sender, jobs) = mpsc::channel();
-            let ears = Ears::new(Box::new(speech), sender, Arc::new(AtomicBool::new(watched)));
+            let ears = Ears::new(Box::new(speech), sender, Arc::new(AtomicBool::new(watched)), Arc::default());
             Self { ears, jobs, judged, rate, piece: rate as usize / 25, time: [0.0; 2] }
         }
 

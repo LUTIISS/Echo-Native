@@ -435,6 +435,103 @@ fn the_end_of_a_call_does_not_wait_for_a_model_that_never_answers() {
     assert!(text.phrases.is_empty() && text.problem.is_none());
 }
 
+/// What dictation needs: its user says when it is over, and waits for the text.
+#[test]
+fn the_last_words_are_written_down_at_once_when_the_speaker_says_that_it_is_over() {
+    let recognizer = Recorded::default();
+    let mut call = Call::new(&recognizer);
+    call.live.set_watched(false);
+    call.hear(Speaker::Me, 0.5, |_| 0.0);
+    // Not a moment of silence after the last word: a pause never ends this phrase.
+    call.hear(Speaker::Me, 1.0, |_| 0.8);
+    call.live.input().finish_phrase(7);
+    call.until("the end of the first dictation", |events| events.contains(&Event::Finished(7)));
+    let first: Vec<&Event> = call.events.iter().filter(|event| **event != Event::Ready).collect();
+    assert!(
+        matches!(first[..], [Event::Phrase(phrase), Event::Finished(7)] if close(phrase.end_time, 1.5)),
+        "{first:?}"
+    );
+
+    // The models have stayed in memory, and the next words find them there. They come a minute later.
+    call.time[Speaker::Me as usize] = 60.0;
+    call.hear(Speaker::Me, 1.2, |_| 0.8);
+    call.live.input().finish_phrase(8);
+    call.until("the end of the second dictation", |events| events.contains(&Event::Finished(8)));
+    let phrases = call.phrases(2);
+    assert!(close(phrases[1].start_time, 60.0) && close(phrases[1].end_time, 61.2), "{phrases:?}");
+    assert_eq!(call.events.iter().filter(|event| **event == Event::Ready).count(), 1, "nothing was opened again");
+    assert_eq!(recognizer.asked.lock().unwrap().len(), 2, "each phrase is read once");
+}
+
+/// Whether anybody is talking is known at once, however long the text takes: here it never comes.
+#[test]
+fn speech_is_counted_as_soon_as_it_is_heard_and_silence_and_hiss_are_not() {
+    let stuck = Recorded { takes: Duration::from_secs(20), ..Recorded::default() };
+    let mut call = Call::new(&stuck);
+    assert_eq!(call.live.spoken(), Duration::ZERO);
+    call.hear(Speaker::Me, 1.0, |_| 0.0);
+    call.hear(Speaker::Me, 1.0, |_| 0.01);
+    call.hear(Speaker::Me, 2.0, |_| 0.8);
+    let start = Instant::now();
+    while call.live.spoken() < Duration::from_millis(1900) {
+        assert!(start.elapsed() < Duration::from_secs(10), "only {:?} of speech", call.live.spoken());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    call.hear(Speaker::Me, 1.0, |_| 0.0);
+    call.hear(Speaker::Me, 1.0, |_| 0.01);
+    // The ears have heard the end of the hiss when they answer the end.
+    call.live.input().finish_phrase(1);
+    let start = Instant::now();
+    while call.live.spoken() > Duration::from_millis(2100) || start.elapsed() < Duration::from_millis(300) {
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?} of speech", call.live.spoken());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(call.live.spoken() >= Duration::from_millis(1900), "{:?}", call.live.spoken());
+}
+
+#[test]
+fn an_end_with_nothing_said_before_it_is_answered_all_the_same() {
+    let recognizer = Recorded::default();
+    let mut call = Call::new(&recognizer);
+    call.hear(Speaker::Me, 1.0, |_| 0.0);
+    // A click is no word, and what is not a word is not waited for.
+    call.hear(Speaker::Me, 0.08, |_| 0.9);
+    call.live.input().finish_phrase(1);
+    call.until("the answer", |events| events.contains(&Event::Finished(1)));
+    assert_eq!(call.phrases(0), []);
+    assert_eq!(*recognizer.asked.lock().unwrap(), []);
+}
+
+/// A model that is still loading finds two dictations waiting. Phrases that wait are read together, but never
+/// across the end of a dictation: the second one would be typed into the place of the first.
+#[test]
+fn what_is_said_after_an_end_is_never_joined_to_what_was_said_before_it() {
+    let recognizer = Recorded::default();
+    let mut call = Call::with(Loud::default(), &recognizer, 3 * RATE as usize);
+    call.rate = RATE;
+    call.hear(Speaker::Me, 0.5, |_| 0.0);
+    call.hear(Speaker::Me, 1.0, |_| 0.8);
+    call.live.input().finish_phrase(1);
+    call.time[Speaker::Me as usize] = 5.0;
+    call.hear(Speaker::Me, 1.0, |_| 0.8);
+    call.live.input().finish_phrase(2);
+    // Only now has the model heard enough to be "loaded": the hiss of a room, which is no silence and no speech.
+    call.time[Speaker::Me as usize] = 10.0;
+    call.hear(Speaker::Me, 2.0, |_| 0.001);
+    call.until("both ends", |events| events.contains(&Event::Finished(2)));
+    let order: Vec<String> = call
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Phrase(phrase) => Some(format!("{}", phrase.start_time as u32)),
+            Event::Finished(mark) => Some(format!("end {mark}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["0", "end 1", "5", "end 2"], "{:?}", call.events);
+    assert_eq!(recognizer.asked.lock().unwrap().len(), 2, "two dictations are two looks of the model");
+}
+
 fn stand_in(stage: &Stage) -> Tools {
     let model = Some(stage.model.clone());
     Tools { live: Some(stage.program.clone()), vad: model.clone(), model, ..Tools::default() }

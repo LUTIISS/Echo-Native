@@ -98,10 +98,14 @@ impl<'a> Scribe<'a> {
                 *unfinished = None;
                 self.draft(job.speaker, String::new());
             }
-            Kind::Finished => {
-                *unfinished = None;
+            Kind::Finished | Kind::Mark => {
+                if job.kind == Kind::Finished {
+                    *unfinished = None;
+                }
                 self.finished.push_back(job);
-                // When both have been heard at once, the others go first: "me" may be only their echo.
+                // When both have been heard at once, the others go first: "me" may be only their echo. A mark keeps
+                // its place behind what was said before it: it is as late as the last sound, and the sort leaves
+                // what is equally late in the order of its arrival.
                 let order = |job: &Job| job.end - if job.speaker == Speaker::Others { 1.0 } else { 0.0 };
                 self.finished.make_contiguous().sort_by(|a, b| order(a).total_cmp(&order(b)));
             }
@@ -110,6 +114,10 @@ impl<'a> Scribe<'a> {
 
     fn work(&mut self) -> Result<()> {
         if let Some(job) = self.finished.pop_front() {
+            if job.kind == Kind::Mark {
+                (self.send)(Event::Finished(job.phrase));
+                return Ok(());
+            }
             return self.write_phrase(job);
         }
         // The one that has waited longest.
@@ -177,7 +185,9 @@ impl<'a> Scribe<'a> {
     /// Adds the next phrases of the same speaker, up to the first one of the other.
     fn join_waiting(&mut self, job: &mut Job) {
         const PAUSE: usize = RATE as usize / 3;
+        // Never across a mark: what comes after it belongs to somebody who has asked for the words before it.
         while let Some(next) = self.finished.front()
+            && next.kind == Kind::Finished
             && next.speaker == job.speaker
             && job.samples.len() + PAUSE + next.samples.len() < LOOK
         {

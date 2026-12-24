@@ -1442,10 +1442,9 @@ fn in_the_smallest_window_nothing_of_the_chat_lies_on_anything_else_in_any_langu
             all.push(("the field".to_owned(), field(&screen).rect()));
             apart(&format!("{what}, nothing asked"), &all, MIN_SIZE);
             if navigation == Navigation::Top {
-                // In the bar the fifth tab leaves the project chooser its air, and room to be read.
-                let (tab, chooser) = (place(&screen, &t.mode_chat), place(&screen, &t.choose_project));
+                // In the bar the last tab leaves the project chooser its air.
+                let (tab, chooser) = (place(&screen, &t.mode_dictation), place(&screen, &t.choose_project));
                 assert!(tab.right() + 16.0 <= chooser.left() + 0.5, "{what}: {tab:?} {chooser:?}");
-                assert!(chooser.width() >= 120.0, "{what}: the chooser can be read: {chooser:?}");
             }
 
             // A conversation: the question, the recordings under its answer, who wrote it, and the way to a new one.

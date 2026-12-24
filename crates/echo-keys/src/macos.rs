@@ -1,6 +1,6 @@
 //! What a Mac is asked: the keys through an event tap, typing through key events of Quartz, the clipboard through
-//! `NSPasteboard`, the displays through `NSScreen`, the permissions through the three checks that the system has,
-//! and the memory through the counts of the kernel.
+//! `NSPasteboard`, the displays through `NSScreen`, a window that floats through its `NSWindow`, the permissions
+//! through the three checks that the system has, and the memory through the counts of the kernel.
 //!
 //! Everything that decides something is in the files next to this one, and is told there what the system has said.
 
@@ -20,7 +20,10 @@ use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObjectProtocol as _, ProtocolObject};
 use objc2::{MainThreadMarker, sel};
-use objc2_app_kit::{NSEvent, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSScreen};
+use objc2_app_kit::{
+    NSEvent, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSScreen,
+    NSStatusWindowLevel, NSView, NSWindowCollectionBehavior,
+};
 use objc2_application_services::{AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt};
 use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFMachPort, CFRetained, CFRunLoop, CFRunLoopMode, kCFRunLoopDefaultMode,
@@ -31,6 +34,7 @@ use objc2_core_graphics::{
     CGPreflightListenEventAccess, CGPreflightPostEventAccess, CGRequestListenEventAccess,
 };
 use objc2_foundation::{NSArray, NSData, NSRect, NSString};
+use raw_window_handle::RawWindowHandle;
 
 use crate::insert::{Clipboard, LineBreak, Lost, Pace, Stroke};
 use crate::memory::{self, Memory, Pages};
@@ -380,6 +384,12 @@ pub(crate) fn paste(text: &str, pace: &Pace) -> Result<Clipboard> {
     pressed.map(|()| clipboard)
 }
 
+pub(crate) fn copy(text: &str) -> Result<()> {
+    let text = text.to_owned();
+    let copied = move || autoreleasepool(|_| keep(&NSPasteboard::generalPasteboard(), &text));
+    on_main(PATIENCE_WITH_THE_WINDOW, copied).context("the window of Echo is busy, so the clipboard was left alone")?
+}
+
 /// How long the main thread gets to take up a piece of work with the clipboard.
 const PATIENCE_WITH_THE_WINDOW: Duration = Duration::from_secs(2);
 
@@ -492,15 +502,21 @@ fn contents(board: &NSPasteboard) -> Option<Vec<Retained<NSPasteboardItem>>> {
     Some(copies)
 }
 
-/// Puts a text on the clipboard, marked as passing. Returns the count that the clipboard has from then on, by
-/// which a later change is seen.
-fn put(board: &NSPasteboard, text: &str) -> Result<isize> {
+/// Puts a text on the clipboard, in the place of everything that was there.
+fn keep(board: &NSPasteboard, text: &str) -> Result<()> {
     board.clearContents();
     // SAFETY: a constant of AppKit, which is there from the start of the program to its end.
     let plain = unsafe { NSPasteboardTypeString };
     if !board.setString_forType(&NSString::from_str(text), plain) {
         bail!("the system does not take the text on the clipboard");
     }
+    Ok(())
+}
+
+/// Puts a text on the clipboard, marked as passing. Returns the count that the clipboard has from then on, by
+/// which a later change is seen.
+fn put(board: &NSPasteboard, text: &str) -> Result<isize> {
+    keep(board, text)?;
     board.setData_forType(Some(&NSData::new()), &NSString::from_str(PASSING));
     Ok(board.changeCount())
 }
@@ -543,6 +559,35 @@ pub(crate) fn desktop() -> Result<Desktop> {
         let screens: Vec<(Rect, Rect, f64)> = screens.iter().map(told).collect();
         let pointer = NSEvent::mouseLocation();
         Ok(screen::from_cocoa(&screens, (pointer.x, pointer.y)))
+    })
+}
+
+// A window that floats
+
+/// Where a floating window is: on every Space, also beside a window in full screen, and where it was put when
+/// Mission Control moves the others. `NSWindow.h` allows one of each of its groups, and these are of three.
+const EVERYWHERE: NSWindowCollectionBehavior = NSWindowCollectionBehavior::CanJoinAllSpaces
+    .union(NSWindowCollectionBehavior::FullScreenAuxiliary)
+    .union(NSWindowCollectionBehavior::Stationary);
+
+pub(crate) fn float(window: RawWindowHandle) -> Result<()> {
+    let RawWindowHandle::AppKit(handle) = window else { bail!("this is no window of a Mac") };
+    MainThreadMarker::new().context("on a Mac a window is only touched on the main thread")?;
+    // SAFETY: the handle is lent by whoever owns the window, for as long as this call lasts, and what it holds is
+    // the address of the view of that window, an `NSView` that is alive. Views may only be used on the main
+    // thread, and the line above has made sure that this is it.
+    let view: &NSView = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    autoreleasepool(|_| {
+        let window = view.window().context("the view is in no window yet")?;
+        // Only what differs is written, so that asking in every step does nothing.
+        if window.collectionBehavior() != EVERYWHERE {
+            window.setCollectionBehavior(EVERYWHERE);
+        }
+        // Above the Dock (20) and the menu bar (24), below a menu that is open (101).
+        if window.level() != NSStatusWindowLevel {
+            window.setLevel(NSStatusWindowLevel);
+        }
+        Ok(())
     })
 }
 
@@ -832,6 +877,26 @@ mod tests {
             board.setString_forType(&NSString::from_str("новое"), plain());
             assert_eq!(give_back(board, ours, Earlier::Copied(copied_rows())), Clipboard::Newer);
             assert_eq!(board.stringForType(plain()).unwrap().to_string(), "новое");
+        });
+    }
+
+    #[test]
+    fn a_text_that_is_only_copied_stays_on_the_clipboard_like_anything_the_user_copies() {
+        autoreleasepool(|_| {
+            let board = Private::new();
+            let board = &*board.0;
+            board.clearContents();
+            let rows: Vec<_> =
+                copied_rows().into_iter().map(ProtocolObject::<dyn NSPasteboardWriting>::from_retained).collect();
+            board.writeObjects(&NSArray::from_retained_slice(&rows));
+            if keep(board, "надиктованный текст ").is_err() {
+                return println!("no clipboard here");
+            }
+            assert_eq!(board.stringForType(plain()).unwrap().to_string(), "надиктованный текст ");
+            // Nothing asks a clipboard manager to look away: the user will want to find the text there.
+            let kinds: Vec<String> = board.types().unwrap().iter().map(|kind| kind.to_string()).collect();
+            assert!(!kinds.iter().any(|kind| kind == PASSING || kind == NOT_COPIED), "{kinds:?}");
+            assert_eq!(board.pasteboardItems().unwrap().len(), 1, "what was there before is gone, as after a copy");
         });
     }
 

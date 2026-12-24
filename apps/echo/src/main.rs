@@ -15,6 +15,10 @@ fn main() -> eframe::Result {
     if task.as_deref().is_some_and(|task| task == documents::ARGUMENT) {
         std::process::exit(documents::answer(arguments.next().as_deref()));
     }
+    // The sign above the Dock that a dictation is being heard: a window of its own, in a process of its own.
+    if task.as_deref().is_some_and(|task| task == echo::dictation::bubble::ARGUMENT) {
+        return echo::dictation::bubble::run();
+    }
     // For development: everything stays in one folder, away from the real library and settings.
     let sandbox = std::env::var_os("ECHO_SANDBOX").map(PathBuf::from);
     echo::logger::start(&sandbox.clone().unwrap_or_else(data_dir).join("logs"));
@@ -48,6 +52,8 @@ fn main() -> eframe::Result {
     let tools = Tools::find();
     let hiding = echo::bar::Hiding::find();
     log::info!("Echo {} starts with {tools:?}", env!("CARGO_PKG_VERSION"));
+    // Where dictation keeps its history and the sound that is being said: with the settings.
+    let own_folder = sandbox.clone().unwrap_or_else(data_dir);
     eframe::run_native(
         "Echo",
         options,
@@ -63,6 +69,11 @@ fn main() -> eframe::Result {
             app.hiding = hiding;
             // Only the window that is started for a user reaches the sound settings of the computer.
             app.microphone.system = std::sync::Arc::new(echo::microphone::System);
+            // And only that window hears real keys, opens the real microphone for a dictation, presses keys in
+            // other programs, and asks the system what it allows. Until dictation is switched on it does none of it.
+            let wake = cc.egui_ctx.clone();
+            app.dictation = echo::dictation::Dictation::new(&own_folder, move || wake.request_repaint());
+            app.dictation_screen.use_system();
             #[cfg(target_os = "macos")]
             {
                 app.menu = Some(echo::menu::Menu::new(&cc.egui_ctx, app.language)?);

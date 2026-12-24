@@ -32,8 +32,16 @@ pub(crate) fn paste(_: &str, _: &Pace) -> Result<Clipboard> {
     bail!("pasting into other programs is not supported on this system yet")
 }
 
+pub(crate) fn copy(_: &str) -> Result<()> {
+    bail!("the clipboard is not supported on this system yet")
+}
+
 pub(crate) fn desktop() -> Result<Desktop> {
     bail!("the displays cannot be asked about on this system yet")
+}
+
+pub(crate) fn float(_: raw_window_handle::RawWindowHandle) -> Result<()> {
+    bail!("a window cannot be made to float on this system yet")
 }
 
 /// Nothing can be done here, so nothing is allowed.

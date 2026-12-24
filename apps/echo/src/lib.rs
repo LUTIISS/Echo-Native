@@ -7,6 +7,7 @@ pub mod bar;
 mod call_screen;
 pub mod chat;
 mod chooser;
+pub mod dictation;
 mod drop_zone;
 pub mod export;
 mod find;

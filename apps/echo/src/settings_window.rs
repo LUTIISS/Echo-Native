@@ -16,6 +16,8 @@ pub enum Section {
     General,
     /// The keys that work while another program is in front.
     Keys,
+    /// Dictation into any program: its switch, its gesture, and how the text is put in.
+    Dictation,
     Ai,
     Storage,
     System,
@@ -64,6 +66,7 @@ fn window_content(app: &mut EchoApp, ui: &mut Ui, window: Rect, section: Section
     let sections = [
         (Section::General, &t.general_section),
         (Section::Keys, &t.keys_section),
+        (Section::Dictation, &t.mode_dictation),
         (Section::Ai, &t.ai_section),
         (Section::Storage, &t.storage_section),
         (Section::System, &t.system_section),
@@ -92,6 +95,7 @@ fn window_content(app: &mut EchoApp, ui: &mut Ui, window: Rect, section: Section
         match section {
             Section::General => general(app, ui),
             Section::Keys => keys(app, ui),
+            Section::Dictation => crate::dictation::screen::settings(app, ui),
             Section::Ai => ai_settings::show(app, ui),
             Section::Storage => storage(app, ui),
             Section::System => system(app, ui),
@@ -183,7 +187,7 @@ fn keys(app: &mut EchoApp, ui: &mut Ui) {
             app.act(Action::SaveSettings);
         }
     });
-    let does = [&t.key_hint, &t.key_record, &t.key_microphone, &t.key_bar];
+    let does = [&t.key_hint, &t.key_record, &t.key_microphone, &t.key_bar, &t.key_dictation];
     let list = strip(ui, ROW * does.len() as f32 + 8.0);
     ui.painter().rect_filled(list, radius::LG, palette.card);
     for (index, (key, does)) in Key::ALL.into_iter().zip(does).enumerate() {

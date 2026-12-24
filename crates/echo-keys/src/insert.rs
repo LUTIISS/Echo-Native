@@ -71,6 +71,12 @@
 //! - **Clipboard managers are told to look away.** On a Mac the text is marked as passing (`TransientType` of
 //!   nspasteboard.org), and what is put back as not copied by the user. On Windows both are kept out of the
 //!   clipboard history and the cloud.
+//!
+//! # Only onto the clipboard
+//!
+//! [`copy`] leaves the text there and presses nothing, for the user to paste. It needs no permission, so it is
+//! what is left when typing is not allowed. What the clipboard had before is gone, as after any copy, and a
+//! clipboard manager keeps the text like anything else that the user has copied.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -165,6 +171,16 @@ pub fn insert_paced(text: &str, way: Way, pace: &Pace) -> Result<Clipboard> {
         }
         Way::Paste => system::paste(text, pace),
     }
+}
+
+/// Leaves a text on the clipboard and presses nothing. An empty text leaves the clipboard as it is.
+///
+/// On a Mac this goes through the main thread, like every other touch of the clipboard: see the head of this file.
+pub fn copy(text: &str) -> Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    system::copy(text)
 }
 
 /// Set while Echo presses keys itself, so that whoever listens for gestures can tell them from the user's.
