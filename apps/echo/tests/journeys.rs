@@ -77,6 +77,9 @@ fn a_call_from_the_first_click_to_its_summary() {
     );
     assert_eq!(talk.hints[0].kind, talk::Kind::Heard("А за сколько дней вы сделаете прототип?".into()));
     assert_eq!(talk.hints[0].answer, ANSWER);
+    // Above the hint stands who has written it. This call goes into no folder, so that model knows only the call.
+    assert_eq!(talk.known(), Some(talk::Known::default()));
+    assert!(screen.has("Модель: Claude Opus") && screen.has("знает только этот разговор"));
     let live = screen.app().live.clone().unwrap();
     assert!(echo::record::warning(screen.app(), &live).is_none(), "nothing to warn about");
 
@@ -155,8 +158,23 @@ fn a_call_in_a_project_tells_the_model_what_the_project_remembers() {
     assert!(place("# Notes from earlier calls of this project, the newest first") < first && first < second, "{told}");
     assert!(!told.contains("Планёрка") && !told.contains("Итоги записи 6"), "taken out of the memory:\n{told}");
     assert!(!told.contains("Лекция") && !told.contains("Итоги записи 5"), "of no project:\n{told}");
-    // The numbers for the screen are the numbers of what was told.
+    // The numbers for the screen are the numbers of what was told, and the hints show them next to the name of the
+    // model that writes them.
     assert_eq!(talk.known(), Some(talk::Known { documents: 1, calls: 2 }));
+    assert!(screen.has("Модель: Claude Opus") && screen.has("знает 1 документ и 2 созвона"));
+    // Another model is chosen there in the middle of the call. The call goes on with it, and it is told the same.
+    screen.click("Модель: Claude Opus");
+    screen.click("Haiku");
+    screen.wait("what the new model is told", |app| app.talk.as_ref().unwrap().known().is_some());
+    let talk = screen.app().talk.as_ref().unwrap();
+    assert_eq!(talk.connection().unwrap().model.as_deref(), Some("haiku"));
+    assert_eq!(talk.known(), Some(talk::Known { documents: 1, calls: 2 }));
+    assert!(screen.has("Модель: Claude Haiku") && screen.has("знает 1 документ и 2 созвона"));
+    // What it knows leads to the project of the call, which is recorded into a folder inside that project.
+    screen.click("знает 1 документ и 2 созвона");
+    assert_eq!(screen.app().project_window.as_ref().map(|window| window.folder.id.clone()), Some(id(901)));
+    screen.click("Готово");
+    assert!(matches!(screen.app().call, Some(Call::Running(..))), "and the call goes on meanwhile");
 
     // This call ends in the same folder, and once it is summed up the project remembers it as well.
     screen.click("Остановить");
@@ -225,6 +243,7 @@ fn a_call_in_a_folder_that_is_no_project_tells_the_model_about_the_earlier_calls
     assert!(!told.contains("Лекция") && !told.contains("Итоги записи 5"), "of another folder:\n{told}");
     assert!(!told.contains("Интервью") && !told.contains("Итоги записи 2"), "of no folder:\n{told}");
     assert_eq!(talk.known(), Some(talk::Known { documents: 0, calls: 2 }));
+    assert!(screen.has("знает 2 созвона"), "the hints say what the model knows: no documents, so none are named");
 
     // This call ends in the same folder, and once it is summed up the folder remembers it as well.
     screen.click("Остановить");

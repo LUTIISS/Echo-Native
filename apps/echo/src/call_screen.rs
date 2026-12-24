@@ -2,22 +2,24 @@
 
 use echo_ai::chat::Problem;
 use echo_core::{Speaker, text};
-use egui::{Align2, Frame, Key, Margin, Modifiers, Rect, ScrollArea, Stroke, Ui, Vec2, pos2, vec2};
+use egui::{Align2, Frame, Key, Margin, Modifiers, Rect, Response, ScrollArea, Stroke, Ui, Vec2, pos2, vec2};
 
-use crate::ai;
+use crate::ai::{self, Purpose};
 use crate::app::{Action, EchoApp, strip};
 use crate::find::Found;
 use crate::hotkey;
-use crate::i18n::fill;
+use crate::i18n::{Strings, fill};
 use crate::markdown;
 use crate::record::{Live, Warning, clock, warning, wave};
 use crate::rows;
 use crate::settings_window::Section;
-use crate::talk::{Hint, Kind, State};
+use crate::talk::{Hint, Kind, Known, State, Talk};
 use crate::theme::{IconStyle, RECORDING, Weight, colors, font, icons, mono, radius};
-use crate::widgets::{self, Button, ButtonKind, icon, icon_button, line, paint, paragraph, pulse};
+use crate::widgets::{self, Button, ButtonKind, MenuItem, icon, icon_button, line, paint, paragraph, pulse};
 
 const HEADER: f32 = 64.0;
+/// The hints take two fifths of the screen of a call, as far as these limits allow.
+const PANEL: std::ops::RangeInclusive<f32> = 330.0..=460.0;
 
 pub fn show(app: &mut EchoApp, ui: &mut Ui) {
     let Some(live) = app.live.clone() else { return };
@@ -27,7 +29,7 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui) {
     let palette = colors(ui);
     ui.painter().hline(area.x_range(), head.bottom(), Stroke::new(1.0, palette.border));
 
-    let panel = (area.width() * 0.4).clamp(330.0, 460.0);
+    let panel = (area.width() * 0.4).clamp(*PANEL.start(), *PANEL.end());
     let (left, right) = body.split_left_right_at_x(body.right() - panel);
     let left = match warning(app, &live) {
         Some(warning) => left.with_min_y(banner(app, ui, left, &warning)),
@@ -226,11 +228,151 @@ fn hints(app: &mut EchoApp, ui: &mut Ui) {
     paint(ui.painter(), label, Align2::RIGHT_CENTER, end - vec2(46.0, 0.0));
 
     const FOOT: f32 = 112.0;
-    let list = Rect::from_min_max(pos2(area.left(), head.bottom()), pos2(area.right(), area.bottom() - FOOT));
+    let top = model_row(app, ui);
+    let list = Rect::from_min_max(pos2(area.left(), top), pos2(area.right(), area.bottom() - FOOT));
     let foot = Rect::from_min_max(list.left_bottom(), area.max);
     widgets::inside(ui, list, "list", |ui| hint_list(app, ui));
     ui.painter().hline(foot.x_range(), foot.top(), Stroke::new(1.0, palette.border));
     widgets::inside(ui, foot.shrink2(vec2(PAD, 14.0)), "ask", |ui| ask(app, ui));
+}
+
+/// Under the head of the hints: which model writes them, and what it knows besides the call. Returns where the
+/// hints themselves begin.
+fn model_row(app: &mut EchoApp, ui: &mut Ui) -> f32 {
+    /// As high as the button with the name of the model.
+    const ROW: f32 = 28.0;
+    /// Between the model and what it knows: side by side, and one above the other.
+    const GAP: Vec2 = vec2(8.0, 6.0);
+    /// What the model knows, on a line of its own.
+    const LINE: f32 = 16.0;
+    /// Under the row, before the first hint.
+    const BELOW: f32 = 12.0;
+    let t = app.t();
+    let palette = colors(ui);
+    let room = ui.available_width() - 2.0 * PAD;
+    // The list of the models has their names for people, and it is what the menu offers. Unless the settings were
+    // open, nobody has asked for it since Echo was started. So the row asks: once, and in the background.
+    if app.ai.state == ai::State::Unknown {
+        app.act(Action::CheckAi(None));
+    }
+    let name = ai::author(&app.settings, Purpose::Hints, &app.ai.state);
+    let spoken = fill(&t.hints_model, &[("name", &name)]);
+    // With the edge of a card: the first hint lies right under the row, and the usual outline of a button is
+    // hardly seen on the ground of the list.
+    let button = Button::new(&name, ButtonKind::Raised).small().on_card();
+    let button = button.opens(icons::CARET_DOWN, false).known_as("model", &spoken);
+    let wanted = button.width(ui);
+    // One model, or none at all: there is nothing to choose from, so the name is no button.
+    let is_only_one = matches!(&app.ai.state, ai::State::Ready(models) if models.len() < 2);
+    let alone = is_only_one.then(|| line(ui, &name, font(12.0, Weight::Medium), palette.secondary, room));
+    let width = alone.as_ref().map_or(wanted.min(room), |alone| alone.size().x);
+    let known = app.talk.as_ref().and_then(Talk::known);
+    let words = known.map(|known| line(ui, &knows(t, known), font(12.0, Weight::Regular), palette.secondary, room));
+    // What does not fit next to the model stands under it.
+    let is_beside = words.as_ref().is_none_or(|words| width + GAP.x + words.size().x <= room);
+    let row = strip(ui, if is_beside { ROW } else { ROW + GAP.y + LINE } + BELOW);
+    let model = Rect::from_min_size(row.min + vec2(PAD, 0.0), vec2(width, ROW));
+
+    if let Some(alone) = alone {
+        let place = paint(ui.painter(), alone, Align2::LEFT_CENTER, model.left_center());
+        widgets::read_aloud(ui, place, "model", &spoken);
+    } else {
+        let response = button.show_in(ui, model);
+        // A try that has failed is made once more when somebody wants to see the list.
+        let opens = response.clicked() && !egui::Popup::is_id_open(ui.ctx(), widgets::popover_id(&response));
+        if opens && matches!(app.ai.state, ai::State::Broken(_)) {
+            app.act(Action::CheckAi(None));
+        }
+        let current = ai::model(&app.settings, Purpose::Hints);
+        let chosen = model_list(app, ui, &response, current.as_deref());
+        // The model that writes the hints already stays, and the call goes on with it undisturbed.
+        if let Some(model) = chosen.filter(|model| Some(model) != current.as_ref()) {
+            ai::choose(&mut app.settings, Purpose::Hints, model);
+            // The running call follows the settings, so it goes over to this model.
+            app.act(Action::SaveSettings);
+        }
+        if wanted > room {
+            // The whole name, for a pointer that rests on the one that was cut.
+            response.on_hover_text(&name);
+        }
+    }
+
+    if let Some(words) = words {
+        let left_center = if is_beside {
+            pos2(model.right() + GAP.x, model.center().y)
+        } else {
+            pos2(model.left(), model.bottom() + GAP.y + LINE / 2.0)
+        };
+        match app.call_place().map(|place| place.id.clone()) {
+            // The window of the project is where its documents are, and where a folder becomes a project.
+            Some(folder) => {
+                // Easy to hit: as high as the button next to it, or as the line under the button allows.
+                let reach = if is_beside { ROW } else { LINE + GAP.y };
+                let place = Align2::LEFT_CENTER.anchor_size(left_center, vec2(words.size().x, reach));
+                if widgets::link(ui, place, "knows", words, &t.project_knowledge).clicked() {
+                    app.act(Action::OpenProject(folder));
+                }
+            }
+            // A call that goes into no folder has nothing to show.
+            None => {
+                let said = words.text().to_owned();
+                let place = paint(ui.painter(), words, Align2::LEFT_CENTER, left_center);
+                widgets::read_aloud(ui, place, "knows", &said);
+            }
+        }
+    }
+    row.bottom()
+}
+
+/// The list under the button with the name of the model: the models of the connection with the one in use marked,
+/// or a quiet line that says why there is nothing to choose from yet. Returns the model that was chosen.
+fn model_list(app: &EchoApp, ui: &Ui, button: &Response, current: Option<&str>) -> Option<String> {
+    const WIDTH: f32 = 240.0;
+    let t = app.t();
+    let mut chosen = None;
+    match &app.ai.state {
+        ai::State::Ready(models) if models.len() > ai::SHORT_LIST => {
+            // A service may have hundreds of models, and this runs with every picture of a call. So the list is
+            // put together only while somebody looks at it.
+            let is_wanted = button.clicked() || egui::Popup::is_id_open(ui.ctx(), widgets::popover_id(button));
+            let options = if is_wanted { ai::named(models) } else { Vec::new() };
+            let name = models.iter().find(|model| Some(model.id.as_str()) == current).map(|model| model.name.as_str());
+            let name = name.or(current).unwrap_or_default();
+            let align = egui::RectAlign::BOTTOM_START;
+            chosen = widgets::search_list(ui, button, 300.0, align, name, &t.ai_find_model, &options);
+        }
+        ai::State::Ready(models) => widgets::menu_below(button, WIDTH, |ui| {
+            for model in models {
+                let is_current = current == Some(model.id.as_str());
+                let mark = is_current.then_some(icons::CHECK);
+                if (MenuItem { selected: is_current, trailing: mark, ..MenuItem::new(&model.name) }).show(ui) {
+                    chosen = Some(model.id.clone());
+                    // A click closes a menu by itself. The Enter key does not.
+                    ui.close();
+                }
+            }
+        }),
+        ai::State::Unknown | ai::State::Checking => {
+            widgets::menu_below(button, WIDTH, |ui| widgets::menu_note(ui, &t.models_loading));
+        }
+        // Why there is no list, in the words that the settings use for it.
+        ai::State::Broken(problem) => widgets::menu_below(button, WIDTH, |ui| {
+            widgets::menu_note(ui, &ai::explain(problem, ai::service(&app.settings), t));
+        }),
+    }
+    chosen
+}
+
+/// What the model of a call knows besides the call itself, in words: "знает 12 документов и 6 созвонов".
+fn knows(t: &Strings, known: Known) -> String {
+    let counted = |text: &str, n: usize| fill(text, &[("n", &n.to_string())]);
+    let (documents, calls) = (counted(&t.documents_count, known.documents), counted(&t.calls_count, known.calls));
+    match (known.documents, known.calls) {
+        (0, 0) => t.knows_only_call.clone(),
+        (_, 0) => fill(&t.knows, &[("what", &documents)]),
+        (0, _) => fill(&t.knows, &[("what", &calls)]),
+        _ => fill(&t.knows_both, &[("documents", &documents), ("calls", &calls)]),
+    }
 }
 
 /// The newest hint is always at the same place, at the top, so that the eyes find it without looking for it.
@@ -280,7 +422,7 @@ fn hint_card(
     hint: &Hint,
     is_newest: bool,
     service: Option<echo_ai::Service>,
-    t: &crate::i18n::Strings,
+    t: &Strings,
 ) -> Option<Action> {
     let palette = colors(ui);
     ui.set_width(ui.available_width());
@@ -358,5 +500,94 @@ fn ask(app: &mut EchoApp, ui: &mut Ui) {
         let question = std::mem::take(&mut talk.question);
         app.act(Action::Help(Kind::Aside(question.trim().to_owned())));
         typed.request_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Language;
+
+    #[test]
+    fn what_a_model_knows_is_said_in_the_words_of_the_language() {
+        let said = |language: Language, documents, calls| knows(language.strings(), Known { documents, calls });
+        let russian = |documents, calls| said(Language::Russian, documents, calls);
+        assert_eq!(russian(12, 6), "знает 12 документов и 6 созвонов");
+        // One, a few and many, as Russian counts them.
+        assert_eq!(russian(1, 1), "знает 1 документ и 1 созвон");
+        assert_eq!(russian(2, 2), "знает 2 документа и 2 созвона");
+        assert_eq!(russian(5, 5), "знает 5 документов и 5 созвонов");
+        assert_eq!(russian(21, 11), "знает 21 документ и 11 созвонов");
+        assert_eq!(russian(104, 22), "знает 104 документа и 22 созвона");
+        // Only what there is has a number.
+        assert_eq!(
+            [russian(1, 0), russian(2, 0), russian(5, 0)],
+            ["знает 1 документ", "знает 2 документа", "знает 5 документов"]
+        );
+        assert_eq!(
+            [russian(0, 1), russian(0, 2), russian(0, 5)],
+            ["знает 1 созвон", "знает 2 созвона", "знает 5 созвонов"]
+        );
+        assert_eq!(russian(0, 0), "знает только этот разговор");
+
+        for (language, words) in [
+            (
+                Language::English,
+                [
+                    "knows 12 documents and 6 calls",
+                    "knows 1 document and 1 call",
+                    "knows 3 documents",
+                    "knows 1 call",
+                    "knows only this call",
+                ],
+            ),
+            (
+                Language::German,
+                [
+                    "kennt 12 Dokumente und 6 Gespräche",
+                    "kennt 1 Dokument und 1 Gespräch",
+                    "kennt 3 Dokumente",
+                    "kennt 1 Gespräch",
+                    "kennt nur dieses Gespräch",
+                ],
+            ),
+            (
+                Language::French,
+                [
+                    "connaît 12 documents et 6 appels",
+                    "connaît 1 document et 1 appel",
+                    "connaît 3 documents",
+                    "connaît 1 appel",
+                    "ne connaît que cet appel",
+                ],
+            ),
+        ] {
+            let counted =
+                [(12, 6), (1, 1), (3, 0), (0, 1), (0, 0)].map(|(documents, calls)| said(language, documents, calls));
+            assert_eq!(counted, words);
+        }
+    }
+
+    /// Where the words do not fit next to the model, they have a line of their own. At its narrowest the panel
+    /// leaves that line 298 points, and the words of a project of many years must still be whole there.
+    #[test]
+    fn what_a_model_knows_fits_on_one_line_of_the_narrowest_panel_in_every_language() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        // One frame, so that the fonts are loaded. Its pictures are of no use to anybody here.
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let width = |text: &str| {
+            let (text, font) = (text.to_owned(), font(12.0, Weight::Regular));
+            ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, font, egui::Color32::WHITE).size().x)
+        };
+        let room = PANEL.start() - 2.0 * PAD;
+        for (language, code, _) in Language::ALL {
+            let t = language.strings();
+            // Eights are the widest digits.
+            for (documents, calls) in [(8888, 888), (8888, 0), (0, 888), (0, 0)] {
+                let words = knows(t, Known { documents, calls });
+                assert!(width(&words) <= room, "{code}: {words:?} is {} wide and has {room}", width(&words));
+            }
+        }
     }
 }

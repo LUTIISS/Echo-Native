@@ -788,6 +788,8 @@ impl EchoApp {
             }
             Action::OpenProject(id) => {
                 if let Some(folder) = self.meta.folder(&id).cloned() {
+                    // There is no room for it in the small window.
+                    self.set_mini(ctx, false);
                     self.project_window = Some(ProjectWindow::open(folder, &self.library, ctx));
                 }
             }

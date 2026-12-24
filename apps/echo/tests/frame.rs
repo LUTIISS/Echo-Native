@@ -3,14 +3,18 @@
 
 mod common;
 
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use common::{ANSWER, CHOOSER, Screen, call_text, connected, id, projects, sum_up, talking};
+use common::{ANSWER, CHOOSER, Screen, call_text, connected, id, is, projects, sum_up, talking, tell_the_model};
 use echo::app::{Action, Call, MIN_SIZE, Mode, View};
-use echo::i18n::Language;
-use echo::talk::{self, Talk};
+use echo::i18n::{Language, Strings, fill};
+use echo::talk::{self, Earlier, Hint, Talk};
 use echo_capture::Recorder;
+use echo_core::documents::Project;
 use echo_core::live::Text;
+use echo_core::model::Folder;
 use echo_core::queue::{Event, Source};
 use echo_core::settings::{Navigation, Settings};
 use echo_core::tools::Tools;
@@ -826,8 +830,83 @@ fn in_a_call(screen: &mut Screen) {
     screen.settle();
 }
 
+/// The words of a hint that the call of the smallest window has been given.
+const HINT: &str = "Первый вариант ближе к текущему.";
+/// The ground on which the hints lie, in the dark theme.
+const GROUND: u32 = 0x111111;
+
+/// The call has been given one hint, and its model, the stand-in for Claude Code, has been told what the call
+/// knows. With `documents` that is what a project of a few months has: twelve documents that could be read, and
+/// the notes of six earlier calls. Without them it is nothing but the call itself.
+fn the_model_knows(screen: &mut Screen, documents: Option<&Path>) {
+    let hint = Hint::for_test(talk::Kind::Now, 4_300.0, HINT, talk::State::Done);
+    let mut talk = Talk::for_test(call_text(screen), vec![hint], None);
+    if let Some(documents) = documents {
+        for number in 1..=12 {
+            std::fs::write(documents.join(format!("Документ {number}.txt")), "Прототип: 12 рабочих дней").unwrap();
+        }
+        let app = screen.app();
+        let folder = Folder { documents: vec![documents.to_owned()], ..app.meta.folder(&id(902)).unwrap().clone() };
+        let project = Project::open(&app.library, &folder, |_, _| {}).unwrap();
+        let call = |number: usize| Earlier {
+            name: format!("Созвон {number}"), summary: "Берём первый вариант".into()
+        };
+        talk = talk.knowing_for_test(Some(Arc::new(project)), (1..=6).map(call).collect());
+    }
+    screen.app().talk = Some(talk);
+    tell_the_model(screen);
+    let (documents, calls) = if documents.is_some() { (12, 6) } else { (0, 0) };
+    assert_eq!(screen.app().talk.as_ref().unwrap().known(), Some(talk::Known { documents, calls }));
+}
+
+/// The row under the head of the hints in the smallest window: which model writes them, and in `words` what it
+/// knows. It stands between the head and the first hint, inside the panel, and nothing of it is cut. Returns
+/// whether the words stand next to the model, or under it.
+fn the_row_fits(screen: &mut Screen, what: &str, t: &Strings, words: &str) -> bool {
+    let model = fill(&t.hints_model, &[("name", "Claude Opus")]);
+    let row = |screen: &Screen| (place(screen, &model), place(screen, words));
+    // The button at the foot keeps the distance from the edges of the panel that everything in it keeps.
+    let ((button, said), panel) = (row(screen), place(screen, &t.hint_now));
+    assert!(place(screen, &t.auto_hints_hint).bottom() <= button.top(), "{what}: under the head");
+    assert!(button.bottom().max(said.bottom()) <= place(screen, HINT).top(), "{what}: above the hints");
+    // Half a point is what the rounding of a position can add.
+    assert!((button.left() - panel.left()).abs() < 0.5, "{what}: the model stands where the panel begins");
+    // The words can be clicked a little beyond their first and last letter.
+    let reach = 4.0;
+    assert!(button.right() <= panel.right() + 0.5, "{what}: {button:?} in {panel:?}");
+    assert!(said.right() - reach <= panel.right() + 0.5, "{what}: {said:?} in {panel:?}");
+    // Next to the model while there is room, and under it otherwise, where both begin at the same edge.
+    let is_beside = (said.center().y - button.center().y).abs() < 0.5;
+    if is_beside {
+        assert!(button.right() < said.left(), "{what}: {button:?} {said:?}");
+    } else {
+        assert!(button.bottom() <= said.top(), "{what}: {button:?} {said:?}");
+        assert!((said.left() + reach - button.left()).abs() < 0.5, "{what}: {button:?} {said:?}");
+    }
+    // The first hint begins under the row: between them lies nothing but the ground of the panel. The card of a
+    // hint has no name that could be asked for, so the picture is looked at.
+    let bottom = button.bottom().max(said.bottom());
+    let air = Rect::from_min_max(egui::pos2(panel.left(), bottom), egui::pos2(panel.right(), bottom + 8.0));
+    let seen = screen.picture();
+    assert_eq!(seen.dots(air, is(GROUND)), seen.dots(air, |_| true), "{what}: the hints begin under the row");
+    // Nothing is cut: with all the room of a wide window the model and the words are no wider.
+    let sizes = |screen: &Screen| [row(screen).0.width(), row(screen).1.width()];
+    let narrow = sizes(screen);
+    screen.harness.set_size(egui::vec2(1300.0, 750.0));
+    screen.settle();
+    let wide = sizes(screen);
+    assert!(narrow.iter().zip(wide).all(|(narrow, wide)| (narrow - wide).abs() < 0.5), "{what}: {narrow:?} {wide:?}");
+    let (button, said) = row(screen);
+    assert!(button.right() < said.left() && (said.center().y - button.center().y).abs() < 0.5, "{what}: side by side");
+    screen.harness.set_size(MIN_SIZE);
+    screen.settle();
+    is_beside
+}
+
 #[test]
 fn in_the_smallest_window_nothing_lies_on_anything_else_in_any_language() {
+    // Whether what the model knows stood next to the model, or under it. Both have to be looked at.
+    let mut stood_beside = Vec::new();
     for navigation in BOTH {
         for (language, code, _) in Language::ALL {
             let what = format!("{navigation:?} {code}");
@@ -841,6 +920,8 @@ fn in_the_smallest_window_nothing_lies_on_anything_else_in_any_language() {
             sum_up(&mut screen, &[1]);
             screen.act(Action::Choose(Some(id(902))));
             in_a_call(&mut screen);
+            let documents = tempfile::tempdir().unwrap();
+            the_model_knows(&mut screen, Some(documents.path()));
             screen.harness.set_size(MIN_SIZE);
             screen.act(Action::Show(View::Entry(id(1))));
 
@@ -872,9 +953,25 @@ fn in_the_smallest_window_nothing_lies_on_anything_else_in_any_language() {
 
             // The screen of the call, and the open chooser above it.
             screen.act(Action::Switch(Mode::Live));
-            let call = [t.stop.as_str(), &t.on_top, &t.hint_now, &t.auto_hints_hint];
+            let number = |text: &str, n: &str| fill(text, &[("n", n)]);
+            let (documents, calls) = (number(&t.documents_count, "12"), number(&t.calls_count, "6"));
+            let model = fill(&t.hints_model, &[("name", "Claude Opus")]);
+            let knows = fill(&t.knows_both, &[("documents", &documents), ("calls", &calls)]);
+            let call =
+                [t.stop.as_str(), &t.on_top, &t.hint_now, &t.auto_hints_hint, &model, &knows, HINT, &t.copy_hint];
             let all = parts(&screen, &[&modes[..], &tools[..], &call[..], &list[..]].concat());
             apart(&format!("{what}, the call"), &all, MIN_SIZE);
+            stood_beside.push(the_row_fits(&mut screen, &what, t, &knows));
+            // A call that knows nothing but itself says so in fewer words, and they have room next to the model.
+            the_model_knows(&mut screen, None);
+            stood_beside.push(the_row_fits(&mut screen, &what, t, &t.knows_only_call));
+            // The menu of the models opens under its button, inside the window.
+            screen.click(&model);
+            let models = parts(&screen, &["Opus", "Sonnet", "Haiku"]);
+            apart(&format!("{what}, the models"), &models, MIN_SIZE);
+            assert!(models[0].1.top() >= place(&screen, &model).bottom(), "{what}: {models:?}");
+            assert!((models[0].1.left() - place(&screen, &model).left()).abs() < 8.0, "{what}: {models:?}");
+            screen.press(Key::Escape);
             screen.click(&t.choose_project);
             let folders = [t.all_records.as_str(), "Работа", "Учёба", &t.new_folder, &t.connect_documents];
             let mut open = parts(&screen, &folders);
@@ -911,6 +1008,7 @@ fn in_the_smallest_window_nothing_lies_on_anything_else_in_any_language() {
             assert!(zone.contains_rect(place(&screen, media[1])) && zone.bottom() <= place(&screen, media[2]).top());
         }
     }
+    assert!(stood_beside.contains(&true) && stood_beside.contains(&false), "{stood_beside:?}");
 }
 
 /// The words of the rail and of the bar are whole in every language, and none of them is set smaller to fit.

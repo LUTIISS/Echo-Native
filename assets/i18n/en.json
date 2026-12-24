@@ -486,5 +486,12 @@
   "inWork": "In progress",
   "allFiles": "All files",
   "chooseFile": "Choose a file",
-  "notDuringCall": "Not available during a call"
+  "notDuringCall": "Not available during a call",
+  "hintsModel": "Model: {name}",
+  "modelsLoading": "Loading the list of models…",
+  "knows": "knows {what}",
+  "knowsBoth": "knows {documents} and {calls}",
+  "knowsOnlyCall": "knows only this call",
+  "callsCount": "{n} {plural:call|calls}",
+  "projectKnowledge": "Documents and memory of the project"
 }

@@ -100,6 +100,14 @@ static LIGHT: Palette = Palette {
     found_mark_current: rgb(0x6b5600),
 };
 
+impl Palette {
+    /// The line under words that lead somewhere. It lies on the ground of a list, where a border could hardly be
+    /// seen, and is quieter than the words above it.
+    pub fn link_line(&self) -> Color32 {
+        self.border_strong.lerp_to_gamma(self.secondary, 0.5)
+    }
+}
+
 pub fn colors(ui: &Ui) -> &'static Palette {
     if ui.visuals().dark_mode { &DARK } else { &LIGHT }
 }
@@ -276,6 +284,23 @@ mod tests {
             }
             let (quiet, strong) = (palette.found_mark, palette.found_mark_current);
             assert!(contrast(strong, palette.canvas) > contrast(quiet, palette.canvas), "{name}: the current one");
+        }
+    }
+
+    /// Next to the hints of a call stand quiet words, and those that lead somewhere have a line under them. Both
+    /// lie on the ground of a list, which is grey in the light theme.
+    #[test]
+    fn quiet_words_and_the_line_under_a_link_can_be_seen_on_the_ground_of_a_list_in_both_themes() {
+        for (name, palette) in [("dark", &DARK), ("light", &LIGHT)] {
+            let words = contrast(palette.secondary, palette.chrome);
+            assert!(words >= 4.5, "{name}: quiet words have {words:.1}");
+            // A line is a sign, not text, and a sign needs less.
+            let line = contrast(palette.link_line(), palette.chrome);
+            assert!(line >= 3.0, "{name}: the line under a link has {line:.1}");
+            assert!(line < words, "{name}: the line is quieter than the words above it");
+            // A border would be lost there, which is why the line is not drawn in its color.
+            let border = contrast(palette.border_strong, palette.chrome);
+            assert!(border < 3.0, "{name}: a border has {border:.1}");
         }
     }
 }

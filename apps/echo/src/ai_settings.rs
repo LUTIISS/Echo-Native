@@ -4,7 +4,7 @@ use echo_ai::chat::{Model, Problem};
 use echo_ai::{Kind, Service};
 use egui::{Align2, Rect, ScrollArea, Ui, pos2, vec2};
 
-use crate::ai::{self, State};
+use crate::ai::{self, Purpose, State};
 use crate::app::{Action, EchoApp, strip};
 use crate::settings_window::{card, field};
 use crate::theme::{Weight, colors, font};
@@ -16,7 +16,7 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui) {
         let Some(service) = ai::service(&app.settings) else { return };
         status(app, ui, service);
         if let State::Ready(models) = &app.ai.state {
-            help(app, ui, service, &models.clone());
+            help(app, ui, &models.clone());
         }
         let privacy = if service.kind() == Kind::Local { &app.t().ai_privacy_local } else { &app.t().ai_privacy };
         note(ui, privacy);
@@ -123,7 +123,7 @@ fn status(app: &mut EchoApp, ui: &mut Ui, service: Service) {
 }
 
 /// What the model is used for.
-fn help(app: &mut EchoApp, ui: &mut Ui, service: Service, models: &[Model]) {
+fn help(app: &mut EchoApp, ui: &mut Ui, models: &[Model]) {
     let t = app.t();
     let labels = [&t.ai_hints_model, &t.ai_summary_model, &t.ai_auto_hints, &t.ai_auto_summary];
     card(ui, &labels.map(String::as_str), |ui, index, place| {
@@ -132,12 +132,10 @@ fn help(app: &mut EchoApp, ui: &mut Ui, service: Service, models: &[Model]) {
             2 => &mut app.settings.ai.auto_hints,
             3 => &mut app.settings.ai.auto_summary,
             _ => {
-                let chosen = app.settings.ai.models.get(&ai::id(service)).cloned().unwrap_or_default();
-                let own = if index == 0 { chosen.hints.clone() } else { chosen.summary.or(chosen.hints) };
-                let current = own.or(service.default_model().map(str::to_owned));
+                let purpose = if index == 0 { Purpose::Hints } else { Purpose::Summary };
+                let current = ai::model(&app.settings, purpose);
                 if let Some(model) = choose(ui, field(place), labels[index], current.as_deref(), models, t) {
-                    let chosen = app.settings.ai.models.entry(ai::id(service)).or_default();
-                    *(if index == 0 { &mut chosen.hints } else { &mut chosen.summary }) = Some(model);
+                    ai::choose(&mut app.settings, purpose, model);
                     app.act(Action::SaveSettings);
                 }
                 return;
@@ -160,8 +158,8 @@ fn choose(
 ) -> Option<String> {
     let known = current.and_then(|current| models.iter().find(|model| model.id == current));
     let name = known.map(|model| model.name.as_str()).or(current).unwrap_or(&t.ai_choose_model);
-    let options: Vec<(String, String)> = models.iter().map(|model| (model.id.clone(), model.name.clone())).collect();
-    if options.len() > 8 {
+    let options = ai::named(models);
+    if options.len() > ai::SHORT_LIST {
         return widgets::finder(ui, place, id, name, &t.ai_find_model, &options);
     }
     let mut options: Vec<_> = options.into_iter().map(|(id, name)| (id, name, None)).collect();

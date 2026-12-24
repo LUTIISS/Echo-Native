@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{ANSWER, CHOOSER, Screen, call_text, connected, id, projects, sum_up, talking};
+use common::{ANSWER, CHOOSER, Screen, call_text, connected, id, knowing, projects, sum_up, talking, tell_the_model};
 use echo::ai::State;
 use echo::app::{Access, Action, Before, MIN_SIZE, Mode, View};
 use echo::record::Live;
@@ -139,22 +139,154 @@ fn a_call_with_text_and_hints() {
         };
         screen.app().mode = Mode::Live;
         screen.app().live = Some(talking(754));
-        screen.app().talk = Some(Talk::for_test(text.clone(), hints(talk::State::Done), None));
-        screen.settle();
+        with_hints(&mut screen, text.clone(), hints(talk::State::Done));
         screen.save(&format!("call-{theme}"));
         assert!(screen.harness.query_by_label("Подсказать").is_some());
+        // The call goes into no folder, so its model knows nothing but the call, and the row says so.
+        assert!(screen.has("Модель: Claude Opus") && screen.has("знает только этот разговор"));
 
         let failed = talk::State::Failed(Problem::Said("You've hit your session limit, resets 6pm".into()));
-        screen.app().talk = Some(Talk::for_test(text.clone(), hints(failed), None));
         screen.app().live = Some(Live { call: Some(TrackStatus::default()), ..talking(754) });
-        screen.settle();
+        with_hints(&mut screen, text.clone(), hints(failed));
         screen.save(&format!("call-problem-{theme}"));
 
-        screen.app().talk = Some(Talk::for_test(text.clone(), hints(talk::State::Writing), None));
+        with_hints(&mut screen, text.clone(), hints(talk::State::Writing));
         screen.app().mini = Some(Before { size: echo::app::SIZE, position: None, maximized: false });
         screen.harness.set_size(egui::vec2(400.0, 620.0));
         screen.settle();
         screen.save_any(&format!("call-mini-{theme}"));
+    }
+}
+
+/// The text and the hints of a call without a recorder. The call goes where the form says, and its model, the
+/// stand-in for Claude Code, is told what is known there before the first hint: connecting stops an answer that
+/// is being written, as it does in a real call.
+fn with_hints(screen: &mut Screen, text: Text, hints: Vec<Hint>) {
+    let talk = Talk::for_test(text, Vec::new(), None);
+    let talk = match screen.app().settings.call_folder.clone() {
+        Some(folder) => knowing(screen, talk, &folder),
+        None => talk,
+    };
+    screen.app().talk = Some(talk);
+    tell_the_model(screen);
+    screen.app().talk.as_mut().unwrap().hints = hints;
+    screen.settle();
+}
+
+/// The folder "Работа" as the mockup of the call has it: a project with twelve documents, and six recordings that
+/// have been summed up and are remembered there.
+fn a_project_of_some_months(screen: &mut Screen, documents: &std::path::Path) {
+    for number in 1..=12 {
+        std::fs::write(documents.join(format!("Документ {number}.txt")), "Прототип: 12 рабочих дней").unwrap();
+    }
+    let library = screen.app().library.clone();
+    library.set_project(&id(901), "Редизайн карточки товара".into(), vec![documents.to_owned()]).unwrap();
+    for entry in [2, 3, 4, 7] {
+        library.move_to_folder(&id(entry), Some(&id(901))).unwrap();
+    }
+    sum_up(screen, &[1, 2, 3, 4, 6, 7]);
+    screen.act(Action::Choose(Some(id(901))));
+    // The documents are counted on a thread of their own, and the number appears when it is known.
+    screen.wait_for("the documents to be counted", |screen| screen.said_of(CHOOSER).contains("12 документов"));
+}
+
+/// The row under the head of the hints in every state it has: which model writes them, and what it knows.
+#[test]
+fn the_hints_name_the_model_that_writes_them_and_what_it_knows() {
+    const MODEL: &str = "Модель: Claude Opus";
+    const KNOWS: &str = "знает 12 документов и 6 созвонов";
+    let model = |id: &str, name: &str| Model { id: id.into(), name: name.into() };
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let documents = tempfile::tempdir().unwrap();
+        let mut screen = Screen::new(dark);
+        a_project_of_some_months(&mut screen, documents.path());
+        screen.app().mode = Mode::Live;
+        in_a_call(&mut screen);
+        // What the row says is what the chooser says about the same project.
+        assert!(screen.has(MODEL) && screen.has(KNOWS));
+        assert_eq!(screen.said_of(CHOOSER), "Работа, 12 документов · 6 записей");
+        screen.save(&format!("hints-model-{theme}"));
+        // The words lead to the window of the project, and say so to a pointer that rests on them.
+        screen.harness.get_by_label(KNOWS).hover();
+        screen.settle();
+        assert!(screen.shows("Документы и память проекта"));
+        screen.save(&format!("hints-model-link-{theme}"));
+        // The keys: the ring around the button, and around the words.
+        screen.harness.get_by_label(MODEL).focus();
+        screen.settle();
+        screen.save(&format!("hints-model-focus-{theme}"));
+        screen.harness.get_by_label(KNOWS).focus();
+        screen.settle();
+        screen.save(&format!("hints-model-link-focus-{theme}"));
+
+        // The menu of the models, with the pointer on another one.
+        screen.click(MODEL);
+        screen.harness.get_by_label("Sonnet").hover();
+        screen.settle();
+        screen.save(&format!("hints-models-{theme}"));
+        screen.press(egui::Key::Escape);
+
+        // The smallest window: the words do not fit next to the model, and stand under it.
+        screen.harness.set_size(MIN_SIZE);
+        screen.settle();
+        screen.save_any(&format!("hints-model-small-{theme}"));
+        screen.click(MODEL);
+        screen.save_any(&format!("hints-models-small-{theme}"));
+        screen.press(egui::Key::Escape);
+        // The small window above the others, as it comes and at its narrowest.
+        screen.app().mini = Some(Before { size: echo::app::SIZE, position: None, maximized: false });
+        screen.harness.set_size(egui::vec2(400.0, 620.0));
+        screen.settle();
+        screen.save_any(&format!("hints-model-mini-{theme}"));
+        screen.harness.set_size(egui::vec2(330.0, 420.0));
+        screen.settle();
+        screen.save_any(&format!("hints-model-mini-narrow-{theme}"));
+        screen.app().mini = None;
+        screen.harness.set_size(echo::app::SIZE);
+        screen.settle();
+
+        // A connection with one model: its name, and nothing to open.
+        screen.app().ai.state = State::Ready(vec![model("opus", "Opus")]);
+        screen.settle();
+        screen.save(&format!("hints-model-alone-{theme}"));
+        // The list of models was never asked for, and is on its way now.
+        screen.app().ai.state = State::Checking;
+        screen.settle();
+        screen.click("Модель: Claude opus");
+        assert!(screen.has("Список моделей загружается…"));
+        screen.save(&format!("hints-models-loading-{theme}"));
+        screen.press(egui::Key::Escape);
+        // It could not be had: nobody is signed in to the program of the subscription.
+        screen.app().ai.lister = |_| Err(Problem::SignedOut.into());
+        screen.app().ai.state = State::Broken(Problem::SignedOut);
+        screen.settle();
+        screen.click("Модель: Claude opus");
+        screen.wait_for("the reason", |screen| screen.has("Нужно войти в Claude Code"));
+        screen.save(&format!("hints-models-broken-{theme}"));
+        screen.press(egui::Key::Escape);
+        // A service with hundreds of models, and one of them with a long name: typing narrows the list down.
+        let mut models: Vec<Model> =
+            (0..300).map(|n| model(&format!("vendor/model-{n}"), &format!("Model {n}"))).collect();
+        models.push(model("vendor/long", "Claude Opus 5.5 (self-moderated, extended thinking, preview of December)"));
+        screen.app().ai.state = State::Ready(models);
+        screen.app().settings.ai.models.entry("claude".into()).or_default().hints = Some("vendor/model-29".into());
+        tell_the_model(&mut screen);
+        screen.click("Модель: Claude Model 29");
+        screen.type_text("model 29");
+        screen.save(&format!("hints-models-long-{theme}"));
+        screen.press(egui::Key::Escape);
+        // A name that is longer than the panel is cut, and the words stand under it.
+        screen.app().settings.ai.models.entry("claude".into()).or_default().hints = Some("vendor/long".into());
+        tell_the_model(&mut screen);
+        screen.save(&format!("hints-model-long-name-{theme}"));
+
+        // A call that goes into no folder: there is no project to show, so the words are no link.
+        screen.app().settings.ai.models.clear();
+        connected(&mut screen);
+        screen.app().settings.call_folder = None;
+        in_a_call(&mut screen);
+        assert!(screen.has("знает только этот разговор"));
+        screen.save(&format!("hints-model-no-project-{theme}"));
     }
 }
 
@@ -169,8 +301,7 @@ fn in_a_call(screen: &mut Screen) {
         talk::State::Done,
     );
     screen.app().live = Some(talking(754));
-    screen.app().talk = Some(Talk::for_test(text, vec![hint], None));
-    screen.settle();
+    with_hints(screen, text, vec![hint]);
 }
 
 /// Two files in work, as "Медиа" lists them: one that is being written down, and one that has failed.
@@ -312,6 +443,26 @@ fn the_frame_in_every_language() {
             screen.harness.set_size(MIN_SIZE);
             screen.settle();
             screen.save_any(&format!("lang-{code}-frame-{place}-small"));
+        }
+    }
+}
+
+/// The screen of a call in the four languages and both places of the navigation, at the smallest window: the row
+/// with the model and what it knows has the least room there.
+#[test]
+fn the_call_in_every_language() {
+    for (language, code, _) in Language::ALL {
+        for (navigation, place) in [(Navigation::Left, "left"), (Navigation::Top, "top")] {
+            let documents = tempfile::tempdir().unwrap();
+            let mut screen = Screen::with_navigation(false, common::installed(), navigation);
+            a_project_of_some_months(&mut screen, documents.path());
+            screen.app().language = language;
+            screen.app().mode = Mode::Live;
+            in_a_call(&mut screen);
+            screen.save(&format!("lang-{code}-call-{place}"));
+            screen.harness.set_size(MIN_SIZE);
+            screen.settle();
+            screen.save_any(&format!("lang-{code}-call-{place}-small"));
         }
     }
 }

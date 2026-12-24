@@ -107,6 +107,24 @@ fn describe(ui: &Ui, response: &Response, label: &str) {
     }
 }
 
+/// Quiet words that lead somewhere: a line under them, a hand for the pointer and a ring for the keys. `hint` says
+/// where they lead, to a pointer that rests on them and to whoever listens to the screen. `words` are laid out by
+/// whoever knows how much room they have. They begin at the left edge of `place`, which is what can be clicked.
+pub fn link(ui: &Ui, place: Rect, id: impl egui::AsIdSalt, words: Arc<Galley>, hint: &str) -> Response {
+    let palette = colors(ui);
+    // A little wider than the words, so that the ring of the keys does not touch the letters.
+    let response = clickable(ui, place.expand2(vec2(4.0, 0.0)), id, words.text());
+    response.widget_info(|| WidgetInfo::labeled(Role::Link, ui.is_enabled(), words.text()));
+    let hover = feedback(ui, &response).hover;
+    let written = Align2::LEFT_CENTER.anchor_size(place.left_center(), words.size());
+    // The line lies where the letters end, so it touches none of them.
+    let under = Stroke::new(1.0, blend(palette.link_line(), palette.foreground, hover));
+    ui.painter().hline(written.x_range(), written.bottom(), under);
+    let color = blend(palette.secondary, palette.foreground, hover);
+    ui.painter().galley_with_override_text_color(written.min - words.rect.min.to_vec2(), words, color);
+    response.on_hover_text(hint)
+}
+
 /// A row of chips that can be pushed sideways when it is longer than its place. The scroll bar of egui would lie
 /// across the lower half of the chips and take their clicks, so there is none: a fading edge shows that there is more.
 pub fn chip_row(ui: &mut Ui, background: Color32, content: impl FnOnce(&mut Ui)) {
@@ -179,6 +197,8 @@ pub enum ButtonKind {
 
 pub struct Button<'a> {
     label: &'a str,
+    /// The name under which the button stays the same one, and what a screen reader says in the place of the label.
+    known_as: Option<(&'a str, &'a str)>,
     icon: Option<&'a str>,
     /// The icon's own color. By default it matches the text.
     icon_color: Option<Color32>,
@@ -195,8 +215,16 @@ pub struct Button<'a> {
 impl<'a> Button<'a> {
     pub fn new(label: &'a str, kind: ButtonKind) -> Self {
         let (height, size, padding) = (30.0, 14.0, 14.0);
-        let (icon, icon_color, arrow) = (None, None, None);
-        Self { label, icon, icon_color, arrow, kind, height, size, padding, enabled: true, on_card: false }
+        let (known_as, icon, icon_color, arrow) = (None, None, None, None);
+        Self { label, known_as, icon, icon_color, arrow, kind, height, size, padding, enabled: true, on_card: false }
+    }
+
+    /// For a button whose label is a value that changes, such as the model that is chosen. Under `id` it stays the
+    /// same button when the value changes, so a menu that is open under it stays open. A screen reader says `name`
+    /// in the place of the label: the value alone does not tell what it is the value of.
+    pub fn known_as(mut self, id: &'a str, name: &'a str) -> Self {
+        self.known_as = Some((id, name));
+        self
     }
 
     /// For a button on a card. A card is as dark as a raised surface, so the usual outline disappears on it.
@@ -262,7 +290,8 @@ impl<'a> Button<'a> {
         if self.arrow.is_some() { Self::ICON_GAP + Self::ARROW } else { 0.0 }
     }
 
-    fn width(&self, ui: &Ui) -> f32 {
+    /// How wide the button is when nothing limits it. In a narrower place its label ends in an ellipsis.
+    pub fn width(&self, ui: &Ui) -> f32 {
         let text = line(ui, self.label, font(self.size, self.weight()), Color32::WHITE, f32::INFINITY).size().x;
         let before = if self.icon.is_some() { self.size + 2.0 + Self::ICON_GAP } else { 0.0 };
         text + self.padding * 2.0 + before + self.after()
@@ -278,7 +307,8 @@ impl<'a> Button<'a> {
     pub fn show_in(self, ui: &Ui, rect: Rect) -> Response {
         let palette = colors(ui);
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
-        let mut response = ui.interact(rect, ui.scope_id().with(("button", self.label)), sense);
+        let (id, name) = self.known_as.unwrap_or((self.label, self.label));
+        let mut response = ui.interact(rect, ui.scope_id().with(("button", id)), sense);
         if self.enabled {
             response = response.on_hover_cursor(CursorIcon::PointingHand);
         }
@@ -331,10 +361,14 @@ impl<'a> Button<'a> {
             if working {
                 spinner(ui, center, Self::ARROW + 2.0, text);
             } else {
-                icon(&painter, center, glyph, Self::ARROW, IconStyle::Bold, text);
+                // On a ground of its own color the arrow is as loud as the label. Next to a value on a quiet
+                // button it is a quiet sign, like the arrow of a field with a list.
+                let is_filled = matches!(self.kind, ButtonKind::Primary | ButtonKind::Destructive);
+                let color = if is_filled { text } else { palette.secondary };
+                icon(&painter, center, glyph, Self::ARROW, IconStyle::Bold, color);
             }
         }
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, self.enabled, self.label));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, self.enabled, name));
         if response.has_focus() {
             painter.rect_stroke(rect.expand(2.0), radius::LG, Stroke::new(2.0, palette.secondary), StrokeKind::Middle);
         }
@@ -406,12 +440,25 @@ pub fn finder(ui: &Ui, rect: Rect, id: &str, value: &str, hint: &str, options: &
     paint(ui.painter(), text, Align2::LEFT_CENTER, pos2(rect.left() + 10.0, rect.center().y));
     let arrow = pos2(rect.right() - 14.0, rect.center().y);
     icon(ui.painter(), arrow, icons::CARET_DOWN, 10.0, IconStyle::Bold, palette.secondary);
+    search_list(ui, &response, rect.width().max(300.0), egui::RectAlign::BOTTOM_END, value, hint, options)
+}
 
-    let list = response.id.with("list");
-    let menu = egui::Popup::menu(&response).id(list).gap(4.0).align(egui::RectAlign::BOTTOM_END);
+/// The list of a [`finder`] under whatever has opened it: its own field, or a button. `width` includes the border
+/// and the padding, and `value` is the name of the option that is chosen now. Returns the option that was chosen.
+pub fn search_list(
+    ui: &Ui,
+    opener: &Response,
+    width: f32,
+    align: egui::RectAlign,
+    value: &str,
+    hint: &str,
+    options: &[(String, String)],
+) -> Option<String> {
+    let list = popover_id(opener);
+    let menu = egui::Popup::menu(opener).gap(4.0).align(align);
     let menu = menu.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     let mut chosen = None;
-    let shown = popup(menu, rect.width().max(300.0), |ui| {
+    let shown = popup(menu, width, |ui| {
         let search = list.with("search");
         let mut wanted = ui.data_mut(|data| data.get_temp::<String>(search)).unwrap_or_default();
         let (place, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
@@ -748,6 +795,12 @@ pub fn dropdown(response: &Response, width: f32, content: impl FnOnce(&mut Ui)) 
     popup(egui::Popup::menu(response).align(egui::RectAlign::BOTTOM_END).gap(4.0), width, content);
 }
 
+/// The menu that opens under a button at the left of its row. Both begin at the same left edge, as with
+/// [`menu_above`].
+pub fn menu_below(response: &Response, width: f32, content: impl FnOnce(&mut Ui)) {
+    popup(egui::Popup::menu(response).align(egui::RectAlign::BOTTOM_START).gap(4.0), width, content);
+}
+
 /// A panel that opens under a button and stays until something in it closes it, or a click lands elsewhere: a list
 /// with a search of its own. `width` includes the border and the padding. Returns what `content` returns while the
 /// panel is open.
@@ -819,6 +872,10 @@ impl<'a> MenuItem<'a> {
         if self.selected || response.hovered() || response.has_focus() {
             ui.painter().rect_filled(rect, radius::SM, palette.highlight);
         }
+        if self.selected {
+            // The ground of the chosen item is only painted. Whoever listens to the menu hears which one it is.
+            ui.ctx().accesskit_node_builder(response.id, |node| node.set_selected(true));
+        }
         let mut left = rect.left() + 10.0 + self.indent;
         if let Some((glyph, color)) = self.icon {
             icon(ui.painter(), pos2(left + 7.0, rect.center().y), glyph, 14.0, IconStyle::Fill, color);
@@ -842,6 +899,15 @@ impl<'a> MenuItem<'a> {
         }
         response.clicked()
     }
+}
+
+/// Quiet words in a menu that has nothing to choose from yet. They take as many lines as they need.
+pub fn menu_note(ui: &mut Ui, text: &str) {
+    let width = ui.available_width();
+    let words = paragraph(ui, text, font(12.0, Weight::Regular), colors(ui).secondary, width - 20.0, 17.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, words.size().y + 12.0), Sense::hover());
+    paint(ui.painter(), words, Align2::LEFT_TOP, rect.min + vec2(10.0, 6.0));
+    read_aloud(ui, rect, "note", text);
 }
 
 pub fn menu_divider(ui: &mut Ui) {

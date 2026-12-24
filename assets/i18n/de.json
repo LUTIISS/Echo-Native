@@ -486,5 +486,12 @@
   "inWork": "In Arbeit",
   "allFiles": "Alle Dateien",
   "chooseFile": "Datei wählen",
-  "notDuringCall": "Während eines Anrufs nicht verfügbar"
+  "notDuringCall": "Während eines Anrufs nicht verfügbar",
+  "hintsModel": "Modell: {name}",
+  "modelsLoading": "Die Modellliste wird geladen…",
+  "knows": "kennt {what}",
+  "knowsBoth": "kennt {documents} und {calls}",
+  "knowsOnlyCall": "kennt nur dieses Gespräch",
+  "callsCount": "{n} {plural:Gespräch|Gespräche}",
+  "projectKnowledge": "Dokumente und Gedächtnis des Projekts"
 }

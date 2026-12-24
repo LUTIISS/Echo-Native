@@ -8,9 +8,11 @@ use echo::EchoApp;
 use echo::ai::State;
 use echo::app::{Action, Call};
 use echo::record::Live;
+use echo::talk::Talk;
 use echo_ai::chat::Model;
 use echo_capture::{App, TrackStatus};
 use echo_core::Summary;
+use echo_core::documents::Project;
 use echo_core::live::Text;
 use echo_core::settings::{Navigation, Settings};
 use echo_core::tools::Tools;
@@ -543,6 +545,26 @@ pub fn sum_up(screen: &mut Screen, entries: &[u32]) {
         library.set_summary(&id(*entry), summary).unwrap();
     }
     screen.act(Action::OpenLibrary);
+}
+
+/// What a call into this folder knows from its first moment, found out the way Echo does when a call begins: the
+/// project of the folder with its documents read, and the notes of the earlier calls that are remembered there.
+/// A call without a recorder has not begun, so it has to be given them.
+pub fn knowing(screen: &mut Screen, talk: Talk, folder: &str) -> Talk {
+    let app = screen.app();
+    let earlier = echo::talk::earlier(&app.meta, app.entries.iter().map(|entry| entry.as_ref()), Some(folder));
+    let project = app.meta.project_of(Some(folder)).map(|project| {
+        let project = Project::open(&app.library, project, |_, _| {}).expect("the documents of the project");
+        std::sync::Arc::new(project)
+    });
+    talk.knowing_for_test(project, earlier)
+}
+
+/// Connects the call to the model of the settings, which is the stand-in for Claude Code, and waits until that
+/// model has been told what the call knows.
+pub fn tell_the_model(screen: &mut Screen) {
+    screen.act(Action::SaveSettings);
+    screen.wait("what the model is told", |app| app.talk.as_ref().is_some_and(|talk| talk.known().is_some()));
 }
 
 pub fn call_text(screen: &mut Screen) -> Text {

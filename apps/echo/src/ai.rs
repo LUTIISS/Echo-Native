@@ -25,12 +25,19 @@ pub enum State {
     Broken(Problem),
 }
 
-#[derive(Default)]
 pub struct Ai {
     pub state: State,
     checking: Option<Receiver<Result<Vec<Model>, Problem>>>,
     /// Typed, but not saved yet.
     pub key: String,
+    /// Asks a service for its models, on a thread of its own. Tests put a slow service in its place.
+    pub lister: fn(&Connection) -> anyhow::Result<Vec<Model>>,
+}
+
+impl Default for Ai {
+    fn default() -> Self {
+        Self { state: State::default(), checking: None, key: String::new(), lister: chat::models }
+    }
 }
 
 impl Ai {
@@ -49,14 +56,14 @@ impl Ai {
     /// Finds out in the background whether the chosen service can be used. A new key is saved first.
     pub fn check(&mut self, ctx: &egui::Context, settings: &Settings, key: Option<String>) {
         let Some(connection) = connection(settings, Purpose::Hints) else {
-            *self = Self::default();
+            *self = Self { lister: self.lister, ..Self::default() };
             return;
         };
         let (sender, receiver) = mpsc::channel();
-        let ctx = ctx.clone();
+        let (ctx, lister) = (ctx.clone(), self.lister);
         std::thread::spawn(move || {
             let saved = key.map_or(Ok(()), |key| secret::save(connection.service, key.trim()));
-            let result = saved.and_then(|()| chat::models(&connection));
+            let result = saved.and_then(|()| lister(&connection));
             let _ = sender.send(result.map_err(|error| {
                 log::warn!("{:?} cannot be used: {error:#}", connection.service);
                 Problem::of(&error)
@@ -103,11 +110,36 @@ pub fn connection(settings: &Settings, purpose: Purpose) -> Option<Connection> {
     Some(Connection { address, ..Connection::new(service, model) })
 }
 
+/// A list of models up to this length is read through. A longer one is searched.
+pub const SHORT_LIST: usize = 8;
+
+/// Models for a list to choose from: what the service calls each of them, and its name for people.
+pub fn named(models: &[Model]) -> Vec<(String, String)> {
+    models.iter().map(|model| (model.id.clone(), model.name.clone())).collect()
+}
+
+/// The model that a purpose is served by: the choice of the user, or the one that the service begins with.
+pub fn model(settings: &Settings, purpose: Purpose) -> Option<String> {
+    let connection = connection(settings, purpose)?;
+    connection.model.or(connection.service.default_model().map(str::to_owned))
+}
+
+/// Makes a model the one for a purpose, with the service that is chosen now. Saving the settings is up to whoever
+/// asks: a running call follows them from there.
+pub fn choose(settings: &mut Settings, purpose: Purpose, model: String) {
+    let Some(service) = service(settings) else { return };
+    let models = settings.ai.models.entry(id(service)).or_default();
+    match purpose {
+        Purpose::Hints => models.hints = Some(model),
+        Purpose::Summary => models.summary = Some(model),
+    }
+}
+
 /// Who has written something, for people: "Claude Opus".
 pub fn author(settings: &Settings, purpose: Purpose, state: &State) -> String {
-    let Some(connection) = connection(settings, purpose) else { return String::new() };
-    let service = connection.service.name();
-    let model = connection.model.or(connection.service.default_model().map(str::to_owned)).unwrap_or_default();
+    let Some(service) = service(settings) else { return String::new() };
+    let service = service.name();
+    let model = model(settings, purpose).unwrap_or_default();
     let name = match state {
         State::Ready(models) => models.iter().find(|known| known.id == model).map(|known| known.name.clone()),
         _ => None,

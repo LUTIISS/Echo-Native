@@ -486,5 +486,12 @@
   "inWork": "В работе",
   "allFiles": "Все файлы",
   "chooseFile": "Выбрать файл",
-  "notDuringCall": "Недоступно, пока идёт созвон"
+  "notDuringCall": "Недоступно, пока идёт созвон",
+  "hintsModel": "Модель: {name}",
+  "modelsLoading": "Список моделей загружается…",
+  "knows": "знает {what}",
+  "knowsBoth": "знает {documents} и {calls}",
+  "knowsOnlyCall": "знает только этот разговор",
+  "callsCount": "{n} {plural:созвон|созвона|созвонов}",
+  "projectKnowledge": "Документы и память проекта"
 }

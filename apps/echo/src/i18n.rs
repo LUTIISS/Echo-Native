@@ -203,6 +203,8 @@ strings! {
     // The project chooser: the folder whose recordings are listed, with what lies in each.
     choose_project, find_project, documents_count, no_documents, recordings_count, no_recordings, in_memory_count,
     all_in_memory, connect_documents, choose_folder_first, folder_actions, back,
+    // The row under the head of the hints: which model writes them, and what it knows besides the call.
+    hints_model, models_loading, knows, knows_both, knows_only_call, calls_count, project_knowledge,
 }
 
 /// Spoken languages offered for transcription, by Whisper's codes.

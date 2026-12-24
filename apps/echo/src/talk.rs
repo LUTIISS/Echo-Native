@@ -378,6 +378,14 @@ impl Talk {
     pub fn for_test(text: live::Text, hints: Vec<Hint>, problem: Option<Problem>) -> Self {
         Self { text, hints, problem, ..Self::default() }
     }
+
+    /// What `start` finds out in the background, at once: the project of the call, opened, and the notes of its
+    /// earlier calls. A model hears of them when the call is connected to one.
+    #[doc(hidden)]
+    pub fn knowing_for_test(mut self, project: Option<Arc<Project>>, earlier: Vec<Earlier>) -> Self {
+        (self.project, self.earlier) = (project, earlier);
+        self
+    }
 }
 
 /// How much the model may know before the first question. The rest of its memory belongs to the call.
