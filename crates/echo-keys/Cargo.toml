@@ -1,0 +1,79 @@
+[package]
+name = "echo-keys"
+description = "Keys held anywhere, and text typed into the program in front"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+
+# All of these but one are in the build already, through the window or the recorder. Only the parts that are named
+# are built.
+[target.'cfg(target_os = "macos")'.dependencies]
+# Work for the main thread, which is the only one that may touch the clipboard of AppKit.
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
+# Memory: the counts of the kernel and its settings by name.
+libc = "0.2"
+# The port that those counts are asked through. `libc` sends its users here for it.
+mach2 = "0.6"
+objc2 = "0.6"
+# The displays with the room that the Dock and the menu bar leave, the pointer, and the pasteboard with everything
+# that lies on it.
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSEvent",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSScreen",
+    "objc2-core-foundation",
+] }
+# Whether Echo is trusted to control the computer, and the question of the system about it. The one crate that is
+# new to the build. It is of the same family and the same version as the others.
+objc2-application-services = { version = "0.3", default-features = false, features = [
+    "std",
+    "AXUIElement",
+    "HIServices",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFDate",
+    "CFDictionary",
+    "CFMachPort",
+    "CFNumber",
+    "CFRunLoop",
+    "CFString",
+] }
+# The tap that hears the keys, the events that type, and whether Echo may do either.
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGRemoteOperation",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSData",
+    "NSEnumerator",
+    "NSGeometry",
+    "NSString",
+] }
+
+[target.'cfg(windows)'.dependencies]
+# The clipboard, read and written by a crate that many programs rely on. Already in the build through egui.
+arboard = "3.7"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

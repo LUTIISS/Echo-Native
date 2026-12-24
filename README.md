@@ -55,6 +55,23 @@ A folder becomes a project in the project chooser, through "Project and document
 
 Every recording that lies in a folder has a switch at the right end of its title, "In project memory". The memory belongs to the project of the folder, with everything in it, or, outside every project, to the folder alone. Taken out, the summary of a recording is not shown to a model again, in any later call there. The list on the left says which recordings are remembered. Until a recording has a summary there is nothing of it to remember, and a recording in no folder is in nobody's memory.
 
+## Keys for dictation
+
+Dictation is not in the window yet. What it needs from the system is there, in `crates/echo-keys`: a modifier key that is tapped twice or held alone while any program is in front, a text typed into that program or pasted into it, the place above the Dock or the taskbar for a small sign that Echo listens, and a look at the memory before a speech model is loaded. By default the key is Option, tapped twice. Option+E, Alt+Tab and Shift with letters are typing and start nothing.
+
+| | What it needs from the user |
+| --- | --- |
+| A Mac, to type and to hear the keys | Echo switched on in Privacy & Security, Accessibility. Up to macOS 27.2 that one switch covers both. "Input Monitoring" is another way to let Echo hear the keys |
+| A Mac, to give the clipboard back after a paste | Nothing on most systems. Where macOS asks before a program reads the clipboard, "Paste from Other Apps" set to "Allow" for Echo |
+| A Mac, for the globe key | "Press globe key to" set to "Do Nothing" in the keyboard settings, or the system acts on the key as well |
+| Windows | Nothing. A program that runs as administrator takes no keys from Echo |
+
+The keys are heard by listening only, with an event tap that is told to listen on a Mac and with Raw Input on Windows, so Echo is never in the way of a key that the user types. A password field of a Mac hides the keys from every program, and no gesture is seen while one has the keyboard.
+
+`cargo run -p echo-keys --example keys` prints what the system allows, where the displays are and whether the speech model fits, and changes nothing. With `-- --watch` it prints the gestures of ten seconds, with `-- --type "text"` or `-- --paste "text"` it puts a text into the program in front after three seconds, and with `-- --ask` it asks the system for what is missing.
+
+Not tried yet, by anybody: hearing a real key, typing and pasting into a real program, asking for the permissions and opening their page in the settings, on either system. Nothing of it has run on Windows at all: it is built and checked for Windows on a Mac. macOS 27.3 moves the permission to "System & App Protection Override", and nobody has seen Echo there. The files of the crate say what is expected in each case.
+
 ## Develop
 
 ```bash
@@ -81,6 +98,7 @@ To release, raise the version in `Cargo.toml`, run `bundle.sh` and attach the Ma
 | `crates/echo-core` | The library on disk, transcription, text during a call (`live`), documents of a project (`documents`), the job queue, export. Knows nothing about the interface. |
 | `crates/echo-ai` | Conversations with language models: one file per way to connect, `prompts.rs` with everything they are told, `assistant.rs` for a conversation that goes on during a call. |
 | `crates/echo-capture` | Two-track recording: the microphone and the sound of an app or the whole system. `macos.rs` and `windows.rs` do the same job in different ways. `system_wide.rs` reaches beyond Echo: which microphone every program gets, and whether it is switched on. |
+| `crates/echo-keys` | What dictation needs from the system, each in a file of its own: gestures on modifier keys in any program (`watch`), a text typed or pasted into the program in front (`insert`), the place above the Dock for a small window (`screen`), what the system allows (`permission`), and whether a speech model fits into the memory (`memory`). `macos.rs` and `windows.rs` ask the systems, and everything that decides is tested without them. |
 | `helpers/whisper-live` | A small program that writes a call down while it goes on. Its build also makes whisper-cli, with what that needs on Windows. |
 | `apps/echo` | The window. `theme.rs` has the design tokens, `widgets.rs` the UI kit, one file per screen. `frame.rs` draws what stands around every screen: the modes in a rail or a bar, and the strip of a running call. `sidebar.rs` is the list of recordings, `chooser.rs` the project chooser at its head, `media.rs` the mode for files. `talk.rs` holds a running call together, `export.rs` knows the kinds of file a recording is saved as. |
 | `assets/i18n` | Texts in four languages, with the keys of the Electron app. |
@@ -92,6 +110,7 @@ To release, raise the version in `Cargo.toml`, run `bundle.sh` and attach the Ma
 cargo test                                   # fast: no devices, models, accounts or network
 cargo test -- --include-ignored              # also plays, runs Whisper and asks the real Claude Code
 cargo run -p echo-capture --example system_wide      # the microphones of the system, and whether the default one is off. Changes nothing
+cargo run -p echo-keys --example keys                # what dictation may do here, the displays and the memory. Changes nothing
 cargo test -p echo-core --test paths -- --ignored    # the programs from tools.sh, in a folder with Russian letters
 ECHO_SCREENS=out cargo test -p echo --test screens   # saves every screen as a picture
 ECHO_EXPORTS=out cargo test -p echo-core --test export   # saves a made-up call as Markdown, Word and PDF
@@ -110,6 +129,7 @@ The fast tests run the same way on a Mac and on Windows, and they keep to their 
 | `crates/echo-core/tests` | The library on disk, the queue, interrupted calls, any path, and the documents for export, read back by Echo's own reader |
 | `crates/echo-ai/tests` | Every service and every program of a subscription, against local stand-ins |
 | `crates/echo-capture` | Tracks, clocks and devices that disappear, with made-up sound. The microphone of the whole system, with made-up sound settings |
+| `crates/echo-keys` | Gestures from made-up keys, texts cut into what one key carries, the place of a bubble on made-up displays, a model in made-up memory. The real computer is only looked at: its displays, its memory, what it allows. On a Mac a clipboard of the test's own is filled and given back |
 
 `.github/workflows/tests.yml` runs the fast tests on Windows after every push to main and keeps the pictures. `build.yml` builds the release and also starts the finished programs.
 
@@ -147,7 +167,7 @@ The fast tests run the same way on a Mac and on Windows, and they keep to their 
 - Backup and restore, the log viewer and updates from the Electron app.
 - Questions and their answers in Word and PDF. So far only Markdown has them.
 - All five filters by day in one row: the last ones are reached by pushing the row sideways.
-- A fourth mode, for dictation.
+- A fourth mode, for dictation. What it needs from the system is in `crates/echo-keys`, and has not met a real key yet: see "Keys for dictation".
 - With the navigation at the top, a recording that is dragged to a folder has to cross the window: the chooser is in the bar. Its own menu is the short way.
 - Texts of the interface for a screen reader: buttons, lists, questions and warnings are read aloud, most other painted text is not.
 - Linux: the app should build, but it records only the microphone.

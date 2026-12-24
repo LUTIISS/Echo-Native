@@ -15,7 +15,7 @@ Read `README.md` first: it has the layout, the commands and the decisions.
 - **A change comes with its test.** Its name is a sentence about what the user gets. Break the code once to see the test fail: one that cannot fail protects nothing. In `apps/echo/tests` the desk in `common/mod.rs` clicks through the real window.
 - **Whatever warns or asks can be read aloud.** A painted text is silent for a screen reader and invisible to a test. `widgets::read_aloud` gives it a place.
 - **Any path.** Folders have Russian names and Windows has its own code page. `cargo test -p echo-core --test paths -- --ignored` starts the real programs in such a folder.
-- **`unsafe`** only in `echo-capture/src/macos.rs` and `windows.rs`, each block with a `SAFETY` comment.
+- **`unsafe`** only in `macos.rs` and `windows.rs` of `echo-capture` and `echo-keys`, each block with a `SAFETY` comment.
 - **Never touch the real library in tests.** Use a temporary folder or `ECHO_SANDBOX`.
 - **Never record whatever is playing to test the capture.** It may be someone's conversation. Point `--check-sound` at a sound of your own.
 - **Never switch off, switch on or choose the real microphone.** The owner may be on a call on this very computer. Agents and tests only look at it.
