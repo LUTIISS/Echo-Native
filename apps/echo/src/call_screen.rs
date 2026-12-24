@@ -5,8 +5,8 @@ use std::collections::VecDeque;
 use echo_ai::chat::Problem;
 use echo_core::{Speaker, text};
 use egui::{
-    Align2, CursorIcon, FontId, Frame, Key, Margin, Modifiers, PointerButton, Rect, Response, Role, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
+    Align2, CursorIcon, FontId, Frame, Key, Margin, Modifiers, PointerButton, Rect, Role, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use crate::ai::{self, Purpose};
@@ -17,6 +17,7 @@ use crate::hotkey;
 use crate::i18n::{Strings, fill};
 use crate::markdown;
 use crate::microphone::{MuteControl, Wish};
+use crate::model_button::ModelButton;
 use crate::record::{self, Live, Warning, clock, warning, wave};
 use crate::rows;
 use crate::settings_window::Section;
@@ -924,22 +925,10 @@ fn model_row(app: &mut EchoApp, ui: &mut Ui) -> f32 {
     let t = app.t();
     let palette = colors(ui);
     let room = ui.available_width() - 2.0 * PAD;
-    // The list of the models has their names for people, and it is what the menu offers. Unless the settings were
-    // open, nobody has asked for it since Echo was started. So the row asks: once, and in the background.
-    if app.ai.state == ai::State::Unknown {
-        app.act(Action::CheckAi(None));
-    }
-    let name = ai::author(&app.settings, Purpose::Hints, &app.ai.state);
-    let spoken = fill(&t.hints_model, &[("name", &name)]);
     // With the edge of a card: the first hint lies right under the row, and the usual outline of a button is
     // hardly seen on the ground of the list.
-    let button = Button::new(&name, ButtonKind::Raised).small().on_card();
-    let button = button.opens(icons::CARET_DOWN, false).known_as("model", &spoken);
-    let wanted = button.width(ui);
-    // One model, or none at all: there is nothing to choose from, so the name is no button.
-    let is_only_one = matches!(&app.ai.state, ai::State::Ready(models) if models.len() < 2);
-    let alone = is_only_one.then(|| line(ui, &name, font(12.0, Weight::Medium), palette.secondary, room));
-    let width = alone.as_ref().map_or(wanted.min(room), |alone| alone.size().x);
+    let button = ModelButton::new(app, ui, Purpose::Hints, room).on_card();
+    let width = button.width;
     let known = app.talk.as_ref().and_then(Talk::known);
     let words = known.map(|known| line(ui, &knows(t, known), font(12.0, Weight::Regular), palette.secondary, room));
     // What does not fit next to the model stands under it.
@@ -947,29 +936,8 @@ fn model_row(app: &mut EchoApp, ui: &mut Ui) -> f32 {
     let row = strip(ui, if is_beside { ROW } else { ROW + GAP.y + LINE } + BELOW);
     let model = Rect::from_min_size(row.min + vec2(PAD, 0.0), vec2(width, ROW));
 
-    if let Some(alone) = alone {
-        let place = paint(ui.painter(), alone, Align2::LEFT_CENTER, model.left_center());
-        widgets::read_aloud(ui, place, "model", &spoken);
-    } else {
-        let response = button.show_in(ui, model);
-        // A try that has failed is made once more when somebody wants to see the list.
-        let opens = response.clicked() && !egui::Popup::is_id_open(ui.ctx(), widgets::popover_id(&response));
-        if opens && matches!(app.ai.state, ai::State::Broken(_)) {
-            app.act(Action::CheckAi(None));
-        }
-        let current = ai::model(&app.settings, Purpose::Hints);
-        let chosen = model_list(app, ui, &response, current.as_deref());
-        // The model that writes the hints already stays, and the call goes on with it undisturbed.
-        if let Some(model) = chosen.filter(|model| Some(model) != current.as_ref()) {
-            ai::choose(&mut app.settings, Purpose::Hints, model);
-            // The running call follows the settings, so it goes over to this model.
-            app.act(Action::SaveSettings);
-        }
-        if wanted > room {
-            // The whole name, for a pointer that rests on the one that was cut.
-            response.on_hover_text(&name);
-        }
-    }
+    // The model that is chosen there writes the next hint: the running call follows the settings.
+    button.show(app, ui, model);
 
     if let Some(words) = words {
         let left_center = if is_beside {
@@ -996,45 +964,6 @@ fn model_row(app: &mut EchoApp, ui: &mut Ui) -> f32 {
         }
     }
     row.bottom()
-}
-
-/// The list under the button with the name of the model: the models of the connection with the one in use marked,
-/// or a quiet line that says why there is nothing to choose from yet. Returns the model that was chosen.
-fn model_list(app: &EchoApp, ui: &Ui, button: &Response, current: Option<&str>) -> Option<String> {
-    const WIDTH: f32 = 240.0;
-    let t = app.t();
-    let mut chosen = None;
-    match &app.ai.state {
-        ai::State::Ready(models) if models.len() > ai::SHORT_LIST => {
-            // A service may have hundreds of models, and this runs with every picture of a call. So the list is
-            // put together only while somebody looks at it.
-            let is_wanted = button.clicked() || egui::Popup::is_id_open(ui.ctx(), widgets::popover_id(button));
-            let options = if is_wanted { ai::named(models) } else { Vec::new() };
-            let name = models.iter().find(|model| Some(model.id.as_str()) == current).map(|model| model.name.as_str());
-            let name = name.or(current).unwrap_or_default();
-            let align = egui::RectAlign::BOTTOM_START;
-            chosen = widgets::search_list(ui, button, 300.0, align, name, &t.ai_find_model, &options);
-        }
-        ai::State::Ready(models) => widgets::menu_below(button, WIDTH, |ui| {
-            for model in models {
-                let is_current = current == Some(model.id.as_str());
-                let mark = is_current.then_some(icons::CHECK);
-                if (MenuItem { selected: is_current, trailing: mark, ..MenuItem::new(&model.name) }).show(ui) {
-                    chosen = Some(model.id.clone());
-                    // A click closes a menu by itself. The Enter key does not.
-                    ui.close();
-                }
-            }
-        }),
-        ai::State::Unknown | ai::State::Checking => {
-            widgets::menu_below(button, WIDTH, |ui| widgets::menu_note(ui, &t.models_loading));
-        }
-        // Why there is no list, in the words that the settings use for it.
-        ai::State::Broken(problem) => widgets::menu_below(button, WIDTH, |ui| {
-            widgets::menu_note(ui, &ai::explain(problem, ai::service(&app.settings), t));
-        }),
-    }
-    chosen
 }
 
 /// What the model of a call knows besides the call itself, in words: "знает 12 документов и 6 созвонов".

@@ -101,6 +101,7 @@ fn a_call_from_the_first_click_to_its_summary() {
     assert_eq!(call.summary.as_ref().map(|summary| summary.text.as_str()), Some(ANSWER));
     // On a slow computer the call lasts longer, and more hints may have come by themselves.
     assert_eq!(call.notes[0].question, "А за сколько дней вы сделаете прототип?", "the hint is kept with the call");
+    assert_eq!(call.notes[0].model.as_deref(), Some("Claude Opus"), "and it says who has written it");
     assert!(call.audio_duration.is_some_and(|seconds| seconds > 2.0));
     assert!(screen.app().library.media_path(&call).is_some_and(|sound| sound.is_file()), "the sound is in the library");
     assert!(!folder.join("mic.wav").exists() && !folder.join("system.wav").exists(), "and the raw tracks are gone");
@@ -138,8 +139,9 @@ fn a_call_held_through_its_control_bar_from_the_first_click_to_the_library() {
     // Its button asks, the bar opens, and the answer is written into it while the call goes on.
     screen.click("Подсказать");
     assert!(screen.has("Свернуть пульт") && screen.has("Что сказать сейчас"));
-    screen.wait_for("the answer", |screen| screen.shows("Всё решили"));
-    assert!(screen.size().y > 150.0 && screen.has("Скопировать"), "{:?}", screen.size());
+    // The words come before the end of the answer, and only an answer that has ended can be copied.
+    screen.wait_for("the answer", |screen| screen.shows("Всё решили") && screen.has("Скопировать"));
+    assert!(screen.size().y > 150.0, "{:?}", screen.size());
     assert!(matches!(screen.app().call, Some(Call::Running(..))), "and the call is still being recorded");
 
     // The red button ends the call. The big window is back, and the call goes on to the library with its hint.

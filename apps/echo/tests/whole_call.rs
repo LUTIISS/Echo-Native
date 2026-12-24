@@ -131,7 +131,7 @@ fn from_the_first_word_to_the_summary() {
     let start = Instant::now();
     let material = || Material { entry: entry.clone(), library: library.clone(), project: project.clone() };
     study.summarize(material(), connection.clone(), "Claude".into(), || {});
-    study.ask("Что я обещал и к какому сроку?".into(), material(), connection, || {});
+    study.ask("Что я обещал и к какому сроку?".into(), material(), connection, "Claude".into(), || {});
     let mut finished = 0;
     while finished < 2 {
         assert!(start.elapsed() < Duration::from_secs(90));

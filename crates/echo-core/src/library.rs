@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 
+use crate::chat::Conversation;
 use crate::model::{Entry, Folder, Metadata, Note, Summary, Tag, new_id, now_iso};
 use crate::text;
 
@@ -64,6 +65,11 @@ impl Library {
         self.echo_dir().join("projects").join(format!("{folder}.json"))
     }
 
+    /// The conversation with a model about a folder with everything in it, or about all recordings.
+    fn chat_path(&self, folder: Option<&str>) -> PathBuf {
+        self.echo_dir().join("chats").join(format!("{}.json", folder.unwrap_or("all-recordings")))
+    }
+
     /// Calls recorded by Echo live in plain sight, one folder per call.
     pub fn recordings_dir(&self) -> PathBuf {
         self.root.join("Recordings")
@@ -114,8 +120,18 @@ impl Library {
 
     /// Stores a new entry and its readable copies.
     pub fn add(&self, entry: &Entry) -> Result<()> {
-        write_json(&self.entry_path(&entry.id), entry)?;
+        self.write_entry(entry)?;
         self.write_copies(entry)
+    }
+
+    /// Writes the file of an entry, with the authors of its notes beside the notes as well, where a version that
+    /// knows nothing of them keeps them: see `Entry::note_authors`.
+    fn write_entry(&self, entry: &Entry) -> Result<()> {
+        let authors = entry.authors();
+        if authors == entry.note_authors {
+            return write_json(&self.entry_path(&entry.id), entry);
+        }
+        write_json(&self.entry_path(&entry.id), &Entry { note_authors: authors, ..entry.clone() })
     }
 
     /// Applies a change to the entry as it is on disk now, so a stale copy in memory cannot undo newer edits.
@@ -123,7 +139,8 @@ impl Library {
         let _turn = take_turns();
         let mut entry = self.entry(id)?;
         change(&mut entry);
-        write_json(&self.entry_path(id), &entry)?;
+        entry.note_authors = entry.authors();
+        self.write_entry(&entry)?;
         Ok(entry)
     }
 
@@ -212,6 +229,36 @@ impl Library {
 
     pub fn delete_note(&self, id: &str, note: &Note) -> Result<Entry> {
         self.update(id, |entry| entry.delete_note(note))
+    }
+
+    // Conversations
+
+    /// The conversation about a folder, or about all recordings. Empty if there was none yet, and also if its file
+    /// cannot be read: then the file is left as it is until something new is to be kept.
+    pub fn conversation(&self, folder: Option<&str>) -> Conversation {
+        let path = self.chat_path(folder);
+        if !path.exists() {
+            return Conversation::default();
+        }
+        read_json(&path).unwrap_or_else(|error| {
+            log::warn!("no conversation from {}: {error:#}", path.display());
+            Conversation::default()
+        })
+    }
+
+    /// Keeps a conversation. One without a single question leaves no file behind.
+    pub fn save_conversation(&self, folder: Option<&str>, conversation: &Conversation) -> Result<()> {
+        let path = self.chat_path(folder);
+        if path.exists() && read_json::<Conversation>(&path).is_err() {
+            // A damaged file is never written over. It is put aside, where somebody may still read it.
+            move_file(&path, &path.with_extension("damaged"));
+        }
+        if conversation.turns.is_empty() {
+            remove_file(&path);
+            return Ok(());
+        }
+        fs::create_dir_all(path.parent().context("no folder for conversations")?)?;
+        write_json(&path, conversation)
     }
 
     /// Deletes the entry with everything Echo made for it. A file the user dropped in stays where it is.
@@ -415,6 +462,8 @@ impl Library {
         }
         for id in &ids {
             remove_file(&self.project_path(id));
+            // A conversation about a folder that is gone could never be opened again.
+            remove_file(&self.chat_path(Some(id)));
         }
         self.update_metadata(|meta| {
             meta.folders.retain(|f| !ids.contains(&f.id));
@@ -450,6 +499,8 @@ fn whole(mut entry: Entry) -> Entry {
     if !entry.file_name.is_ascii() {
         entry.file_name = crate::text::composed(&entry.file_name);
     }
+    // An older version may have saved the recording since its notes were written.
+    entry.recall_authors();
     entry
 }
 

@@ -190,6 +190,7 @@ fn transcribe_file(job: &Job, path: &Path, scratch: &Scratch, send: &dyn Fn(Even
         summary: None,
         notes: Vec::new(),
         in_project_memory: true,
+        note_authors: std::collections::BTreeMap::new(),
         extra: serde_json::Map::new(),
     };
     fill(&mut entry, transcript, started);

@@ -110,15 +110,18 @@ fn with_summary(screen: &mut Screen) {
             "А что с фотографиями?",
             "Галерея теперь листается прямо в карточке.\n\n- Открывается крупно по нажатию\n- Картинки грузятся по одной",
             Some(571.0),
+            "Claude Opus",
         ),
         (
             "Какие задачи на мне?",
             "Две:\n\n1. Макеты и список вопросов для теста **к четвергу** [17:44]\n2. Поправить два оттенка [21:41]",
             None,
+            "Claude Sonnet",
         ),
     ];
-    for (question, answer, at) in notes {
-        library.add_note(&id(1), Note { question: question.into(), answer: answer.into(), at }).unwrap();
+    for (question, answer, at, model) in notes {
+        let note = Note { question: question.into(), answer: answer.into(), at, model: Some(model.into()) };
+        library.add_note(&id(1), note).unwrap();
     }
     screen.act(Action::OpenLibrary);
 }
@@ -1360,6 +1363,156 @@ fn the_overview_in_every_language() {
             screen.harness.set_size(MIN_SIZE);
             season::counted(&mut screen);
             screen.save_any(&format!("lang-{code}-overview-{place}-small"));
+        }
+    }
+}
+
+/// A conversation about the project "Работа" as it was left the day before: two questions with their answers,
+/// who wrote them, and the recordings whose places the model was given.
+fn a_conversation(screen: &mut Screen) {
+    use echo_core::chat::{Conversation, Source, Turn};
+    let source = |entry: u32, name: &str, created: &str, at: f64| Source {
+        entry: id(entry),
+        name: name.into(),
+        created_at: created.into(),
+        at,
+    };
+    let first = Turn {
+        question: "Что решили по карточке товара?".into(),
+        answer: "Берём **первый вариант**: цена и кнопка всегда на экране, даже когда человек листает отзывы. \
+                 Второй проверим на маленькой группе пользователей.\n\n\
+                 - Макеты и список вопросов для теста будут к четвергу.\n\
+                 - Галерея листается прямо в карточке, а по нажатию открывается крупно."
+            .into(),
+        model: Some("Claude Opus".into()),
+        asked_at: "2026-12-21T12:05:00.000Z".into(),
+        sources: vec![source(1, "Созвон по редизайну", "2026-12-22T09:30:00.000Z", 946.0)],
+        ..Turn::default()
+    };
+    let second = Turn {
+        question: "А что мешает выпустить раньше?".into(),
+        answer: "Две вещи:\n\n1. Контраст серых подписей проходит проверку не везде, два оттенка надо поправить.\n\
+                 2. На планёрке договорились сначала закрыть задачи прошлого спринта."
+            .into(),
+        model: Some("Claude Sonnet".into()),
+        asked_at: "2026-12-21T12:07:00.000Z".into(),
+        sources: vec![
+            source(1, "Созвон по редизайну", "2026-12-22T09:30:00.000Z", 1182.0),
+            source(6, "Планёрка", "2026-12-07T08:00:00.000Z", 120.0),
+        ],
+        ..Turn::default()
+    };
+    let conversation = Conversation { turns: vec![first, second], ..Conversation::default() };
+    screen.app().library.save_conversation(Some(&id(901)), &conversation).unwrap();
+}
+
+/// Waits until the conversation about the chosen folder is on the screen, with what its model knows.
+fn chat_is_open(screen: &mut Screen) {
+    screen.settle();
+    screen.wait("the conversation", |app| {
+        let scope = app.sidebar.folder.clone();
+        app.access == Access::Open && app.chat.thread(&scope).is_some() && !app.chat.is_busy()
+    });
+}
+
+/// "Чат" in both themes: without a model, with nothing asked yet, a conversation that was kept, an answer that is
+/// being written and one that failed, a question of several lines, and the smallest window.
+#[test]
+fn the_chat_in_both_themes() {
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let mut screen = Screen::new(dark);
+        screen.app().chat.now = || "2026-12-22T12:00:00.000Z".to_owned();
+        screen.act(Action::Switch(Mode::Chat));
+        chat_is_open(&mut screen);
+        screen.save(&format!("chat-no-model-{theme}"));
+
+        connected(&mut screen);
+        projects(&mut screen, &[901]);
+        sum_up(&mut screen, &[1, 6]);
+        screen.act(Action::Choose(Some(id(901))));
+        chat_is_open(&mut screen);
+        assert!(screen.has("Что решили в прошлый раз?"));
+        screen.save(&format!("chat-empty-{theme}"));
+
+        // The conversation of yesterday is on the disk: another start of Echo finds it.
+        a_conversation(&mut screen);
+        screen.act(Action::OpenLibrary);
+        chat_is_open(&mut screen);
+        assert!(screen.shows("Берём первый вариант"));
+        screen.save(&format!("chat-{theme}"));
+
+        // The stand-in begins this answer and never ends it.
+        screen.act(Action::AskChat("Tell me a long story about the prototype".into()));
+        screen.wait("the first words", |app| {
+            let thread = app.chat.thread(&Some(id(901)));
+            thread.and_then(|thread| thread.asking.as_ref()).is_some_and(|asking| asking.text == "Once")
+        });
+        screen.save(&format!("chat-writing-{theme}"));
+        screen.act(Action::StopChat);
+        // And this one it refuses, the way a used-up subscription does.
+        screen.act(Action::AskChat("What is my limit?".into()));
+        screen.wait("the refusal", |app| {
+            let thread = app.chat.thread(&Some(id(901)));
+            thread.and_then(|thread| thread.asking.as_ref()).is_some_and(|asking| asking.problem.is_some())
+        });
+        screen.save(&format!("chat-failed-{theme}"));
+
+        // The models of the connection are listed above the button, which stands at the foot of the screen.
+        screen.click("Модель для ответов: Claude Opus");
+        screen.harness.get_by_label("Sonnet").hover();
+        screen.settle();
+        screen.save(&format!("chat-models-{theme}"));
+        screen.press(egui::Key::Escape);
+
+        // A question of several lines makes its field higher.
+        screen.harness.get_all_by_role(egui::accesskit::Role::MultilineTextInput).last().unwrap().focus();
+        screen.settle();
+        screen.type_text("Сравни два варианта карточки:\nчто говорили про цену,\nа что про фотографии?");
+        screen.save(&format!("chat-typing-{theme}"));
+        screen.harness.set_size(MIN_SIZE);
+        chat_is_open(&mut screen);
+        screen.save_any(&format!("chat-small-{theme}"));
+
+        // The model cannot be reached: the reason stands above the field. And a conversation without any model
+        // can still be read.
+        screen.harness.set_size(egui::vec2(1300.0, 750.0));
+        screen.act(Action::NewChat);
+        screen.click("Начать новый");
+        chat_is_open(&mut screen);
+        a_conversation(&mut screen);
+        screen.act(Action::OpenLibrary);
+        chat_is_open(&mut screen);
+        screen.app().ai.state = State::Broken(Problem::SignedOut);
+        screen.settle();
+        screen.save(&format!("chat-unreachable-{theme}"));
+        screen.app().settings.ai.service = None;
+        screen.settle();
+        screen.save(&format!("chat-read-only-{theme}"));
+    }
+}
+
+/// "Чат" in the four languages and both places of the navigation, in a window of the usual size and in the
+/// smallest one. The dark theme has the navigation on the left here, and the light one has it at the top.
+#[test]
+fn the_chat_in_every_language() {
+    for (language, code, _) in Language::ALL {
+        for (navigation, place) in [(Navigation::Left, "left"), (Navigation::Top, "top")] {
+            let mut screen = Screen::with_navigation(navigation == Navigation::Left, common::installed(), navigation);
+            screen.app().language = language;
+            connected(&mut screen);
+            projects(&mut screen, &[901]);
+            sum_up(&mut screen, &[1, 6]);
+            screen.act(Action::Choose(Some(id(901))));
+            screen.act(Action::Switch(Mode::Chat));
+            chat_is_open(&mut screen);
+            screen.save(&format!("lang-{code}-chat-{place}-empty"));
+            a_conversation(&mut screen);
+            screen.act(Action::OpenLibrary);
+            chat_is_open(&mut screen);
+            screen.save(&format!("lang-{code}-chat-{place}"));
+            screen.harness.set_size(MIN_SIZE);
+            chat_is_open(&mut screen);
+            screen.save_any(&format!("lang-{code}-chat-{place}-small"));
         }
     }
 }

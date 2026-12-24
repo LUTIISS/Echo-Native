@@ -608,6 +608,14 @@ pub fn text_area(ui: &mut Ui, rect: Rect, id: &str, text: &mut String, hint: &st
     boxed(ui, rect, id, edit, 14.0)
 }
 
+/// Like [`text_area`], for a message that Enter sends: Shift with Enter begins a new line. Whoever shows the
+/// field looks for the Enter key itself.
+pub fn message_area(ui: &mut Ui, rect: Rect, id: &str, text: &mut String, hint: &str) -> Response {
+    let breaks = egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter);
+    let edit = egui::TextEdit::multiline(text).hint_text(hint).desired_rows(1).return_key(breaks);
+    boxed(ui, rect, id, edit, 14.0)
+}
+
 fn boxed(ui: &mut Ui, rect: Rect, id: &str, edit: egui::TextEdit, size: f32) -> Response {
     let palette = colors(ui);
     let id = ui.scope_id().with(("input", id));

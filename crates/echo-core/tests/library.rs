@@ -157,7 +157,7 @@ fn a_damaged_file_is_skipped_and_never_overwritten() {
 fn an_interrupted_call_is_found_at_the_next_start() {
     let (_dir, library) = library();
     let dir = new_recording_dir(&library, "Созвон").unwrap();
-    let hint = Note { question: "Когда?".into(), answer: "В пятницу".into(), at: Some(4.0) };
+    let hint = Note { question: "Когда?".into(), answer: "В пятницу".into(), at: Some(4.0), model: None };
     let words = Segment {
         id: "s".into(),
         start_time: 2.0,
@@ -204,7 +204,7 @@ fn a_summary_travels_with_its_entry() {
     library.set_summary("a", summary("Новые")).unwrap();
     assert_eq!(fs::read_to_string(dir.join("Итоги_summary.md")).unwrap(), "Новые");
 
-    let note = |question: &str| Note { question: question.into(), answer: "Да".into(), at: None };
+    let note = |question: &str| Note { question: question.into(), answer: "Да".into(), at: None, model: None };
     library.add_note("a", note("раз")).unwrap();
     library.add_note("a", note("два")).unwrap();
     assert_eq!(library.delete_note("a", &note("раз")).unwrap().notes, [note("два")]);
@@ -233,7 +233,8 @@ fn changes_from_different_threads_do_not_undo_each_other() {
             let library = &library;
             scope.spawn(move || {
                 for note in 0..10 {
-                    let note = Note { question: format!("{thread}.{note}"), answer: String::new(), at: None };
+                    let note =
+                        Note { question: format!("{thread}.{note}"), answer: String::new(), at: None, model: None };
                     library.add_note("a", note).unwrap();
                 }
             });
@@ -469,7 +470,7 @@ fn an_entry_that_cannot_be_read_is_never_changed() {
     assert_eq!(ids, ["good"]);
 
     let summary = Summary { text: "Итоги".into(), model: "Claude".into(), created_at: "2026-12-22".into() };
-    let note = Note { question: "?".into(), answer: "!".into(), at: None };
+    let note = Note { question: "?".into(), answer: "!".into(), at: None, model: None };
     for (id, content) in damaged {
         assert!(format!("{:#}", library.entry(id).unwrap_err()).contains("is damaged"), "{id}");
         assert!(library.rename(id, "new.m4a").is_err(), "{id}");
@@ -753,7 +754,7 @@ fn everything_that_happens_to_an_entry_at_once_arrives() {
         scope.spawn(|| library.move_to_folder("a", Some(&folder.id)).unwrap());
         for note in 0..10 {
             scope.spawn(move || {
-                let note = Note { question: format!("{note}"), answer: String::new(), at: None };
+                let note = Note { question: format!("{note}"), answer: String::new(), at: None, model: None };
                 library.add_note("a", note).unwrap()
             });
         }
@@ -943,7 +944,9 @@ fn a_recording_taken_out_of_the_memory_says_so_in_its_file_and_one_that_is_in_sa
     library.rename("a", "Итоги.m4a").unwrap();
     library.set_tags("a", vec!["tag".into()]).unwrap();
     summed_up(&library, "a");
-    library.add_note("a", Note { question: "Когда?".into(), answer: "В пятницу".into(), at: None }).unwrap();
+    library
+        .add_note("a", Note { question: "Когда?".into(), answer: "В пятницу".into(), at: None, model: None })
+        .unwrap();
     let after = stored();
     assert_eq!((&after["inProjectMemory"], &after["futureField"]), (&false.into(), &untouched["futureField"]));
     assert!(!library.entry("a").unwrap().in_project_memory);
@@ -1255,4 +1258,109 @@ fn a_name_is_the_same_name_however_its_letters_were_put_together() {
     let second = library.create_folder(&apart("Матвей"), None).unwrap();
     assert_eq!(first.name, "Матвей");
     assert_eq!(second.name, "Матвей 2");
+}
+
+/// A note says who wrote its answer. A version of Echo from before that reads a note as it knew it, question,
+/// answer and moment, and writes it back that way: what it does not know inside a note is gone then. Beside the
+/// notes it keeps every field it does not know, so the authors are written down there as well.
+#[test]
+fn who_wrote_a_note_survives_a_version_of_echo_that_does_not_know_about_it() {
+    let (_dir, library) = library();
+    add(&library, "a", "talk.m4a");
+    let file = library.root().join(".echo/a.json");
+    let stored = || serde_json::from_slice::<serde_json::Value>(&fs::read(&file).unwrap()).unwrap();
+    let note = |question: &str, answer: &str, model: Option<&str>| Note {
+        question: question.into(),
+        answer: answer.into(),
+        at: None,
+        model: model.map(str::to_owned),
+    };
+    // Notes without an author are stored as they always were: nothing new is in the file.
+    library.add_note("a", note("Когда?", "В пятницу", None)).unwrap();
+    assert!(stored().get("noteAuthors").is_none() && stored()["notes"][0].get("model").is_none());
+    library.add_note("a", note("Кто?", "Марина", Some("Claude Opus"))).unwrap();
+    library.add_note("a", note("Сколько?", "Двенадцать дней", Some("Claude Sonnet"))).unwrap();
+    assert_eq!(stored()["notes"][1]["model"], "Claude Opus");
+    let authors = stored()["noteAuthors"].as_object().expect("the authors beside the notes").clone();
+    assert_eq!(authors.len(), 2, "one for each note that has one: {authors:?}");
+    let by = |library: &Library| -> Vec<Option<String>> {
+        library.entry("a").unwrap().notes.into_iter().map(|note| note.model).collect()
+    };
+    assert_eq!(by(&library), [None, Some("Claude Opus".to_owned()), Some("Claude Sonnet".to_owned())]);
+
+    // The older version saves the recording: it drops what it does not know in a note, and deletes a note too.
+    let mut old = stored();
+    let notes = old["notes"].as_array_mut().unwrap();
+    notes.iter_mut().for_each(|note| drop(note.as_object_mut().unwrap().remove("model")));
+    notes.remove(0);
+    old["fileName"] = "Разговор.m4a".into();
+    fs::write(&file, old.to_string()).unwrap();
+    // Each note that is left has its author again, in the list of all recordings as well.
+    assert_eq!(by(&library), [Some("Claude Opus".to_owned()), Some("Claude Sonnet".to_owned())]);
+    let listed: Vec<Option<String>> = library.entries()[0].notes.iter().map(|note| note.model.clone()).collect();
+    assert_eq!(listed, by(&library));
+    assert_eq!(library.entry("a").unwrap().file_name, "Разговор.m4a", "and what that version changed is kept");
+
+    // The next change of this version writes the authors into the notes again, and forgets a note that is gone.
+    let gone = note("Кто?", "Марина", Some("Claude Opus"));
+    library.delete_note("a", &gone).unwrap();
+    assert_eq!(stored()["notes"][0]["model"], "Claude Sonnet");
+    assert_eq!(stored()["noteAuthors"].as_object().unwrap().len(), 1);
+    assert_eq!(stored()["futureField"], serde_json::json!({"keep": true}), "the field of another version is there");
+    // A note that says the same as another one was written by the same author, whoever is asked.
+    library.add_note("a", note("Сколько?", "Двенадцать дней", None)).unwrap();
+    assert_eq!(by(&library), [Some("Claude Sonnet".to_owned()), Some("Claude Sonnet".to_owned())]);
+}
+
+/// The conversation with a model about a folder, or about all recordings, lies in the library next to its
+/// recordings, one file for each.
+#[test]
+fn a_conversation_is_kept_in_the_library_and_gone_with_its_last_question_or_its_folder() {
+    use echo_core::chat::{Conversation, Source, Turn};
+    let (_dir, library) = library();
+    add(&library, "a", "talk.m4a");
+    let folder = library.create_folder("Работа", None).unwrap();
+    let chats = library.root().join(".echo/chats");
+    assert_eq!(library.conversation(None), Conversation::default(), "nothing was asked yet");
+    assert!(!chats.exists(), "and looking for a conversation leaves nothing behind");
+
+    let source =
+        Source { entry: "a".into(), name: "talk".into(), created_at: "2026-12-22T09:30:00.000Z".into(), at: 2.5 };
+    let turn = Turn {
+        question: "Что решили?".into(),
+        answer: "Берём **первый** вариант.".into(),
+        model: Some("Claude Opus".into()),
+        asked_at: "2026-12-22T12:00:00.000Z".into(),
+        sources: vec![source],
+        ..Turn::default()
+    };
+    let about_all = Conversation { turns: vec![turn.clone()], ..Conversation::default() };
+    let about_folder = Conversation { turns: vec![turn.clone(), turn], ..Conversation::default() };
+    library.save_conversation(None, &about_all).unwrap();
+    library.save_conversation(Some(&folder.id), &about_folder).unwrap();
+    assert_eq!(library.conversation(None), about_all);
+    assert_eq!(library.conversation(Some(&folder.id)), about_folder);
+    let mut files: Vec<String> =
+        fs::read_dir(&chats).unwrap().flatten().map(|file| file.file_name().to_string_lossy().into_owned()).collect();
+    files.sort();
+    let mut expected = [format!("{}.json", folder.id), "all-recordings.json".to_owned()];
+    expected.sort();
+    assert_eq!(files, expected, "and no file that was left over");
+    // The recordings are still the recordings: a conversation is no entry.
+    assert_eq!(library.entries().len(), 1);
+
+    // A conversation without a question leaves no file, and a folder that is deleted takes its conversation along.
+    library.save_conversation(None, &Conversation::default()).unwrap();
+    assert!(!chats.join("all-recordings.json").exists());
+    library.delete_folder(&folder.id).unwrap();
+    assert!(!chats.join(format!("{}.json", folder.id)).exists());
+    assert_eq!(library.conversation(Some(&folder.id)), Conversation::default());
+
+    // A file that cannot be read is no conversation, and is put aside before a new one takes its place.
+    fs::write(chats.join("all-recordings.json"), "{ not a conversation").unwrap();
+    assert_eq!(library.conversation(None), Conversation::default());
+    assert!(chats.join("all-recordings.json").exists(), "reading changes nothing");
+    library.save_conversation(None, &about_all).unwrap();
+    assert_eq!(library.conversation(None), about_all);
+    assert_eq!(fs::read_to_string(chats.join("all-recordings.damaged")).unwrap(), "{ not a conversation");
 }

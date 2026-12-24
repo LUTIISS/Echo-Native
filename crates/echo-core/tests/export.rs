@@ -145,14 +145,18 @@ fn the_summary_and_the_questions_follow_the_conversation_in_markdown() {
             question: "Какой срок у прототипа?".into(),
             answer: "Двенадцать рабочих дней [01:02].".into(),
             at: None,
+            model: None,
         },
         // A hint during the call: one that answers the others, and one that the user asked for with the button.
         Note {
             question: "А что *с оплатой*?".into(),
             answer: "- Оплата после макетов.\n- Счёт в пятницу.".into(),
             at: Some(754.0),
+            model: None,
         },
-        Note { question: String::new(), answer: "Спросить про сроки.".into(), at: Some(3725.9) },
+        Note {
+            question: String::new(), answer: "Спросить про сроки.".into(), at: Some(3725.9), model: None
+        },
     ];
     let studied = Entry { summary: Some(summary), notes, ..call() };
     let markdown = export::markdown(&studied, &WORDS);

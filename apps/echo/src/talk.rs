@@ -442,7 +442,10 @@ impl Talk {
         };
         let is_kept = |hint: &Hint| hint.is_visible() && hint.has_text();
         let hints = self.hints.into_iter().filter(is_kept);
-        let notes = hints.map(|hint| Note { question: title(hint.kind), answer: hint.answer, at: Some(hint.at) });
+        // Who wrote a hint is known to the window, which adds it: see `ai::Authors`.
+        let note =
+            |hint: Hint| Note { question: title(hint.kind), answer: hint.answer, at: Some(hint.at), model: None };
+        let notes = hints.map(note);
         (self.text.phrases, notes.collect())
     }
 

@@ -814,7 +814,12 @@ fn the_tab_of_the_questions_says_how_many_notes_are_kept() {
     let library = screen.app().library.clone();
     for question in ["Что решили?", "Какие сроки?"] {
         library
-            .add_note(&id(1), Note { question: question.into(), answer: "Берём первый вариант.".into(), at: None })
+            .add_note(
+                &id(1),
+                Note {
+                    question: question.into(), answer: "Берём первый вариант.".into(), at: None, model: None
+                },
+            )
             .unwrap();
     }
     screen.act(Action::OpenLibrary);

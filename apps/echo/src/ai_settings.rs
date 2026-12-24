@@ -125,14 +125,14 @@ fn status(app: &mut EchoApp, ui: &mut Ui, service: Service) {
 /// What the model is used for.
 fn help(app: &mut EchoApp, ui: &mut Ui, models: &[Model]) {
     let t = app.t();
-    let labels = [&t.ai_hints_model, &t.ai_summary_model, &t.ai_auto_hints, &t.ai_auto_summary];
+    let labels = [&t.ai_hints_model, &t.ai_summary_model, &t.ai_answers_model, &t.ai_auto_hints, &t.ai_auto_summary];
     card(ui, &labels.map(String::as_str), |ui, index, place| {
         let end = pos2(place.right(), place.center().y);
         let toggle = match index {
-            2 => &mut app.settings.ai.auto_hints,
-            3 => &mut app.settings.ai.auto_summary,
+            3 => &mut app.settings.ai.auto_hints,
+            4 => &mut app.settings.ai.auto_summary,
             _ => {
-                let purpose = if index == 0 { Purpose::Hints } else { Purpose::Summary };
+                let purpose = [Purpose::Hints, Purpose::Summary, Purpose::Answers][index];
                 let current = ai::model(&app.settings, purpose);
                 if let Some(model) = choose(ui, field(place), labels[index], current.as_deref(), models, t) {
                     ai::choose(&mut app.settings, purpose, model);

@@ -92,15 +92,26 @@ pub(super) fn passages(text: &str) -> Vec<Range<usize>> {
 }
 
 fn stems(text: &str) -> Vec<String> {
-    let (russian, english) = (Stemmer::create(Algorithm::Russian), Stemmer::create(Algorithm::English));
+    stemmed(text).into_iter().map(|(_, stem)| stem).collect()
+}
+
+/// The words of a text that say what it is about, in small letters, each with its stem. Also for whoever looks
+/// for those words elsewhere, as the chat about a project does in the text of its recordings.
+pub(crate) fn stemmed(text: &str) -> Vec<(String, String)> {
     words(text)
         .map(|word| word.to_lowercase().replace('ё', "е"))
         .filter(|word| !COMMON.contains(&word.as_str()))
         .map(|word| {
-            let stemmer = if word.is_ascii() { &english } else { &russian };
-            stemmer.stem(&word).into_owned()
+            let stem = stem(&word);
+            (word, stem)
         })
         .collect()
+}
+
+/// The stem of one word that is written in small letters, with "е" for "ё".
+pub(crate) fn stem(word: &str) -> String {
+    let language = if word.is_ascii() { Algorithm::English } else { Algorithm::Russian };
+    Stemmer::create(language).stem(word).into_owned()
 }
 
 fn words(text: &str) -> impl Iterator<Item = &str> {

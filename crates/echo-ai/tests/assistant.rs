@@ -192,6 +192,57 @@ fn after_a_failed_answer_the_next_question_tells_everything_again() {
     assert_eq!(said(&last), ["Отвечай коротко", all]);
 }
 
+/// In a chat the questions build on each other. A conversation that has to begin anew, here after a failure, is
+/// told what was asked and answered before, so the next question can still say "and the second one?".
+#[test]
+fn a_chat_that_begins_anew_is_told_what_was_asked_and_answered_before() {
+    let missing = Reply::new(404, [r#"{"error":{"message":"The model `test-model` does not exist"}}"#]);
+    let replies = vec![openai(&["Берём ", "первый."]).into(), missing, openai(&["Второй дороже."]).into()];
+    let (address, requests) = serve(replies);
+    let mut assistant = Assistant::conversing(role(Service::OpenAi, address, "Проект: карточка товара."), || {});
+    let first = assistant.ask("(Места из записей: вариантов два)\n".into(), "Какой вариант берём?".into());
+    assert_eq!(answer(&assistant, first).unwrap(), "Берём первый.");
+    let failed = assistant.ask(String::new(), "А почему?".into());
+    assert!(answer(&assistant, failed).is_err());
+    let next = assistant.ask("(Места из записей: второй дороже)\n".into(), "А чем плох второй?".into());
+    assert_eq!(answer(&assistant, next).unwrap(), "Второй дороже.");
+
+    let requests: Vec<Request> = requests.try_iter().collect();
+    // While the conversation goes on, the model remembers by itself, and nothing is told twice.
+    assert_eq!(
+        said(&requests[1])[1..],
+        [
+            "Проект: карточка товара.\n\n(Места из записей: вариантов два)\n\nКакой вариант берём?",
+            "Берём первый.",
+            "\n\nА почему?",
+        ]
+    );
+    // After the failure it begins anew: with the background, the places, and the question that was answered.
+    let all = "Проект: карточка товара.\n\n(Места из записей: вариантов два)\n\n\
+               I asked: Какой вариант берём?\nYou answered: Берём первый.\n\
+               (Места из записей: второй дороже)\n\nА чем плох второй?";
+    assert_eq!(said(&requests[2]), ["Отвечай коротко", all]);
+    // The question that failed has no answer, and is not told as if it had one.
+    assert!(!all.contains("А почему?"));
+}
+
+/// During a call the transcript is all that a conversation has to be told again. The hints are not a part of it.
+#[test]
+fn the_hints_of_a_call_are_not_told_again_when_its_conversation_begins_anew() {
+    let missing = Reply::new(404, [r#"{"error":{"message":"The model `test-model` does not exist"}}"#]);
+    let (address, requests) = serve(vec![openai(&["Скажите: да"]).into(), missing, openai(&["Готово"]).into()]);
+    let mut assistant = Assistant::new(role(Service::OpenAi, address, "Договор: 12 дней."), || {});
+    let first = assistant.ask("[00:01] Others: Здравствуйте\n".into(), "hint".into());
+    assert_eq!(answer(&assistant, first).unwrap(), "Скажите: да");
+    let failed = assistant.ask(String::new(), "hint".into());
+    assert!(answer(&assistant, failed).is_err());
+    let next = assistant.ask("[00:05] Others: Вы меня слышите?\n".into(), "hint".into());
+    assert_eq!(answer(&assistant, next).unwrap(), "Готово");
+    let last = requests.try_iter().last().unwrap();
+    let all = "Договор: 12 дней.\n\n[00:01] Others: Здравствуйте\n[00:05] Others: Вы меня слышите?\n\nhint";
+    assert_eq!(said(&last), ["Отвечай коротко", all]);
+}
+
 /// What can be known without asking anybody is told at once, and again with every question.
 #[test]
 fn what_is_missing_is_told_before_the_first_question() {

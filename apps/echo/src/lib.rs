@@ -5,6 +5,7 @@ mod ai_settings;
 pub mod app;
 pub mod bar;
 mod call_screen;
+pub mod chat;
 mod chooser;
 mod drop_zone;
 pub mod export;
@@ -18,6 +19,7 @@ mod media;
 #[cfg(target_os = "macos")]
 pub mod menu;
 pub mod microphone;
+mod model_button;
 pub mod overview;
 mod player;
 mod processing;

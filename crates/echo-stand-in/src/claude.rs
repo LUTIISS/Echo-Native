@@ -16,7 +16,9 @@
 //! request to stop, and then never ends by itself), `talk on` (writes for 25 seconds and hears nothing meanwhile, not
 //! even the request to stop), `fall asleep` (answers, and then reads nothing for a minute), `answer and leave` (ends
 //! quietly after its answer), `half a line`, `crash loudly`, `signed out`, `used up`, `went wrong`, `went wrong
-//! without a word`, and `hold on to <address>` (keeps a connection there for as long as it lives).
+//! without a word`, `hold on to <address>` (keeps a connection there for as long as it lives), `which turn` (the
+//! number of this message in the conversation of this program, as `turn N`), and `used up unless sonnet` (refuses
+//! like a used-up subscription, unless the program was started with a model called `sonnet`).
 //!
 //! Files next to the program: `claude-answer`, see above. With `signed-out` nobody is signed in. With `old-version`
 //! the program does not know `auth status` yet.
@@ -71,6 +73,12 @@ pub fn run(arguments: &[String]) -> i32 {
                 answer(&std::fs::read_to_string(file).unwrap_or_default());
             }
             "which folder" => answer(&std::env::current_dir().unwrap_or_default().to_string_lossy()),
+            // A conversation that has gone on in this program says so: its questions are numbered.
+            "which turn" => answer(&format!("turn {}", turn + 1)),
+            "used up unless sonnet" if after(arguments, "--model") != Some("sonnet") => {
+                say(r#"{"type":"result","is_error":true,"result":"You have hit your limit"}"#);
+            }
+            "used up unless sonnet" => answer("Sonnet has room"),
             // When the connection is bad, the real program asks again and passes the answer on in one piece.
             "in one piece" => say(r#"{"type":"result","is_error":false,"result":"All of it"}"#),
             "say nothing" => say(r#"{"type":"result","is_error":false,"result":""}"#),
@@ -199,8 +207,9 @@ fn the_real_way() {
     say(r#"{"type":"result","subtype":"success","is_error":false,"result":"Hello","duration_ms":12}"#);
 }
 
-/// What a message asks this program to do: the words after `stand-in, `. A question that was stopped before it was sent
-/// comes along with the next one, so the last wish is what counts.
+/// What a message asks this program to do: the words after `stand-in, `. A message may bring along what was said
+/// before it, wishes and all, or a question that was stopped before it was sent. The question itself comes last, so the
+/// last wish is the one that counts.
 pub fn wish(line: &str) -> &str {
     let Some((_, rest)) = line.rsplit_once("stand-in, ") else { return "" };
     let end = rest.find(|letter: char| !(letter.is_ascii_lowercase() || letter == ' ')).unwrap_or(rest.len());

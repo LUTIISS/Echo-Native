@@ -230,6 +230,10 @@ strings! {
     overview_record_call, overview_none_in_period, overview_none_hint, overview_show_all_time, overview_counting,
     // Hints that come by themselves, and a call whose text is there before its sound.
     bar_listening, hints_looking, sound_on_its_way,
+    // The chat about a project, and the model that writes answers.
+    mode_chat, chat_new, chat_new_title, chat_new_text, chat_new_action, chat_ask_folder, chat_ask_all,
+    chat_empty_hint, chat_suggest_decided, chat_suggest_tasks, chat_suggest_prepare, chat_needs_ai,
+    chat_knows_nothing, chat_searches, chat_stop, chat_from, chat_open_source, answers_model, ai_answers_model,
 }
 
 /// Spoken languages offered for transcription, by Whisper's codes.

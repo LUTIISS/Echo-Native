@@ -86,7 +86,9 @@ struct Span<'a> {
     time: Option<f64>,
 }
 
-fn spans(text: &str) -> Vec<Span<'_>> {
+/// The pieces of a line, each with one look. Where moments lead nowhere they stay what was written, brackets and
+/// all.
+fn pieces(text: &str, has_moments: bool) -> Vec<Span<'_>> {
     let mut spans = Vec::new();
     let (mut bold, mut italic, mut code) = (false, false, false);
     let mut start = 0;
@@ -106,7 +108,7 @@ fn spans(text: &str) -> Vec<Span<'_>> {
             || (rest.starts_with('_') && (italic || before.is_none_or(|b| !b.is_alphanumeric())))
         {
             length = 1;
-        } else if let Some((size, moment)) = moment(rest) {
+        } else if let Some((size, moment)) = moment(rest).filter(|_| has_moments) {
             (length, time) = (size, Some(moment));
         }
         if length == 0 {
@@ -159,22 +161,39 @@ fn parse_time(text: &str) -> Option<f64> {
 
 /// Shows a text, and returns what was clicked.
 pub fn show(ui: &mut Ui, text: &str, size: f32) -> Option<Click> {
-    draw(ui, text, size, 1.5, false)
+    draw(ui, text, size, 1.5, Special::Nothing)
+}
+
+/// Shows a text like [`show`], with nothing in it that could be clicked. For an answer about several recordings:
+/// nobody could say which of them a moment belongs to, or whose task a box would tick. So a moment is the words
+/// that were written, and a box only says whether its task is done.
+pub fn words(ui: &mut Ui, text: &str, size: f32) {
+    draw(ui, text, size, 1.5, Special::ReadOnly);
 }
 
 /// Like [`show`], on lines of a given height: where a mockup says how far apart they are.
 pub fn show_on_lines(ui: &mut Ui, text: &str, size: f32, line_height: f32) -> Option<Click> {
-    draw(ui, text, size, line_height / size, false)
+    draw(ui, text, size, line_height / size, Special::Nothing)
 }
 
 /// Shows a list of tasks like [`show`], with a line through the words of every task that is done. Among tasks that
 /// are still to do, that is how the one that was just ticked is told from the others.
 pub fn tasks(ui: &mut Ui, text: &str, size: f32) -> Option<Click> {
-    draw(ui, text, size, 1.5, true)
+    draw(ui, text, size, 1.5, Special::DoneIsStruck)
+}
+
+/// What a text is shown with besides the usual.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Special {
+    Nothing,
+    /// A line goes through the words of a task that is done.
+    DoneIsStruck,
+    /// Nothing can be clicked: a moment is written like the words around it, and no task can be ticked.
+    ReadOnly,
 }
 
 /// `spacing` is the height of a line, counted in sizes of its letters. A heading is larger, and so is its line.
-fn draw(ui: &mut Ui, text: &str, size: f32, spacing: f32, strikes_done: bool) -> Option<Click> {
+fn draw(ui: &mut Ui, text: &str, size: f32, spacing: f32, special: Special) -> Option<Click> {
     const GUTTER: f32 = 20.0;
     let palette = colors(ui);
     let mut clicked = None;
@@ -193,9 +212,10 @@ fn draw(ui: &mut Ui, text: &str, size: f32, spacing: f32, strikes_done: bool) ->
         let is_done = block.kind == Kind::Task(true);
         let color = if is_done { palette.secondary } else { palette.foreground };
         let width = ui.available_width() - indent;
-        let (line_height, is_struck) = ((size * spacing).round(), is_done && strikes_done);
-        let look = Look { size, weight, color, line_height, is_struck };
-        let (job, times) = layout(ui, &spans(block.text), look, width);
+        let is_struck = is_done && special == Special::DoneIsStruck;
+        let look = Look { size, weight, color, line_height: (size * spacing).round(), is_struck };
+        let spans = pieces(block.text, special != Special::ReadOnly);
+        let (job, times) = layout(ui, &spans, look, width);
         let galley = ui.painter().layout_job(job.clone());
         let row = strip(ui, galley.size().y);
         let place = row.with_min_x(row.left() + indent);
@@ -222,7 +242,12 @@ fn draw(ui: &mut Ui, text: &str, size: f32, spacing: f32, strikes_done: bool) ->
             }
             Kind::Task(done) => {
                 let check = Rect::from_center_size(sign, Vec2::splat(15.0));
-                if check_box(ui, check, block, done) {
+                if special == Special::ReadOnly {
+                    // The box says whether the task is done, also to whoever listens, and that is all it does.
+                    let place = ui.interact(check, ui.scope_id().with(("task", block.number)), Sense::hover());
+                    place.widget_info(|| WidgetInfo::selected(Role::CheckBox, false, done, block.text));
+                    paint_box(ui, check, done, 0.0);
+                } else if check_box(ui, check, block, done) {
                     clicked = Some(Click::Task(block.number));
                 }
             }
@@ -233,11 +258,16 @@ fn draw(ui: &mut Ui, text: &str, size: f32, spacing: f32, strikes_done: bool) ->
 }
 
 fn check_box(ui: &Ui, rect: Rect, block: &Block, done: bool) -> bool {
-    let palette = colors(ui);
     let response = clickable(ui, rect.expand(5.0), ("task", block.number), block.text);
     // The tick is only painted. Whoever listens to the screen hears whether the task is done.
     response.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), done, block.text));
-    let hover = widgets::feedback(ui, &response).hover;
+    paint_box(ui, rect, done, widgets::feedback(ui, &response).hover);
+    response.clicked()
+}
+
+/// The box of a task, with its tick if the task is done. `hover` is how much the pointer has to do with it.
+fn paint_box(ui: &Ui, rect: Rect, done: bool, hover: f32) {
+    let palette = colors(ui);
     if done {
         ui.painter().rect_filled(rect, radius::SM, palette.secondary);
         icon(ui.painter(), rect.center(), icons::CHECK, 10.0, IconStyle::Bold, palette.canvas);
@@ -245,7 +275,6 @@ fn check_box(ui: &Ui, rect: Rect, block: &Block, done: bool) -> bool {
         let border = widgets::blend(palette.secondary, palette.foreground, hover);
         ui.painter().rect_stroke(rect, radius::SM, Stroke::new(1.5, border), StrokeKind::Inside);
     }
-    response.clicked()
 }
 
 /// How the words of one line are written.
@@ -317,6 +346,11 @@ pub fn toggle_task(text: &str, number: usize) -> String {
 mod tests {
     use super::*;
 
+    /// The pieces of a line in which a moment leads to its place in the recording.
+    fn spans(text: &str) -> Vec<Span<'_>> {
+        pieces(text, true)
+    }
+
     #[test]
     fn understands_what_models_write() {
         let text = "## Кратко\nРешили **быстро**.\n\n- пункт\n  * вложенный\n- [ ] сделать [01:05]\n- [x] готово\n3. третий\n---\n2026. Год";
@@ -351,6 +385,11 @@ mod tests {
         let times = |text| spans(text).iter().filter_map(|span| span.time).collect::<Vec<_>>();
         assert_eq!(times("раз [00:10, 01:20] и [1:00:01]"), [10.0, 80.0, 3601.0]);
         assert_eq!(times("[ссылка] [1, 2] [12] 10:30"), [0.0; 0]);
+        // Where a moment leads nowhere it stays what was written, and the rest is found as before.
+        assert_eq!(
+            pieces("Срок **12 дней** [62:05]", false),
+            [plain("Срок "), Span { bold: true, ..plain("12 дней") }, plain(" [62:05]")]
+        );
         // Still being written: the closing stars have not arrived.
         assert_eq!(spans("**Важно"), [Span { bold: true, ..plain("Важно") }]);
         assert_eq!(spans("snake_case_name"), [plain("snake_case_name")]);

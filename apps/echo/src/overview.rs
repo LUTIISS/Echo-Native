@@ -293,7 +293,7 @@ fn padded(ui: &mut Ui, pad: f32, widest: f32, content: impl FnOnce(&mut Ui)) {
 
 /// The library is not open: it is still being read, or it cannot be read at all. The list next to the screen says
 /// the same, but the list may be put away.
-fn unopened(app: &EchoApp, ui: &Ui) {
+pub(crate) fn unopened(app: &EchoApp, ui: &Ui) {
     let t = app.t();
     match &app.access {
         Access::Closed(reason) => {

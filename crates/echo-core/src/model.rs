@@ -1,5 +1,6 @@
 //! The JSON that Echo keeps in `.echo/`. Field names match the Electron app, so both read the same library.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -67,6 +68,12 @@ pub struct Entry {
     /// keep a "no" like any field they do not know.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub in_project_memory: bool,
+    /// Who wrote which note, once more. A version of Echo from before a note could say who wrote it drops that
+    /// from every note of a recording that it saves, and keeps this like any field it does not know. So the
+    /// library puts the authors here before it writes a recording, and gives them back to the notes after it has
+    /// read one. A note is known here by what it asks and answers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub note_authors: BTreeMap<String, String>,
     /// Fields written by another version of Echo. Kept as they are, so saving an entry never loses them.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -102,6 +109,21 @@ pub struct Note {
     /// Seconds into the call, for a hint that was given while it went on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>,
+    /// Who wrote the answer, for people: "Claude Opus". A note of an older version does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl Note {
+    /// What a note is known by where its author is written down a second time, see [`Entry::note_authors`]. The
+    /// same on every computer and in every version, so it is counted by hand: FNV-1a over the question and the
+    /// answer.
+    fn key(&self) -> String {
+        let bytes = self.question.bytes().chain([0x1f]).chain(self.answer.bytes());
+        let hash =
+            bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
+        format!("{hash:016x}")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +149,20 @@ impl Entry {
     /// The file name without its extension, as used for the exported text file.
     pub fn base_name(&self) -> &str {
         base_name(&self.file_name)
+    }
+
+    /// The authors of the notes as they are written down beside the notes, see [`Entry::note_authors`].
+    pub(crate) fn authors(&self) -> BTreeMap<String, String> {
+        self.notes.iter().filter_map(|note| Some((note.key(), note.model.clone()?))).collect()
+    }
+
+    /// Gives every note the author that was written down beside the notes, where the note itself has lost it.
+    pub(crate) fn recall_authors(&mut self) {
+        for note in &mut self.notes {
+            if note.model.is_none() {
+                note.model = self.note_authors.get(&note.key()).cloned();
+            }
+        }
     }
 
     /// By what it says, because its place in the list may have changed since it was shown.
@@ -309,6 +345,7 @@ mod tests {
             summary: None,
             notes: Vec::new(),
             in_project_memory: true,
+            note_authors: BTreeMap::new(),
             extra: Map::new(),
         }
     }
@@ -374,7 +411,7 @@ mod tests {
 
     #[test]
     fn a_note_is_deleted_by_what_it_says() {
-        let note = |question: &str| Note { question: question.into(), answer: "Да".into(), at: None };
+        let note = |question: &str| Note { question: question.into(), answer: "Да".into(), at: None, model: None };
         let mut asked = Entry { notes: vec![note("раз"), note("два"), note("раз")], ..entry("x", None) };
         asked.delete_note(&note("раз"));
         assert_eq!(asked.notes, [note("два"), note("раз")], "of two that say the same, one goes");

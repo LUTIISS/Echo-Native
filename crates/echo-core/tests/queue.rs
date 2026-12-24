@@ -393,7 +393,9 @@ fn a_job_that_was_stopped_while_it_waited_never_starts() {
 fn a_call_is_written_down_from_both_sides() {
     let desk = Desk::new();
     let project = desk.library.create_folder("Пекарня", None).unwrap();
-    let hint = Note { question: "Когда релиз?".into(), answer: "В пятницу".into(), at: Some(0.5) };
+    let hint = Note {
+        question: "Когда релиз?".into(), answer: "В пятницу".into(), at: Some(0.5), model: None
+    };
     let call = Recording {
         folder_id: Some(project.id.clone()),
         notes: vec![hint.clone()],
@@ -798,7 +800,7 @@ fn the_text_is_made_again_and_what_the_user_changed_stays() {
 
     let work = desk.library.create_folder("Работа", None).unwrap();
     let tag = desk.library.create_tag("важное", "#ff0000").unwrap();
-    let note = Note { question: "О чём это?".into(), answer: "О релизе".into(), at: None };
+    let note = Note { question: "О чём это?".into(), answer: "О релизе".into(), at: None, model: None };
     desk.library.rename(&first.id, "Итоги.mp3").unwrap();
     desk.library.move_to_folder(&first.id, Some(&work.id)).unwrap();
     desk.library.set_tags(&first.id, vec![tag.id.clone()]).unwrap();

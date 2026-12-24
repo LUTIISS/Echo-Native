@@ -8,10 +8,11 @@ use echo_core::text::{self, SpeakerNames};
 use echo_core::{Entry, Library, Note, Summary};
 use egui::{Align2, Key, Rect, ScrollArea, Ui, Vec2, pos2, vec2};
 
-use crate::ai;
+use crate::ai::{self, Purpose};
 use crate::app::{Action, EchoApp, strip};
 use crate::i18n::{Strings, fill};
 use crate::markdown::{self, Click};
+use crate::model_button::{self, ModelButton};
 use crate::settings_window::Section;
 use crate::talk::{background, background_room};
 use crate::theme::{IconStyle, Weight, colors, font, icons, mono, radius};
@@ -119,6 +120,7 @@ impl Study {
         question: String,
         material: Material,
         connection: Connection,
+        author: String,
         wake: impl Fn() + Send + 'static,
     ) {
         if self.connection.as_ref() != Some(&connection) {
@@ -127,7 +129,7 @@ impl Study {
         let open = || Assistant::new(material.role(connection, prompts::ASK, Telling::Whole), wake);
         let assistant = self.assistant.get_or_insert_with(open);
         let id = assistant.ask(String::new(), question.clone());
-        self.asked = Some(Answer { id, question, ..Answer::default() });
+        self.asked = Some(Answer { id, question, author, ..Answer::default() });
     }
 
     #[doc(hidden)]
@@ -172,8 +174,9 @@ impl Study {
                 if let Some(answer) = &mut self.asked
                     && answer.receive(event)
                 {
+                    let model = Some(std::mem::take(&mut answer.author)).filter(|author| !author.is_empty());
                     let (question, answer) = (std::mem::take(&mut answer.question), answer.text.trim().to_owned());
-                    finished.push(Finished::Note(Note { question, answer, at: None }));
+                    finished.push(Finished::Note(Note { question, answer, at: None, model }));
                     self.asked = None;
                 }
             }
@@ -335,14 +338,14 @@ pub fn questions(app: &mut EchoApp, ui: &mut Ui, entry: &Entry) {
     column(ui, "questions", true, |ui| {
         for (index, note) in entry.notes.iter().enumerate() {
             let question = if note.question.is_empty() { &t.what_to_say } else { &note.question };
-            if heading(ui, question, note.at, index, t, &mut actions) {
+            if heading(ui, question, (note.at, note.model.as_deref()), index, t, &mut actions) {
                 actions.push(Action::DeleteNote(entry.id.clone(), note.clone()));
             }
             ui.push_id(("note", index), |ui| text(ui, entry, &note.answer, false, &mut actions));
             ui.add_space(26.0);
         }
         if let Some(answer) = asked {
-            heading(ui, &answer.question, None, usize::MAX, t, &mut actions);
+            heading(ui, &answer.question, (None, None), usize::MAX, t, &mut actions);
             text(ui, entry, answer.text.trim(), false, &mut actions);
             match &answer.problem {
                 Some(problem) => {
@@ -369,8 +372,16 @@ pub fn questions(app: &mut EchoApp, ui: &mut Ui, entry: &Entry) {
     app.actions.append(&mut actions);
 }
 
-/// The question above an answer. Returns `true` when it should be deleted.
-fn heading(ui: &mut Ui, question: &str, at: Option<f64>, index: usize, t: &Strings, actions: &mut Vec<Action>) -> bool {
+/// The question above an answer, and under it, quietly, when in the call the hint was given and who wrote the
+/// answer. Returns `true` when it should be deleted.
+fn heading(
+    ui: &mut Ui,
+    question: &str,
+    (at, author): (Option<f64>, Option<&str>),
+    index: usize,
+    t: &Strings,
+    actions: &mut Vec<Action>,
+) -> bool {
     let palette = colors(ui);
     let width = ui.available_width() - 36.0;
     let question = paragraph(ui, question, font(15.0, Weight::Semibold), palette.foreground, width, 22.0);
@@ -381,13 +392,23 @@ fn heading(ui: &mut Ui, question: &str, at: Option<f64>, index: usize, t: &Strin
     let delete = index != usize::MAX
         && hovered
         && row_icon_button(ui, place, &index.to_string(), icons::TRASH, 13.0, &t.delete).clicked();
-    if let Some(at) = at {
-        let label = fill(&t.hint_at, &[("time", &text::timestamp(at))]);
-        let label = line(ui, &label, mono(12.0, Weight::Regular), palette.secondary, width);
+    if at.is_some() || author.is_some() {
         let row = strip(ui, 20.0);
-        let place = paint(ui.painter(), label, Align2::LEFT_CENTER, row.left_center());
-        if widgets::clickable(ui, place.expand(3.0), ("hint time", index), &t.play).clicked() {
-            actions.push(Action::Play(at));
+        let mut left = row.left();
+        if let Some(at) = at {
+            let label = fill(&t.hint_at, &[("time", &text::timestamp(at))]);
+            let label = line(ui, &label, mono(12.0, Weight::Regular), palette.secondary, width);
+            let place = paint(ui.painter(), label, Align2::LEFT_CENTER, row.left_center());
+            if widgets::clickable(ui, place.expand(3.0), ("hint time", index), &t.play).clicked() {
+                actions.push(Action::Play(at));
+            }
+            left = place.right() + 10.0;
+        }
+        if let Some(author) = author {
+            let words = line(ui, author, font(12.0, Weight::Regular), palette.secondary, row.right() - left);
+            let place = paint(ui.painter(), words, Align2::LEFT_CENTER, pos2(left, row.center().y));
+            // Painted, like the question: whoever listens to the screen hears who has answered.
+            widgets::read_aloud(ui, place, ("author", index), author);
         }
     }
     ui.add_space(4.0);
@@ -427,11 +448,17 @@ pub fn ask_field(app: &mut EchoApp, ui: &mut Ui, area: Rect, entry: &Entry) {
     let t = app.t();
     let connected = ai::service(&app.settings).is_some();
     let send = Rect::from_center_size(pos2(area.right() - 16.0, area.center().y), Vec2::splat(30.0));
-    let field =
-        Rect::from_min_max(pos2(area.left(), area.center().y - 17.0), pos2(send.left() - 6.0, area.center().y + 17.0));
     if !connected {
         return;
     }
+    // The model that answers stands before the field, and is chosen there. A third of the row is its limit.
+    let model = ModelButton::new(app, ui, Purpose::Answers, (area.width() * 0.33).min(220.0)).opens_upwards();
+    let place = Rect::from_min_size(pos2(area.left(), area.center().y - 14.0), vec2(model.width, model_button::HEIGHT));
+    model.show(app, ui, place);
+    let field = Rect::from_min_max(
+        pos2(place.right() + 8.0, area.center().y - 17.0),
+        pos2(send.left() - 6.0, area.center().y + 17.0),
+    );
     let study = app.studies.entry(entry.id.clone()).or_default();
     let typed = widgets::input(ui, field, "question", &mut study.question, &t.ask_about_recording);
     let enter = typed.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));

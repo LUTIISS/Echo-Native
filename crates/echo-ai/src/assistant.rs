@@ -54,6 +54,18 @@ impl Assistant {
     /// Opens the conversation at once, so that the first answer does not have to wait for it. `wake` is called
     /// whenever there is an event.
     pub fn new(role: Role, wake: impl Fn() + Send + 'static) -> Self {
+        Self::start(role, false, wake)
+    }
+
+    /// Like [`Assistant::new`], for a conversation in which the questions build on each other, as in a chat. What
+    /// was asked and answered then belongs to what the model has to be told when the conversation begins anew:
+    /// after its memory was full, or after the program of a subscription has ended. During a call the transcript
+    /// is all that has to be told again, and there the answers are left out.
+    pub fn conversing(role: Role, wake: impl Fn() + Send + 'static) -> Self {
+        Self::start(role, true, wake)
+    }
+
+    fn start(role: Role, remembers: bool, wake: impl Fn() + Send + 'static) -> Self {
         let (questions, inbox) = mpsc::channel();
         let (outbox, events) = mpsc::channel();
         std::thread::spawn(move || {
@@ -62,8 +74,8 @@ impl Assistant {
                 wake();
             };
             let Role { connection, instructions, background, effort } = role;
-            let talk =
-                Talk { connection, instructions, effort, background: background(), chat: None, told: String::new() };
+            let (background, told) = (background(), String::new());
+            let talk = Talk { connection, instructions, effort, background, chat: None, told, remembers };
             talk.run(&inbox, &send);
         });
         Self { questions, events, current: Cancel::default() }
@@ -103,6 +115,8 @@ struct Talk {
     chat: Option<Open>,
     /// Everything the questions have brought. If the conversation breaks off, a new one gets it all again.
     told: String,
+    /// Whether the questions and their answers are a part of that, see [`Assistant::conversing`].
+    remembers: bool,
 }
 
 struct Open {
@@ -176,11 +190,23 @@ impl Talk {
             let message = format!("{}\n\n{}", news.trim(), question.task);
             open.length += message.len();
             open.heard = Some(self.told.len());
+            let mut said = String::new();
             let result = open.chat.ask(&message, &question.cancel, &mut |text| {
                 first.get_or_insert_with(|| started.elapsed());
                 open.length += text.len();
+                said.push_str(text);
                 send(Event::Text(question.id, text.to_owned()));
             });
+            // An answer that was stopped after its first words is on the screen, so it was said as well.
+            let was_said = match &result {
+                Ok(()) => true,
+                Err(error) => error.is::<Cancelled>() && !said.trim().is_empty(),
+            };
+            if self.remembers && was_said {
+                // The conversation that is open has heard this already. One that begins anew is told it.
+                self.told.push_str(&exchange(&question.task, &said));
+                open.heard = Some(self.told.len());
+            }
             match result {
                 // The program was closed while nobody looked, for example when the computer slept.
                 Err(error) if Problem::of(&error) == Problem::Ended && first.is_none() && attempt == 0 => {}
@@ -216,6 +242,11 @@ impl Talk {
         self.background = end_of(&notes, room * 2 / 3).to_owned();
         Ok(())
     }
+}
+
+/// A question and its answer, as a conversation that begins anew is told them.
+fn exchange(question: &str, answer: &str) -> String {
+    format!("\nI asked: {}\nYou answered: {}\n", question.trim(), answer.trim())
 }
 
 /// The last `limit` bytes, from the beginning of a line.

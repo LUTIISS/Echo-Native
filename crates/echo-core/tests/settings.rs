@@ -36,8 +36,12 @@ const WRITTEN_BY_0_2_0: &str = r#"{
 }"#;
 
 fn everything_changed() -> Settings {
-    let models =
-        |hints: &str, summary: Option<&str>| Models { hints: Some(hints.into()), summary: summary.map(Into::into) };
+    // Version 0.2.0 had no model of its own for answers: the one for hints wrote them, and still does.
+    let models = |hints: &str, summary: Option<&str>| Models {
+        hints: Some(hints.into()),
+        summary: summary.map(Into::into),
+        answers: None,
+    };
     Settings {
         ui_language: Some("ru".into()),
         language: Some("de".into()),
@@ -120,6 +124,31 @@ fn the_place_of_the_navigation_is_kept_and_an_old_file_has_it_on_the_left() {
         fs::write(&file, WRITTEN_BY_0_2_0.replacen('{', &format!("{{\n  \"navigation\": {odd},"), 1)).unwrap();
         assert_eq!(Settings::load(&file), everything_changed(), "after {odd}");
     }
+}
+
+/// A service remembers a model for answers next to those for hints and summaries. A file from before knows none,
+/// and until somebody chooses one the file says nothing about it, so that it stays what version 0.2.0 wrote.
+#[test]
+fn the_model_for_answers_is_kept_and_a_file_without_one_is_written_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    assert!(!WRITTEN_BY_0_2_0.contains("answers"), "the old file knows nothing of it");
+    fs::write(&file, WRITTEN_BY_0_2_0).unwrap();
+    let mut settings = Settings::load(&file);
+    assert!(settings.ai.models.values().all(|models| models.answers.is_none()));
+    settings.save(&file).unwrap();
+    assert!(!fs::read_to_string(&file).unwrap().contains("answers"), "nothing is added that nobody has chosen");
+
+    settings.ai.models.get_mut("Claude").unwrap().answers = Some("claude-sonnet-5".into());
+    settings.save(&file).unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(written["ai"]["models"]["Claude"]["answers"], "claude-sonnet-5");
+    assert_eq!(written["ai"]["models"]["Claude"]["hints"], "claude-opus-5-5", "the hints keep their model");
+    assert!(written["ai"]["models"]["Ollama"].get("answers").is_none(), "and another service knows nothing of it");
+    assert_eq!(Settings::load(&file), settings);
+    // Everything that 0.2.0 has written is still there for it.
+    let before: serde_json::Value = serde_json::from_str(WRITTEN_BY_0_2_0).unwrap();
+    assert!(holds(&written, &before), "{written:#}");
 }
 
 #[test]

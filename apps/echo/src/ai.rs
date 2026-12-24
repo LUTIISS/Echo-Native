@@ -9,11 +9,14 @@ use echo_core::settings::{Settings, data_dir};
 
 use crate::i18n::{Strings, fill};
 
-/// Questions need a quick model, and a summary a thorough one. By default it is the same.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Hints need a quick model, and a summary a thorough one. By default it is the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
     Hints,
     Summary,
+    /// Answers to what is typed outside a call: in the chat about a project, and about a recording. The model
+    /// for hints writes them until another one is chosen.
+    Answers,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -105,6 +108,7 @@ pub fn connection(settings: &Settings, purpose: Purpose) -> Option<Connection> {
     let model = match purpose {
         Purpose::Hints => models.hints,
         Purpose::Summary => models.summary.or(models.hints),
+        Purpose::Answers => models.answers.or(models.hints),
     };
     let address = settings.ai.address.clone().filter(|_| service.kind() == Kind::Custom);
     Some(Connection { address, ..Connection::new(service, model) })
@@ -132,6 +136,7 @@ pub fn choose(settings: &mut Settings, purpose: Purpose, model: String) {
     match purpose {
         Purpose::Hints => models.hints = Some(model),
         Purpose::Summary => models.summary = Some(model),
+        Purpose::Answers => models.answers = Some(model),
     }
 }
 
@@ -146,6 +151,27 @@ pub fn author(settings: &Settings, purpose: Purpose, state: &State) -> String {
     };
     let name = name.unwrap_or(model);
     if name.to_lowercase().starts_with(&service.to_lowercase()) { name } else { format!("{service} {name}") }
+}
+
+/// Who has written the hints of a call, and from which second of it on: the model may be changed in the middle.
+#[derive(Clone, Default)]
+pub struct Authors(Vec<(f64, Option<String>, String)>);
+
+impl Authors {
+    /// From this second on the hints are written by this model of the service, which people know by this name.
+    /// The same model under a better name, once the service has said what it is called, is the same author.
+    pub fn follow(&mut self, since: f64, model: Option<String>, name: String) {
+        match self.0.last_mut() {
+            Some((_, last, known)) if *last == model => *known = name,
+            _ => self.0.push((since, model, name)),
+        }
+    }
+
+    /// Who wrote a hint that was asked for at this second of the call.
+    pub fn at(&self, second: f64) -> Option<String> {
+        let (_, _, name) = self.0.iter().rev().find(|(since, ..)| *since <= second).or(self.0.first())?;
+        Some(name.clone()).filter(|name| !name.is_empty())
+    }
 }
 
 /// How a service is called in a list, and what is needed for it.
@@ -255,6 +281,24 @@ mod tests {
     }
 
     #[test]
+    fn a_hint_is_written_by_whoever_wrote_hints_at_its_moment_of_the_call() {
+        let mut authors = Authors::default();
+        assert_eq!(authors.at(12.0), None, "a call without a model has no author");
+        // The call begins before the service has said what its models are called.
+        authors.follow(0.0, None, "Claude opus".into());
+        authors.follow(3.0, None, "Claude Opus".into());
+        authors.follow(600.0, Some("sonnet".into()), "Claude Sonnet".into());
+        authors.follow(900.0, Some("sonnet".into()), "Claude Sonnet".into());
+        assert_eq!(authors.at(0.0).as_deref(), Some("Claude Opus"), "the name that people know");
+        assert_eq!(authors.at(599.9).as_deref(), Some("Claude Opus"));
+        assert_eq!(authors.at(600.0).as_deref(), Some("Claude Sonnet"));
+        assert_eq!(authors.at(5000.0).as_deref(), Some("Claude Sonnet"));
+        let mut nobody = Authors::default();
+        nobody.follow(0.0, None, String::new());
+        assert_eq!(nobody.at(1.0), None, "no service, no name");
+    }
+
+    #[test]
     fn every_service_is_found_again_by_its_name_in_the_settings() {
         for service in Service::ALL {
             let mut settings = Settings::default();
@@ -264,9 +308,17 @@ mod tests {
         let mut settings = Settings::default();
         assert_eq!(connection(&settings, Purpose::Hints), None, "nothing is sent anywhere by default");
         settings.ai.service = Some("open-router".into());
-        settings.ai.models.insert("open-router".into(), Models { hints: Some("fast".into()), summary: None });
+        settings.ai.models.insert("open-router".into(), Models { hints: Some("fast".into()), ..Models::default() });
         let model = |settings: &Settings, purpose| connection(settings, purpose).unwrap().model;
         assert_eq!(model(&settings, Purpose::Summary).as_deref(), Some("fast"));
+        // Answers are written by the model for hints until somebody chooses one for them, and then only they change.
+        assert_eq!(model(&settings, Purpose::Answers).as_deref(), Some("fast"));
+        choose(&mut settings, Purpose::Answers, "thorough".into());
+        assert_eq!(model(&settings, Purpose::Answers).as_deref(), Some("thorough"));
+        assert_eq!(model(&settings, Purpose::Hints).as_deref(), Some("fast"));
+        assert_eq!(model(&settings, Purpose::Summary).as_deref(), Some("fast"));
+        choose(&mut settings, Purpose::Hints, "quick".into());
+        assert_eq!(model(&settings, Purpose::Answers).as_deref(), Some("thorough"), "a choice is kept");
         settings.ai.service = Some("claude".into());
         assert_eq!(model(&settings, Purpose::Hints), None, "another service has its own models");
     }

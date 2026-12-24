@@ -153,6 +153,7 @@ impl Recording {
             summary: None,
             notes: self.notes.clone(),
             in_project_memory: true,
+            note_authors: std::collections::BTreeMap::new(),
             extra: serde_json::Map::new(),
         }
     }

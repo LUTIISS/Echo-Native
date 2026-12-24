@@ -184,8 +184,10 @@ mod tests {
         assert_eq!(below(3, "~~~sh\nls"), "~~~sh\nls\n~~~");
         assert_eq!(below(3, "```\nls\n```"), "```\nls\n```", "a whole one stays as it is");
         // In a document the next question is a heading again.
-        let cut = Note { question: "Как запустить?".into(), answer: "```\ncargo run".into(), at: None };
-        let next = Note { question: "А тесты?".into(), answer: "`cargo test`".into(), at: None };
+        let cut = Note {
+            question: "Как запустить?".into(), answer: "```\ncargo run".into(), at: None, model: None
+        };
+        let next = Note { question: "А тесты?".into(), answer: "`cargo test`".into(), at: None, model: None };
         let mut entry: Entry = serde_json::from_str(r#"{"id":"a","fileName":"Код.m4a","createdAt":""}"#).unwrap();
         entry.notes = vec![cut, next];
         let nothing = Words {

@@ -27,6 +27,7 @@ use egui::{Context, Rect, Sense, Ui, Vec2, ViewportCommand, pos2, vec2};
 
 use crate::ai::{self, Ai, Purpose};
 use crate::bar::{self, Bar, Hiding, Units};
+use crate::chat::{self, Chat};
 use crate::chooser::Chooser;
 use crate::export::{self, Format};
 use crate::hotkey::{Key, Keys};
@@ -59,10 +60,12 @@ pub enum Mode {
     Media,
     /// What the recordings add up to, and the tasks that are still open after them.
     Overview,
+    /// A conversation with a model about a project, a folder or all recordings, without a call.
+    Chat,
 }
 
 impl Mode {
-    pub const ALL: [Self; 4] = [Self::Records, Self::Live, Self::Media, Self::Overview];
+    pub const ALL: [Self; 5] = [Self::Records, Self::Live, Self::Media, Self::Overview, Self::Chat];
 
     pub fn name(self, t: &Strings) -> &str {
         match self {
@@ -70,6 +73,7 @@ impl Mode {
             Self::Live => &t.mode_live,
             Self::Media => &t.mode_media,
             Self::Overview => &t.mode_overview,
+            Self::Chat => &t.mode_chat,
         }
     }
 
@@ -80,6 +84,7 @@ impl Mode {
             Self::Live => egui::Key::Num2,
             Self::Media => egui::Key::Num3,
             Self::Overview => egui::Key::Num4,
+            Self::Chat => egui::Key::Num5,
         }
     }
 }
@@ -99,6 +104,8 @@ pub enum View {
     Session(String),
     /// "Обзор": the numbers of a period, and the open tasks.
     Overview,
+    /// "Чат": the conversation about the chosen folder, or about all recordings.
+    Chat,
 }
 
 /// Something that is being transcribed, or waits for it, or has failed.
@@ -165,6 +172,8 @@ pub enum Dialog {
     DeleteFolder(String),
     DeleteTag(String),
     CancelSession(String),
+    /// A new conversation takes the place of the one about the chosen folder, which has something to lose.
+    NewChat,
     /// The window should close, but work is still going on.
     Quit,
     /// A microphone that Echo switched off is still off, and no call runs: switch it on?
@@ -256,6 +265,12 @@ pub enum Action {
     SaveSummary(String, Summary),
     AskAbout(String, String),
     DeleteNote(String, Note),
+    /// Asks the model of the answers about the chosen folder, or about all recordings.
+    AskChat(String),
+    /// Stops the answer that is being written there.
+    StopChat,
+    /// Begins a new conversation there. Asks first if the old one has anything to lose.
+    NewChat,
     /// Finds out whether the chosen model can be used. A new key is saved first.
     CheckAi(Option<String>),
     SignIn,
@@ -356,6 +371,8 @@ pub struct EchoApp {
     begun_by_key: bool,
     was_in_call: bool,
     pub ai: Ai,
+    /// Who has written the hints of the running call, and from when on.
+    hint_authors: ai::Authors,
     /// What models are doing for finished recordings, by entry.
     pub studies: HashMap<String, Study>,
     pub tab: Tab,
@@ -365,6 +382,8 @@ pub struct EchoApp {
     pub(crate) chooser: Chooser,
     /// The numbers of "Обзор", and what was ticked there.
     pub overview: Overview,
+    /// The conversations of "Чат", by the folder that each is about.
+    pub chat: Chat,
     pub transcript: Transcript,
     pub settings_section: Option<Section>,
     /// Counted in the background once the settings are open.
@@ -446,6 +465,7 @@ impl EchoApp {
             begun_by_key: false,
             was_in_call: false,
             ai: Ai::default(),
+            hint_authors: ai::Authors::default(),
             studies: HashMap::new(),
             tab: Tab::default(),
             project_window: None,
@@ -453,6 +473,7 @@ impl EchoApp {
             sidebar: Sidebar::default(),
             chooser: Chooser::default(),
             overview: Overview::default(),
+            chat: Chat::default(),
             transcript: Transcript::default(),
             settings_section: None,
             library_size: None,
@@ -510,6 +531,7 @@ impl EchoApp {
             Mode::Live => View::Live,
             Mode::Media => self.watched.clone().map_or(View::Media, View::Session),
             Mode::Overview => View::Overview,
+            Mode::Chat => View::Chat,
         }
     }
 
@@ -579,6 +601,7 @@ impl EchoApp {
         self.follow_microphone(ctx);
         self.follow_keys(ctx);
         self.follow_models(ctx);
+        self.follow_chat(ctx);
         self.guard_close(ctx);
         self.apply_actions(ctx);
     }
@@ -637,6 +660,7 @@ impl EchoApp {
             View::Media => media::show(self, ui),
             View::Session(id) if self.session(&id).is_some() => media::one(self, ui, &id),
             View::Overview => overview::show(self, ui),
+            View::Chat => chat::show(self, ui),
             // What was shown is gone, for example deleted. Its mode stays open.
             View::Entry(_) => self.act(Action::Show(View::Records)),
             View::Session(_) => self.act(Action::Show(View::Media)),
@@ -798,6 +822,7 @@ impl EchoApp {
                 let text = fill(&t.cancel_transcription_confirm, &[("name", name)]);
                 (t.cancel_transcription.clone(), text, &t.keep_going, &t.cancel_transcription)
             }
+            Dialog::NewChat => (t.chat_new_title.clone(), t.chat_new_text.clone(), &t.cancel, &t.chat_new_action),
             Dialog::Quit if self.call.is_some() => {
                 (t.recording.clone(), t.close_warning_detail.clone(), &t.cancel, &t.quit_anyway)
             }
@@ -852,6 +877,7 @@ impl EchoApp {
                 self.store.change(move |library| library.delete_tag(&id));
             }
             Dialog::CancelSession(id) => self.cancel_session(&id),
+            Dialog::NewChat => self.new_chat(ui.ctx()),
             Dialog::Quit => {
                 self.may_quit = true;
                 ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -1007,6 +1033,10 @@ impl EchoApp {
                 self.change_entry(&id, |entry| entry.delete_note(&note));
                 self.store.change(move |library| library.delete_note(&id, &note).map(drop));
             }
+            Action::AskChat(question) => self.ask_chat(ctx, question),
+            Action::StopChat => self.stop_chat(ctx),
+            Action::NewChat if self.chat_has_turns() => self.dialog = Some(Dialog::NewChat),
+            Action::NewChat => self.new_chat(ctx),
             Action::CheckAi(key) => self.ai.check(ctx, &self.settings, key),
             Action::SignIn => {
                 let result = ai::service(&self.settings).map_or(Ok(()), ai::sign_in);
@@ -1085,6 +1115,7 @@ impl EchoApp {
                 (self.entries, self.meta) = (Vec::new(), Metadata::default());
                 self.chooser.documents.forget(None);
                 self.overview.forget();
+                self.chat.forget();
                 self.close_recording();
             }
         }
@@ -1116,6 +1147,7 @@ impl EchoApp {
             View::Media => (app.mode, app.watched) = (Mode::Media, None),
             View::Session(id) => (app.mode, app.watched) = (Mode::Media, Some(id)),
             View::Overview => app.mode = Mode::Overview,
+            View::Chat => app.mode = Mode::Chat,
         });
     }
 
@@ -1491,6 +1523,8 @@ impl EchoApp {
         let folder_id = self.settings.call_folder.clone().filter(|id| self.meta.folder(id).is_some());
         self.live_rows = Rows::default();
         self.talk = self.begin_talk(ctx, folder_id.as_deref());
+        self.hint_authors = ai::Authors::default();
+        self.follow_hint_author();
         let listener = self.talk.as_ref().and_then(Talk::listener);
         let (sender, receiver) = mpsc::channel();
         let (library, open) = (self.library.clone(), self.recorder);
@@ -1536,10 +1570,14 @@ impl EchoApp {
             Some(Call::Running(recording, recorder)) => {
                 /// The last words are still being written down.
                 const PATIENCE: Duration = Duration::from_secs(8);
+                // The service may have said only by now what its model is called.
+                self.follow_hint_author();
                 self.live = None;
                 let talk = self.talk.take();
+                let authors = std::mem::take(&mut self.hint_authors);
                 let (sender, receiver) = mpsc::channel();
-                std::thread::spawn(move || drop(sender.send(finish_call(recording, recorder, talk, PATIENCE))));
+                let finish = move || drop(sender.send(finish_call(recording, recorder, talk, &authors, PATIENCE)));
+                std::thread::spawn(finish);
                 self.call = Some(Call::Stopping(receiver));
             }
             other => self.call = other,
@@ -2071,6 +2109,7 @@ impl EchoApp {
 
     /// A running call goes along with the settings: another service, another model, or none at all.
     fn follow_settings(&mut self, ctx: &Context) {
+        self.follow_hint_author();
         let Some(talk) = &mut self.talk else { return };
         let wanted = ai::connection(&self.settings, Purpose::Hints);
         // It may also be the same one that did not work before.
@@ -2078,6 +2117,18 @@ impl EchoApp {
         if talk.connection() != wanted.as_ref() || (wanted.is_some() && is_repaired) {
             talk.connect(wanted, waker(ctx));
         }
+    }
+
+    /// Keeps up with who writes the hints of the running call, so that each of them can say so once the call is
+    /// a recording.
+    fn follow_hint_author(&mut self) {
+        if self.talk.is_none() {
+            return;
+        }
+        // Before the first sound has arrived the call is at its beginning.
+        let since = self.live.as_ref().map_or(0.0, |live| live.elapsed.as_secs_f64());
+        let name = ai::author(&self.settings, Purpose::Hints, &self.ai.state);
+        self.hint_authors.follow(since, ai::model(&self.settings, Purpose::Hints), name);
     }
 
     /// Shows a change at once. The store makes it on disk and then reads everything again.
@@ -2120,14 +2171,15 @@ impl EchoApp {
     }
 
     fn ask_about(&mut self, ctx: &Context, id: &str, question: String) {
-        let connection = ai::connection(&self.settings, Purpose::Hints);
+        let connection = ai::connection(&self.settings, Purpose::Answers);
         let (Some(material), Some(connection)) = (self.material(id), connection) else { return };
+        let author = ai::author(&self.settings, Purpose::Answers, &self.ai.state);
         let study = self.studies.entry(id.to_owned()).or_default();
         if study.asked.as_ref().is_some_and(|answer| answer.problem.is_some()) {
             // Something may have been repaired since then.
             study.forget();
         }
-        study.ask(question, material, connection, waker(ctx));
+        study.ask(question, material, connection, author, waker(ctx));
     }
 }
 
@@ -2153,12 +2205,17 @@ fn finish_call(
     mut recording: Recording,
     recorder: Recorder,
     talk: Option<Talk>,
+    authors: &ai::Authors,
     patience: Duration,
 ) -> (Recording, anyhow::Result<()>) {
     recording.duration = Some(recorder.elapsed().as_secs_f64());
     let result = recorder.stop().map(drop);
     if let Some(talk) = talk {
         (recording.segments, recording.notes) = talk.finish(patience);
+        // Every hint says who wrote it: the model that wrote hints at its moment of the call.
+        for note in &mut recording.notes {
+            note.model = authors.at(note.at.unwrap_or_default());
+        }
     }
     // If the computer loses power now, the text will still be there.
     if let Err(error) = recording.save_note() {
@@ -2208,10 +2265,12 @@ impl eframe::App for EchoApp {
         }
         if let Some(Call::Running(recording, recorder)) = self.call.take() {
             // The next start finds the call and finishes it.
-            let _ = finish_call(recording, recorder, self.talk.take(), PATIENCE);
+            let _ = finish_call(recording, recorder, self.talk.take(), &self.hint_authors, PATIENCE);
         }
         // Nobody is left to switch it on later.
         self.microphone.switch_on_before_exit();
+        // An answer of the chat that is being written is kept as far as it has come.
+        self.chat.end(&self.library, PATIENCE);
         // On Windows a program that Echo has started would otherwise go on for hours, with nobody to see it.
         self.queue.end();
         let start = Instant::now();

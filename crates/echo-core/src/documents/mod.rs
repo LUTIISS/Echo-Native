@@ -19,6 +19,7 @@ use crate::model::Folder;
 pub use apart::{ARGUMENT, READER, answer};
 pub use read::{EXTENSIONS, read};
 use search::Index;
+pub(crate) use search::{stem, stemmed};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {

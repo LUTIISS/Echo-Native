@@ -87,9 +87,13 @@ pub struct AiSettings {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Models {
-    /// For hints during a call and for questions.
+    /// For hints during a call.
     pub hints: Option<String>,
     pub summary: Option<String>,
+    /// For answers: in the chat about a project, and to questions about a recording. While nobody has chosen
+    /// one, the model for hints answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answers: Option<String>,
 }
 
 impl Default for AiSettings {
