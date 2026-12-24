@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use echo_core::model::Segment;
+use echo_core::overview::my_share;
 use echo_core::text::SpeakerNames;
-use echo_core::{Entry, Speaker, text};
+use echo_core::{Entry, text};
 use egui::{
     Align, Align2, Color32, CursorIcon, Key, KeyboardShortcut, Modifiers, Rect, ScrollArea, Sense, Stroke, Ui, Vec2,
     pos2, vec2,
@@ -46,6 +47,10 @@ pub struct Transcript {
     held: bool,
     /// A field had the cursor, or a menu was open, when the last picture was drawn.
     was_busy: bool,
+    /// A moment that somebody has asked to see, in seconds. It waits until the recording is on the screen.
+    wanted: Option<f64>,
+    /// The line of that moment, which the list has not shown yet.
+    reveal: Option<usize>,
 }
 
 impl Transcript {
@@ -75,6 +80,12 @@ impl Transcript {
         if let Some(player) = &mut self.player {
             self.problem = action(player).err().map(|error| format!("{error:#}"));
         }
+    }
+
+    /// The recording is to be shown at this second: its line lit and in view, and the sound waiting there. Nothing
+    /// is played before somebody asks for it.
+    pub fn go_to(&mut self, seconds: f64) {
+        self.wanted = Some(seconds);
     }
 
     /// The recording leaves the screen and stays open. Nothing may go on playing where no button can stop it.
@@ -122,7 +133,9 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui, id: &str) {
             }
             app.transcript.entry = Some(entry.clone());
         } else {
-            app.transcript = Transcript::open(app, &entry);
+            // A moment that was asked for belongs to the recording that is being opened.
+            let wanted = app.transcript.wanted.take();
+            app.transcript = Transcript { wanted, ..Transcript::open(app, &entry) };
         }
         // A call has thousands of lines. They are counted and read here, once, and not while drawing.
         app.transcript.share = my_share(&entry.segments);
@@ -130,6 +143,9 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui, id: &str) {
     }
     if let Some(Err(error)) = app.transcript.player.as_mut().map(Player::update) {
         app.transcript.problem = Some(format!("{error:#}"));
+    }
+    if let Some(seconds) = app.transcript.wanted.take() {
+        show_moment(app, &entry.segments, seconds);
     }
     follow_sound(app, ui, &entry.segments);
     keyboard(app, ui, !entry.segments.is_empty());
@@ -144,6 +160,15 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui, id: &str) {
     } else {
         text_side(app, ui, &entry);
     }
+}
+
+/// Goes to a moment without playing it. The line that is said then is lit and brought into view, and the sound
+/// stands there for whoever wants to hear it.
+fn show_moment(app: &mut EchoApp, segments: &[Segment], seconds: f64) {
+    app.transcript.sound(|player| player.seek(seconds));
+    // Between two lines the one before the moment is meant, as while the sound plays.
+    let line = segments.partition_point(|segment| segment.start_time <= seconds).checked_sub(1);
+    (app.transcript.active, app.transcript.followed, app.transcript.reveal) = (line, line, line);
 }
 
 /// The clock, the picture and the subtitle go along with the sound, whichever part of the recording is open.
@@ -414,26 +439,6 @@ fn header(app: &mut EchoApp, ui: &mut Ui, entry: &Entry) {
     }
 }
 
-/// How much of the talking was mine, from 0 to 1. `None` unless both sides have something to say: a file has one
-/// side, and so has a call in which the microphone was off.
-fn my_share(segments: &[Segment]) -> Option<f32> {
-    let of = |speaker: Speaker, measure: fn(&Segment) -> f64| {
-        segments.iter().filter(|segment| segment.speaker == Some(speaker)).map(measure).sum::<f64>()
-    };
-    let speaks = |speaker: Speaker| segments.iter().any(|segment| segment.speaker == Some(speaker));
-    if !speaks(Speaker::Me) || !speaks(Speaker::Others) {
-        return None;
-    }
-    // By the time that the lines take. A text that another program has written may come without times, and then its
-    // letters are counted.
-    let time: fn(&Segment) -> f64 = |segment| (segment.end_time - segment.start_time).max(0.0);
-    let letters: fn(&Segment) -> f64 = |segment| segment.text.chars().count() as f64;
-    [time, letters].into_iter().find_map(|measure| {
-        let (mine, theirs) = (of(Speaker::Me, measure), of(Speaker::Others, measure));
-        (mine + theirs > 0.0).then(|| (mine / (mine + theirs)) as f32)
-    })
-}
-
 /// One quiet line about the recording: how long it is, when it was made, how many words it has, and for a call who
 /// did how much of the talking. What only the machine counts waits in a tooltip.
 fn about(app: &EchoApp, ui: &mut Ui, entry: &Entry) {
@@ -564,6 +569,10 @@ fn segments(app: &mut EchoApp, ui: &mut Ui, area: Rect, segments: &[Segment]) {
                 if let Some(active) = app.transcript.active {
                     ui.scroll_to_rect(place(active), Some(Align::Center));
                 }
+            }
+            // Somebody has asked for a moment: its line goes to the middle of the list.
+            if let Some(line) = app.transcript.reveal.take().filter(|line| *line < segments.len()) {
+                ui.scroll_to_rect(place(line), Some(Align::Center));
             }
             // The search has gone to another place. The list moves only if that line cannot be seen as a whole: a
             // text that jumps with every letter that is typed cannot be read.
@@ -751,24 +760,6 @@ fn export_menu(app: &mut EchoApp, button: &egui::Response, entry: &Entry, with_s
 mod tests {
     use super::*;
 
-    fn line(speaker: Option<Speaker>, seconds: f64, text: &str) -> Segment {
-        Segment { id: text.into(), start_time: 10.0, end_time: 10.0 + seconds, text: text.into(), speaker }
-    }
-
-    #[test]
-    fn the_share_of_talk_is_counted_by_the_time_of_the_lines_of_two_sides() {
-        let (me, others) = (Some(Speaker::Me), Some(Speaker::Others));
-        // A few words can take long, and many words can be said fast: time counts, not letters.
-        let call =
-            [line(me, 30.0, "Да"), line(others, 6.0, "Давайте пройдёмся по всем пунктам"), line(others, 4.0, "Так")];
-        assert_eq!(my_share(&call), Some(0.75));
-        // One side alone, and a file that has no sides at all, are not a conversation.
-        assert_eq!(my_share(&call[..1]), None);
-        assert_eq!(my_share(&call[1..]), None);
-        assert_eq!(my_share(&[line(None, 5.0, "Привет"), line(None, 5.0, "Привет")]), None);
-        assert_eq!(my_share(&[]), None);
-    }
-
     /// The name of a recording keeps its room. What stands beside it gives way in a fixed order.
     #[test]
     fn a_narrow_title_row_writes_less_at_its_right_end_before_the_name_loses_its_room() {
@@ -791,18 +782,5 @@ mod tests {
         assert!(!TitleRow::fitting(369.0, 0.0, None, switch).switch_name);
         assert_eq!(TitleRow::fitting(340.0, 0.0, refining, None), row(true, true, true));
         assert!(!TitleRow::fitting(339.0, 0.0, refining, None).refining_words);
-    }
-
-    /// Lines from another program may have no length, or end before they begin.
-    #[test]
-    fn without_times_the_share_of_talk_is_counted_by_letters() {
-        let (me, others) = (Some(Speaker::Me), Some(Speaker::Others));
-        let call = [line(me, 0.0, "Раз"), line(others, -3.0, "Раз, два и"), line(others, f64::NAN, "ещё")];
-        let share = my_share(&call).unwrap();
-        assert!((share - 3.0 / 16.0).abs() < 1e-6, "3 of 16 letters are mine, not {share}");
-        // A line that ends before it begins counts as nothing next to lines that are in order.
-        let call = [line(me, 10.0, "Раз"), line(others, -3.0, "Раз, два и"), line(others, 10.0, "ещё")];
-        assert_eq!(my_share(&call), Some(0.5));
-        assert_eq!(my_share(&[line(me, 0.0, ""), line(others, 0.0, "")]), None, "nothing was said at all");
     }
 }

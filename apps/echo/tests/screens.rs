@@ -1145,3 +1145,117 @@ fn every_language_fits_every_screen() {
         screen.save(&format!("lang-{code}-record"));
     }
 }
+
+#[path = "common/season.rs"]
+mod season;
+
+/// "Обзор" in both themes: a library without a summary, then a season of work with its numbers, its chart and its
+/// tasks, a bar under the pointer, a task that was just ticked, the three periods, one project, a week in which
+/// nothing was recorded, a wide window, the smallest one, more months than the chart shows, and a library without
+/// recordings.
+#[test]
+fn the_overview_in_both_themes() {
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let mut screen = Screen::new(dark);
+        screen.app().overview.zone = Some(season::moscow());
+        screen.act(Action::Switch(Mode::Overview));
+        season::counted(&mut screen);
+        screen.save(&format!("overview-no-summaries-{theme}"));
+
+        season::season(&mut screen);
+        season::counted(&mut screen);
+        screen.save(&format!("overview-{theme}"));
+        // What a bar tells a pointer that rests on it.
+        screen.harness.get_by_label_contains("Пн, 21 декабря").hover();
+        screen.settle();
+        assert_eq!(screen.harness.query_all_by_label_contains("Пн, 21 декабря").count(), 2);
+        screen.save(&format!("overview-bar-{theme}"));
+        // A task that was ticked here stays where it is, with a line through it.
+        {
+            let boxes = screen.harness.query_all_by_role(egui::accesskit::Role::CheckBox);
+            let label = |task: &egui_kittest::Node<'_>| egui_kittest::kittest::NodeT::accesskit_node(task).label();
+            let mut tasks = boxes.filter(|task| label(task).is_some_and(|label| label.contains("Отправить Марине")));
+            tasks.next().expect("the task is listed").click();
+        }
+        season::counted(&mut screen);
+        screen.save(&format!("overview-ticked-{theme}"));
+        for (period, name) in [("7 дней", "week"), ("Всё время", "all-time")] {
+            screen.click(period);
+            season::counted(&mut screen);
+            screen.save(&format!("overview-{name}-{theme}"));
+        }
+        // One project, with the folder inside it. The rows by project have nothing to compare there.
+        screen.act(Action::Choose(Some(id(901))));
+        screen.click("30 дней");
+        season::counted(&mut screen);
+        assert!(screen.has("Обзор: Работа") && !screen.has("По проектам"));
+        screen.save(&format!("overview-project-{theme}"));
+        // A folder whose last recording is older than a week.
+        screen.act(Action::Choose(Some(id(903))));
+        screen.click("7 дней");
+        season::counted(&mut screen);
+        assert!(screen.shows("За последние 7 дней записей нет"));
+        screen.save(&format!("overview-nothing-in-period-{theme}"));
+
+        // With the list put away the four tiles stand in one row.
+        screen.act(Action::Choose(None));
+        screen.click("30 дней");
+        screen.app().sidebar.collapsed = true;
+        season::counted(&mut screen);
+        screen.save(&format!("overview-wide-{theme}"));
+        screen.app().sidebar.collapsed = false;
+        // The smallest window: the tasks stand under the numbers, and are reached by scrolling.
+        screen.harness.set_size(MIN_SIZE);
+        season::counted(&mut screen);
+        screen.save_any(&format!("overview-small-{theme}"));
+        screen.harness.get_by_label("за всё время").scroll_to_me();
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label_contains("Пекарня: знакомство, ").scroll_to_me();
+        screen.settle();
+        screen.save_any(&format!("overview-small-tasks-{theme}"));
+
+        // More than two years of recordings: the chart says that it leaves the older months out. In the narrowest
+        // column that the numbers get beside the tasks, the legend gives the row of the title up to those words.
+        screen.harness.set_size(egui::vec2(1238.0, echo::app::SIZE.y));
+        season::add(&mut screen, [season::file(242, "Давняя лекция.mp4", "2023-05-05T10:00:00.000Z", 7200.0)]);
+        season::counted(&mut screen);
+        screen.click("Всё время");
+        season::counted(&mut screen);
+        assert!(screen.has("показаны последние 24 месяца"));
+        // Back from the tasks to the top of the numbers.
+        screen.harness.get_by_label_contains("Записи: ").scroll_to_me();
+        screen.settle();
+        screen.save_any(&format!("overview-months-cut-{theme}"));
+
+        // A library in which nothing was recorded yet.
+        screen.harness.set_size(echo::app::SIZE);
+        let library = screen.app().library.clone();
+        for entry in library.entries() {
+            library.delete(&entry.id).unwrap();
+        }
+        screen.act(Action::OpenLibrary);
+        season::counted(&mut screen);
+        assert!(screen.has("Записать созвон"));
+        screen.save(&format!("overview-empty-{theme}"));
+    }
+}
+
+/// "Обзор" in the four languages and both places of the navigation, in a window of the usual size and in the
+/// smallest one. The dark theme has the navigation on the left here, and the light one has it at the top.
+#[test]
+fn the_overview_in_every_language() {
+    for (language, code, _) in Language::ALL {
+        for (navigation, place) in [(Navigation::Left, "left"), (Navigation::Top, "top")] {
+            let mut screen = Screen::with_navigation(navigation == Navigation::Left, common::installed(), navigation);
+            screen.app().language = language;
+            screen.app().overview.zone = Some(season::moscow());
+            season::season(&mut screen);
+            screen.act(Action::Switch(Mode::Overview));
+            season::counted(&mut screen);
+            screen.save(&format!("lang-{code}-overview-{place}"));
+            screen.harness.set_size(MIN_SIZE);
+            season::counted(&mut screen);
+            screen.save_any(&format!("lang-{code}-overview-{place}-small"));
+        }
+    }
+}

@@ -703,16 +703,17 @@ pub fn tabs<T: Copy + PartialEq>(
     for (tab, label, count) in tabs {
         let active = *tab == current;
         let weight = if active { Weight::Semibold } else { Weight::Medium };
-        // As wide as the bold text, so that nothing moves when the tab changes.
-        let width = line(ui, label, font(14.0, Weight::Semibold), palette.foreground, 200.0).size().x;
-        let number = (*count > 0).then(|| count.to_string());
-        let number = number.map(|number| line(ui, &number, mono(11.0, Weight::Regular), palette.secondary, 60.0));
+        let (width, number) = tab_parts(ui, label, *count);
         let room = number.as_ref().map_or(0.0, |number| number.size().x + 6.0);
         let rect = Rect::from_min_size(pos2(left, left_center.y - 16.0), vec2(width + room + 24.0, 32.0));
         // Said together with the name. The tab is known by its name alone, so it stays the same one, with the focus
         // on it, when the number changes.
         let spoken = (*count > 0).then(|| format!("{label} {count}"));
         let response = clickable(ui, rect, ("tab", *label), spoken.as_deref().unwrap_or(label));
+        if active {
+            // The ground of the open part is only painted. Whoever listens to the screen hears which one it is.
+            ui.ctx().accesskit_node_builder(response.id, |node| node.set_selected(true));
+        }
         let hover = feedback(ui, &response).hover;
         let fill = if active { palette.surface } else { Color32::TRANSPARENT };
         ui.painter().rect_filled(rect, radius::MD, fill);
@@ -729,6 +730,24 @@ pub fn tabs<T: Copy + PartialEq>(
     }
     let right = (left - 4.0).max(left_center.x);
     (chosen, Rect::from_min_max(pos2(left_center.x, left_center.y - 16.0), pos2(right, left_center.y + 16.0)))
+}
+
+/// How wide the name of a tab is, and the number that stands after it.
+fn tab_parts(ui: &Ui, label: &str, count: usize) -> (f32, Option<Arc<Galley>>) {
+    let palette = colors(ui);
+    // As wide as the bold text, so that nothing moves when the tab changes.
+    let width = line(ui, label, font(14.0, Weight::Semibold), palette.foreground, 200.0).size().x;
+    let number = (count > 0).then(|| count.to_string());
+    (width, number.map(|number| line(ui, &number, mono(11.0, Weight::Regular), palette.secondary, 60.0)))
+}
+
+/// How wide [`tabs`] are, for whoever has to give them a place that ends at an edge.
+pub fn tabs_width<T>(ui: &Ui, tabs: &[(T, &str, usize)]) -> f32 {
+    let wide = |(_, label, count): &(T, &str, usize)| {
+        let (width, number) = tab_parts(ui, label, *count);
+        width + number.map_or(0.0, |number| number.size().x + 6.0) + 24.0
+    };
+    tabs.iter().map(wide).sum::<f32>() + 4.0 * tabs.len().saturating_sub(1) as f32
 }
 
 /// A track with a filled part, used for seeking and for the volume. Returns the new value while it is dragged.

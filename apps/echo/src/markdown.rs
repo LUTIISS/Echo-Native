@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{Align2, Color32, CursorIcon, Label, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2};
+use egui::{Align2, Color32, CursorIcon, Label, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2};
 
 use crate::app::strip;
 use crate::theme::{IconStyle, Weight, colors, font, icons, mono, radius};
@@ -159,16 +159,22 @@ fn parse_time(text: &str) -> Option<f64> {
 
 /// Shows a text, and returns what was clicked.
 pub fn show(ui: &mut Ui, text: &str, size: f32) -> Option<Click> {
-    show_spaced(ui, text, size, 1.5)
+    draw(ui, text, size, 1.5, false)
 }
 
 /// Like [`show`], on lines of a given height: where a mockup says how far apart they are.
 pub fn show_on_lines(ui: &mut Ui, text: &str, size: f32, line_height: f32) -> Option<Click> {
-    show_spaced(ui, text, size, line_height / size)
+    draw(ui, text, size, line_height / size, false)
+}
+
+/// Shows a list of tasks like [`show`], with a line through the words of every task that is done. Among tasks that
+/// are still to do, that is how the one that was just ticked is told from the others.
+pub fn tasks(ui: &mut Ui, text: &str, size: f32) -> Option<Click> {
+    draw(ui, text, size, 1.5, true)
 }
 
 /// `spacing` is the height of a line, counted in sizes of its letters. A heading is larger, and so is its line.
-fn show_spaced(ui: &mut Ui, text: &str, size: f32, spacing: f32) -> Option<Click> {
+fn draw(ui: &mut Ui, text: &str, size: f32, spacing: f32, strikes_done: bool) -> Option<Click> {
     const GUTTER: f32 = 20.0;
     let palette = colors(ui);
     let mut clicked = None;
@@ -187,8 +193,9 @@ fn show_spaced(ui: &mut Ui, text: &str, size: f32, spacing: f32) -> Option<Click
         let is_done = block.kind == Kind::Task(true);
         let color = if is_done { palette.secondary } else { palette.foreground };
         let width = ui.available_width() - indent;
-        let look = Look { size, weight, color, line_height: (size * spacing).round() };
-        let (job, times) = layout(ui, &spans(block.text), &look, width);
+        let (line_height, is_struck) = ((size * spacing).round(), is_done && strikes_done);
+        let look = Look { size, weight, color, line_height, is_struck };
+        let (job, times) = layout(ui, &spans(block.text), look, width);
         let galley = ui.painter().layout_job(job.clone());
         let row = strip(ui, galley.size().y);
         let place = row.with_min_x(row.left() + indent);
@@ -228,6 +235,8 @@ fn show_spaced(ui: &mut Ui, text: &str, size: f32, spacing: f32) -> Option<Click
 fn check_box(ui: &Ui, rect: Rect, block: &Block, done: bool) -> bool {
     let palette = colors(ui);
     let response = clickable(ui, rect.expand(5.0), ("task", block.number), block.text);
+    // The tick is only painted. Whoever listens to the screen hears whether the task is done.
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), done, block.text));
     let hover = widgets::feedback(ui, &response).hover;
     if done {
         ui.painter().rect_filled(rect, radius::SM, palette.secondary);
@@ -239,17 +248,20 @@ fn check_box(ui: &Ui, rect: Rect, block: &Block, done: bool) -> bool {
     response.clicked()
 }
 
-/// How the words of a block are set.
+/// How the words of one line are written.
+#[derive(Clone, Copy)]
 struct Look {
     size: f32,
     weight: Weight,
     color: Color32,
     line_height: f32,
+    /// A line goes through the words. The moments stay whole: they are still there to be clicked.
+    is_struck: bool,
 }
 
 /// The laid out line, and which of its letters belong to a moment.
-fn layout(ui: &Ui, spans: &[Span], look: &Look, width: f32) -> (LayoutJob, Vec<(Range<usize>, f64)>) {
-    let Look { size, weight, color, line_height } = *look;
+fn layout(ui: &Ui, spans: &[Span], look: Look, width: f32) -> (LayoutJob, Vec<(Range<usize>, f64)>) {
+    let Look { size, weight, color, line_height, is_struck } = look;
     let palette = colors(ui);
     let wrap = TextWrapping { max_width: width.max(1.0), ..TextWrapping::default() };
     let mut job = LayoutJob { wrap, ..LayoutJob::default() };
@@ -268,6 +280,7 @@ fn layout(ui: &Ui, spans: &[Span], look: &Look, width: f32) -> (LayoutJob, Vec<(
             background: if span.time.is_some() || span.code { palette.surface } else { Color32::TRANSPARENT },
             expand_bg: 2.0,
             italics: span.italic,
+            strikethrough: if is_struck && span.time.is_none() { Stroke::new(1.0, color) } else { Stroke::NONE },
             line_height: Some(line_height),
             valign: egui::Align::Center,
             ..TextFormat::default()
@@ -424,6 +437,43 @@ mod tests {
         assert_eq!(toggle_task(text, 3), text);
         assert_eq!(toggle_task(text, 99), text, "a line that is not there changes nothing");
         assert_eq!(toggle_task("- [ ] раз\r\n- [ ] два", 1), "- [ ] раз\n- [x] два");
+    }
+
+    /// The overview counts the tasks of every summary without drawing one of them. What it counts has to be what a
+    /// summary shows with a box, or the number on its tile would not be the number of boxes behind it.
+    #[test]
+    fn the_tasks_that_the_overview_counts_are_the_tasks_that_a_summary_shows() {
+        use echo_core::overview::{task_at, tasks_in};
+        let texts = [
+            "## Задачи\n- [ ] раз [01:05]\n  * [x] два\n• [X] три\n- пункт [ ]\n# - [ ] заголовок\n-[ ] слитно",
+            "- [ ]четыре\r\n\t- [ ] пять\r\n          - [x] шесть **важно**",
+            "- [ ] вписать [ ] в форму\n* [ ] [12:34]\n- [я] не коробка\n1. [ ] по номеру\n> - [ ] цитата",
+            "",
+            "- [",
+            "---\n- - [ ] вложенный знак",
+        ];
+        for text in texts {
+            let shown: Vec<(usize, &str, bool)> = blocks(text)
+                .iter()
+                .filter_map(|block| match block.kind {
+                    Kind::Task(done) => Some((block.number, block.text, done)),
+                    _ => None,
+                })
+                .collect();
+            let counted = tasks_in(text);
+            let found: Vec<(usize, &str, bool)> =
+                counted.iter().map(|task| (task.line, task.text.as_str(), task.is_done)).collect();
+            assert_eq!(found, shown, "{text:?}");
+            // A tick that is set from the overview turns the task that was counted, and no other line.
+            for task in &counted {
+                let turned = toggle_task(text, task.line);
+                assert_eq!(task_at(&turned, task.line).map(|now| now.is_done), Some(!task.is_done), "{text:?}");
+                assert_eq!(tasks_in(&turned).len(), counted.len(), "{text:?}");
+            }
+        }
+        // A box with nothing after it is drawn, and asks for nothing: that one is not counted.
+        assert_eq!(blocks("- [ ]")[0].kind, Kind::Task(false));
+        assert!(tasks_in("- [ ]").is_empty() && task_at("- [ ]", 0).is_none());
     }
 
     #[test]

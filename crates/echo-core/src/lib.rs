@@ -8,6 +8,7 @@ pub mod export;
 pub mod library;
 pub mod live;
 pub mod model;
+pub mod overview;
 pub mod queue;
 pub mod recording;
 pub mod search;

@@ -42,6 +42,12 @@ pub struct Palette {
     /// too pale in the light theme.
     pub found_mark: Color32,
     pub found_mark_current: Color32,
+    /// The parts of a bar that says who is heard in recordings: me, the others, and recordings without two sides.
+    /// From the loudest to the quietest, and the quietest can still be told from the canvas that it lies on. A tile
+    /// is a little lighter than the canvas, and only the first two lie on one.
+    pub part_me: Color32,
+    pub part_others: Color32,
+    pub part_unsplit: Color32,
 }
 
 const fn rgb(hex: u32) -> Color32 {
@@ -72,6 +78,9 @@ static DARK: Palette = Palette {
     on_found_current: rgb(0x111111),
     found_mark: rgb(0x8f7c00),
     found_mark_current: rgb(0xf5d90a),
+    part_me: rgb(0xf0f0f0),
+    part_others: rgb(0xa8a8a8),
+    part_unsplit: rgb(0x6b6b6b),
 };
 
 static LIGHT: Palette = Palette {
@@ -98,6 +107,9 @@ static LIGHT: Palette = Palette {
     on_found_current: rgb(0x111111),
     found_mark: rgb(0xa38500),
     found_mark_current: rgb(0x6b5600),
+    part_me: rgb(0x0a0a0a),
+    part_others: rgb(0x525252),
+    part_unsplit: rgb(0x949494),
 };
 
 impl Palette {
@@ -301,6 +313,30 @@ mod tests {
             // A border would be lost there, which is why the line is not drawn in its color.
             let border = contrast(palette.border_strong, palette.chrome);
             assert!(border < 3.0, "{name}: a border has {border:.1}");
+        }
+    }
+
+    /// The bars of the overview say who is heard by three tones of one color. Their order never changes, a legend
+    /// names them and every bar says its numbers in words, so the tone is never the only thing that tells.
+    #[test]
+    fn the_parts_of_a_bar_can_be_seen_on_their_ground_and_told_from_each_other_in_both_themes() {
+        for (name, palette) in [("dark", &DARK), ("light", &LIGHT)] {
+            let parts = [palette.part_me, palette.part_others, palette.part_unsplit];
+            // A bar is a sign, not text, and a sign needs less.
+            for (part, ground) in [(parts[0], palette.card), (parts[1], palette.card)]
+                .into_iter()
+                .chain(parts.map(|part| (part, palette.canvas)))
+            {
+                let seen = contrast(part, ground);
+                assert!(seen >= 3.0, "{name}: {part:?} on {ground:?} has {seen:.1}");
+            }
+            // From the loudest to the quietest, and each a clear step away from the next one.
+            for pair in parts.windows(2) {
+                let (louder, quieter) = (contrast(pair[0], palette.canvas), contrast(pair[1], palette.canvas));
+                assert!(louder > quieter, "{name}: {:?} is louder than {:?}", pair[1], pair[0]);
+                let apart = contrast(pair[0], pair[1]);
+                assert!(apart >= 2.0, "{name}: {:?} and {:?} are {apart:.1} apart", pair[0], pair[1]);
+            }
         }
     }
 }

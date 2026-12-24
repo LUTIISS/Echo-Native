@@ -30,6 +30,7 @@ use crate::chooser::Chooser;
 use crate::export::{self, Format};
 use crate::hotkey::Hotkey;
 use crate::i18n::{Language, Strings, fill};
+use crate::overview::{self, Overview};
 use crate::project_window::ProjectWindow;
 use crate::record::{Live, Sources};
 use crate::rows::Rows;
@@ -54,16 +55,19 @@ pub enum Mode {
     Live,
     /// Files on their way to becoming text.
     Media,
+    /// What the recordings add up to, and the tasks that are still open after them.
+    Overview,
 }
 
 impl Mode {
-    pub const ALL: [Self; 3] = [Self::Records, Self::Live, Self::Media];
+    pub const ALL: [Self; 4] = [Self::Records, Self::Live, Self::Media, Self::Overview];
 
     pub fn name(self, t: &Strings) -> &str {
         match self {
             Self::Records => &t.mode_records,
             Self::Live => &t.mode_live,
             Self::Media => &t.mode_media,
+            Self::Overview => &t.mode_overview,
         }
     }
 
@@ -73,6 +77,7 @@ impl Mode {
             Self::Records => egui::Key::Num1,
             Self::Live => egui::Key::Num2,
             Self::Media => egui::Key::Num3,
+            Self::Overview => egui::Key::Num4,
         }
     }
 }
@@ -90,6 +95,8 @@ pub enum View {
     Media,
     /// "Медиа": one file in work.
     Session(String),
+    /// "Обзор": the numbers of a period, and the open tasks.
+    Overview,
 }
 
 /// Something that is being transcribed, or waits for it, or has failed.
@@ -217,6 +224,8 @@ pub enum Action {
     StopHint,
     /// Plays the open recording from this second.
     Play(f64),
+    /// Opens a recording at the line that is said at this second. Nothing is played.
+    OpenAt(String, f64),
     Summarize(String),
     SaveSummary(String, Summary),
     AskAbout(String, String),
@@ -305,6 +314,8 @@ pub struct EchoApp {
     pub sources: Sources,
     pub sidebar: Sidebar,
     pub(crate) chooser: Chooser,
+    /// The numbers of "Обзор", and what was ticked there.
+    pub overview: Overview,
     pub transcript: Transcript,
     pub settings_section: Option<Section>,
     /// Counted in the background once the settings are open.
@@ -385,6 +396,7 @@ impl EchoApp {
             sources: Sources::default(),
             sidebar: Sidebar::default(),
             chooser: Chooser::default(),
+            overview: Overview::default(),
             transcript: Transcript::default(),
             settings_section: None,
             library_size: None,
@@ -442,6 +454,7 @@ impl EchoApp {
             Mode::Records => self.opened.clone().map_or(View::Records, View::Entry),
             Mode::Live => View::Live,
             Mode::Media => self.watched.clone().map_or(View::Media, View::Session),
+            Mode::Overview => View::Overview,
         }
     }
 
@@ -555,6 +568,7 @@ impl EchoApp {
             View::Live => record::show(self, ui),
             View::Media => media::show(self, ui),
             View::Session(id) if self.session(&id).is_some() => media::one(self, ui, &id),
+            View::Overview => overview::show(self, ui),
             // What was shown is gone, for example deleted. Its mode stays open.
             View::Entry(_) => self.act(Action::Show(View::Records)),
             View::Session(_) => self.act(Action::Show(View::Media)),
@@ -832,6 +846,12 @@ impl EchoApp {
             }
             Action::StopHint => self.talk.iter_mut().for_each(Talk::stop),
             Action::Play(seconds) => transcript::play(self, seconds),
+            Action::OpenAt(id, seconds) => {
+                self.show_view(View::Entry(id));
+                // The lines are in the text, whichever part of the recording was open before.
+                self.tab = Tab::Text;
+                self.transcript.go_to(seconds);
+            }
             Action::Summarize(id) => self.summarize(ctx, &id),
             Action::SaveSummary(id, summary) => self.save_summary(&id, summary),
             Action::AskAbout(id, question) => self.ask_about(ctx, &id, question),
@@ -922,6 +942,7 @@ impl EchoApp {
                 self.access = Access::Opening(None);
                 (self.entries, self.meta) = (Vec::new(), Metadata::default());
                 self.chooser.documents.forget(None);
+                self.overview.forget();
                 self.close_recording();
             }
         }
@@ -938,6 +959,10 @@ impl EchoApp {
         } else if self.view() != before {
             self.transcript.fall_silent();
         }
+        if self.mode != Mode::Overview {
+            // Whatever was ticked there stays in its place only for as long as the mode is looked at.
+            self.overview.leave();
+        }
     }
 
     /// Opens a mode with something in it.
@@ -948,6 +973,7 @@ impl EchoApp {
             View::Live => app.mode = Mode::Live,
             View::Media => (app.mode, app.watched) = (Mode::Media, None),
             View::Session(id) => (app.mode, app.watched) = (Mode::Media, Some(id)),
+            View::Overview => app.mode = Mode::Overview,
         });
     }
 

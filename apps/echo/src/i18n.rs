@@ -209,6 +209,19 @@ strings! {
     // that ask the system to keep it and the window of Echo out of a shared screen.
     bar_expand, bar_collapse, bar_expand_news, bar_handle, bar_empty, bar_empty_key, hide_from_sharing,
     bar_shown_anyway, screen_sharing, hide_bar, hide_window, both_shown_anyway, stop_call,
+    // The overview: what the recordings add up to, and the tasks that their summaries leave open. The names of the
+    // days and of the months are lists, from Monday and from January, with a bar between two names.
+    mode_overview, named_value, period_week, period_month, period_all,
+    overview_recordings, overview_calls_among, overview_no_calls, overview_change_week, overview_change_month,
+    overview_same_week, overview_same_month, overview_time, overview_average,
+    overview_i_speak, overview_share_calls, overview_no_sides, overview_i_speak_share,
+    overview_open_tasks, overview_tasks_from, overview_all_time, overview_no_summaries,
+    overview_by_days, overview_by_months, overview_months_cut, overview_unsplit, overview_unsplit_hint,
+    overview_nothing, overview_day, overview_month, weekdays_short, months, months_in_dates, months_short,
+    overview_by_projects, overview_no_folder, overview_show_in_records, overview_open_recording, overview_more_tasks,
+    overview_tasks_wait, overview_tasks_need_ai, overview_no_open_tasks, overview_all_done,
+    overview_no_tasks_in_summaries, overview_empty_title, overview_empty_folder, overview_empty_hint,
+    overview_record_call, overview_none_in_period, overview_none_hint, overview_show_all_time, overview_counting,
 }
 
 /// Spoken languages offered for transcription, by Whisper's codes.

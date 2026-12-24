@@ -17,6 +17,7 @@ mod markdown;
 mod media;
 #[cfg(target_os = "macos")]
 pub mod menu;
+pub mod overview;
 mod player;
 mod processing;
 pub mod project_window;
