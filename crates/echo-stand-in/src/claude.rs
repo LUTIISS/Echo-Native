@@ -5,11 +5,16 @@
 //! for the request to stop, `long story` begins an answer and never ends it, `crash` ends the program, and `limit`
 //! is answered the way a used-up subscription is.
 //!
+//! The request to stop is answered as the real program was seen to do it. In the middle of an answer it confirms and
+//! ends the answer as failed. With nothing to stop it only confirms. A request that comes before the program has
+//! begun is confirmed and forgotten (`begin late`).
+//!
 //! A message that says `stand-in, ` and then a wish gets that, as in `stand-in, say it back`. The wishes: `say it
 //! back` (the message itself), `which arguments`, `which instructions`, `which folder`, `the real way` (thoughts, the
 //! answer once more as a whole and notes around `Hello`), `in one piece`, `say nothing`, `with noise`, `slow story`
-//! (two pieces, 400 ms apart), `keep silent`, `talk on` (writes for 25 seconds and hears nothing meanwhile, not even
-//! the request to stop), `fall asleep` (answers, and then reads nothing for a minute), `answer and leave` (ends
+//! (two pieces, 400 ms apart), `keep silent`, `begin late` (begins after the first
+//! request to stop, and then never ends by itself), `talk on` (writes for 25 seconds and hears nothing meanwhile, not
+//! even the request to stop), `fall asleep` (answers, and then reads nothing for a minute), `answer and leave` (ends
 //! quietly after its answer), `half a line`, `crash loudly`, `signed out`, `used up`, `went wrong`, `went wrong
 //! without a word`, and `hold on to <address>` (keeps a connection there for as long as it lives).
 //!
@@ -33,10 +38,19 @@ pub fn run(arguments: &[String]) -> i32 {
     }
     say(r#"{"type":"system","subtype":"init"}"#);
     let mut held = None;
+    // An answer that has begun and not ended, and one that has not begun yet.
+    let (mut is_writing, mut begins_late) = (false, false);
     for (turn, line) in lines().enumerate() {
         if line.contains("interrupt") {
             say(r#"{"type":"control_response"}"#);
-            say(r#"{"type":"result","subtype":"error_during_execution","is_error":true}"#);
+            if std::mem::take(&mut is_writing) {
+                say(r#"{"type":"result","subtype":"error_during_execution","is_error":true}"#);
+            }
+            if std::mem::take(&mut begins_late) {
+                say(r#"{"type":"system","subtype":"init"}"#);
+                piece("Late");
+                is_writing = true;
+            }
             continue;
         }
         if has("signed-out") {
@@ -78,7 +92,8 @@ pub fn run(arguments: &[String]) -> i32 {
                 piece("Two");
                 say(DONE);
             }
-            "keep silent" => {}
+            "keep silent" => is_writing = true,
+            "begin late" => begins_late = true,
             "answer and leave" => {
                 answer("leaving");
                 return 0;
@@ -107,7 +122,10 @@ pub fn run(arguments: &[String]) -> i32 {
                 held = hold(&line);
                 answer(if held.is_some() { "holding" } else { "nobody there" });
             }
-            _ if line.contains("long story") => piece("Once"),
+            _ if line.contains("long story") => {
+                piece("Once");
+                is_writing = true;
+            }
             _ if line.contains("crash") => return 1,
             _ if line.contains("limit") => {
                 say(r#"{"type":"result","is_error":true,"result":"You have hit your limit"}"#);

@@ -95,6 +95,38 @@ fn a_question_that_is_taken_back_at_once_does_not_hold_up_the_next() {
     }
 }
 
+/// An answer may be complete in the moment in which it is taken back. Then there is nothing left to stop, and what the
+/// program says about that must not be taken for the answer to the next question.
+#[test]
+fn a_question_that_is_taken_back_when_its_answer_is_complete_does_not_spoil_the_next() {
+    for service in [Service::Claude, Service::ChatGpt] {
+        let mut chat = open(service);
+        for _ in 0..5 {
+            let cancel = Cancel::default();
+            cancel.cancel();
+            let error = chat.ask("a short one", &cancel, &mut |_| {}).unwrap_err();
+            assert!(error.is::<Cancelled>(), "{service:?}: {error:#}");
+            assert!(!ask(&mut *chat, "next").unwrap().is_empty(), "{service:?}: the next question has its answer");
+        }
+    }
+}
+
+/// Claude Code confirms a request to stop that comes before it has begun, and then writes the whole answer. During a
+/// call that was the wait for the second of two questions in a row.
+#[test]
+fn a_question_that_is_taken_back_before_the_program_has_begun_is_stopped_when_it_begins() {
+    let mut chat = open(Service::Claude);
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let start = Instant::now();
+    let error = chat.ask("stand-in, begin late", &cancel, &mut |_| {}).unwrap_err();
+    // Whoever waits for the end of that answer gives up after five seconds, and with it the whole conversation.
+    assert!(error.is::<Cancelled>(), "{error:#}");
+    assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+    let next = ask(&mut *chat, "next").unwrap();
+    assert!(next.starts_with("turn ") && next != "turn 1!", "the same program goes on: {next}");
+}
+
 /// What people say on a call must never turn into an action.
 #[test]
 fn nobody_brings_tools_along() {

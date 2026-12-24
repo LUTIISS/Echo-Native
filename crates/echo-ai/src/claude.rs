@@ -31,10 +31,16 @@ impl Claude {
     }
 
     /// Asks the program to stop, and reads up to the end of the answer so that the next one starts clean.
+    ///
+    /// A question that is taken back at once finds a program that has not begun yet. It says that it has stopped, and
+    /// then it begins and writes the whole answer. So it is told once more when it begins. With nothing to stop, it
+    /// only says so again, and that is passed over.
     fn interrupt(&mut self) -> Result<()> {
-        self.program.send(&json!({
+        let stop = json!({
             "type": "control_request", "request_id": "stop", "request": { "subtype": "interrupt" }
-        }))?;
+        });
+        self.program.send(&stop)?;
+        let mut has_answered = false;
         let patience = Cancel::default();
         // For all of it: a program that does not hear the request may go on writing for minutes.
         let limit = Instant::now() + STOPPING;
@@ -44,8 +50,15 @@ impl Claude {
                 bail!("Claude Code does not stop");
             }
             let Some(line) = self.program.line(&patience, left)? else { bail!(Problem::Ended) };
-            if serde_json::from_str::<Value>(&line).is_ok_and(|message| message["type"] == "result") {
-                return Ok(());
+            let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+            match message["type"].as_str() {
+                Some("result") => return Ok(()),
+                Some("control_response") => has_answered = true,
+                Some("system" | "stream_event") if has_answered => {
+                    self.program.send(&stop)?;
+                    has_answered = false;
+                }
+                _ => {}
             }
         }
     }

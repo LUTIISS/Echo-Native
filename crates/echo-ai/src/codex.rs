@@ -86,7 +86,8 @@ impl Chat for Codex {
             }
             match message["method"].as_str() {
                 Some("item/agentMessage/delta") => on_text(message["params"]["delta"].as_str().unwrap_or_default()),
-                Some("turn/completed") => {
+                // The end of an answer that was stopped may arrive late. It is not the end of this one.
+                Some("turn/completed") if is_end_of(turn.as_deref(), &message) => {
                     let turn = &message["params"]["turn"];
                     return match turn["error"]["message"].as_str() {
                         Some(said) if said.contains("401") => Err(Problem::SignedOut.into()),
@@ -98,6 +99,11 @@ impl Chat for Codex {
             }
         }
     }
+}
+
+/// Whether a message ends the answer with this name. The server names an answer before it says anything about it.
+fn is_end_of(turn: Option<&str>, message: &Value) -> bool {
+    turn.is_some_and(|turn| message["params"]["turn"]["id"].as_str().is_none_or(|ended| ended == turn))
 }
 
 /// The tool servers that the user has given to Codex. There is no switch for all of them, and an empty list of our own
@@ -198,6 +204,17 @@ mod tests {
     use super::*;
 
     /// What people say on a call must never reach a tool, so every tool server has to be switched off by its name.
+    #[test]
+    fn the_end_of_an_answer_that_was_stopped_is_not_the_end_of_the_next_one() {
+        let ended = |turn: Value| json!({ "method": "turn/completed", "params": { "turn": turn } });
+        assert!(is_end_of(Some("u2"), &ended(json!({ "id": "u2", "status": "completed" }))));
+        assert!(!is_end_of(Some("u2"), &ended(json!({ "id": "u1", "status": "interrupted" }))));
+        // The server has not even said which answer it is about to give.
+        assert!(!is_end_of(None, &ended(json!({ "id": "u1", "status": "interrupted" }))));
+        // A version that does not name them is believed.
+        assert!(is_end_of(Some("u2"), &ended(json!({ "status": "completed" }))));
+    }
+
     #[test]
     fn every_tool_server_is_known_by_name_or_codex_is_not_used() {
         let names = |printed: &str| listed(printed).map_err(|problem| problem.to_string());

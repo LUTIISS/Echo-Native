@@ -25,7 +25,7 @@ pub fn run(arguments: &[String]) -> i32 {
         return 0;
     }
     note("codex-arguments", &arguments.join(" "));
-    let mut server = Server { arguments, thread: String::new(), held: None };
+    let mut server = Server { arguments, thread: String::new(), is_writing: false, held: None };
     for line in lines() {
         let id = number(&line, "\"id\":").unwrap_or_default();
         match text(&line, "method").unwrap_or_default().as_str() {
@@ -39,11 +39,13 @@ pub fn run(arguments: &[String]) -> i32 {
                 say(r#"{"method":"thread/started","params":{}}"#);
                 answer(id, r#"{"thread":{"id":"t1"}}"#);
             }
-            "turn/interrupt" => {
+            "turn/interrupt" if server.is_writing => {
+                server.is_writing = false;
                 completed("interrupted", None);
                 // The real server confirms the request too, after the answer has ended.
                 answer(id, "{}");
             }
+            "turn/interrupt" => refuse(id, "no active turn to interrupt"),
             "turn/start" => {
                 if let Some(code) = server.turn(id, &line) {
                     return code;
@@ -59,6 +61,8 @@ struct Server<'a> {
     arguments: &'a [String],
     /// The request that began the conversation, as it arrived.
     thread: String,
+    /// An answer has begun and not ended.
+    is_writing: bool,
     held: Option<TcpStream>,
 }
 
@@ -100,7 +104,7 @@ impl Server<'_> {
                 delta("Two");
                 completed("completed", None);
             }
-            "keep silent" => {}
+            "keep silent" => self.is_writing = true,
             "answer and leave" => {
                 told("leaving");
                 return Some(0);
@@ -127,7 +131,10 @@ impl Server<'_> {
                 self.held = hold(line);
                 told(if self.held.is_some() { "holding" } else { "nobody there" });
             }
-            _ if line.contains("long story") => delta("Hello"),
+            _ if line.contains("long story") => {
+                delta("Hello");
+                self.is_writing = true;
+            }
             _ if line.contains("crash") => return Some(1),
             _ => told("Hello"),
         }
