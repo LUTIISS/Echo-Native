@@ -1197,7 +1197,7 @@ dependencies = [
 
 [[package]]
 name = "echo"
-version = "0.2.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "anyhow",
  "cpal",
@@ -1227,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "echo-ai"
-version = "0.2.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "anyhow",
  "echo-core",
@@ -1243,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "echo-capture"
-version = "0.2.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "anyhow",
  "cpal",
@@ -1264,7 +1264,7 @@ dependencies = [
 
 [[package]]
 name = "echo-core"
-version = "0.2.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "anyhow",
  "calamine",
@@ -1290,7 +1290,7 @@ dependencies = [
 
 [[package]]
 name = "echo-keys"
-version = "0.2.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "echo-stand-in"
-version = "0.2.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "tempfile",
 ]
