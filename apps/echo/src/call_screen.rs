@@ -315,10 +315,11 @@ fn bar_hide(app: &mut EchoApp, ui: &Ui, area: Rect) {
         IconStyle::Bold,
         palette.secondary,
     );
-    let switch = widgets::Switch::new(&t.hide_from_sharing, app.settings.bar.hide);
+    let switch = widgets::Switch::new(&t.hide_from_sharing, app.hides_bar());
     let (turned, switch) = switch.show(ui, pos2(row.right() - BAR_SIDE, y), "hide");
     if let Some(on) = turned {
-        app.settings.bar.hide = on;
+        // From here on it is what the user has said, on this system and on any other.
+        app.settings.bar.hidden = Some(on);
         app.act(Action::SaveSettings);
     }
     // After the sign, and clear of the switch.

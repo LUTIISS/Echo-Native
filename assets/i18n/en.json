@@ -505,7 +505,6 @@
   "screenSharing": "Screen sharing",
   "hideBar": "Hide the control bar",
   "hideWindow": "Hide the Echo window",
-  "bothShownAnyway": "On this version of macOS both are visible when you share the whole screen. Another shared window or tab does not include them.",
   "stopCall": "Stop recording",
   "modeOverview": "Overview",
   "namedValue": "{name}: {value}",

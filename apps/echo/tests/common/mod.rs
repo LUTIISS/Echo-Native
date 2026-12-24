@@ -8,6 +8,7 @@ use std::time::Duration;
 use echo::EchoApp;
 use echo::ai::State;
 use echo::app::{Action, Call};
+use echo::bar::Hiding;
 use echo::record::Live;
 use echo::talk::Talk;
 use echo_ai::chat::Model;
@@ -17,6 +18,7 @@ use echo_core::documents::Project;
 use echo_core::live::Text;
 use echo_core::settings::{Navigation, Settings};
 use echo_core::tools::Tools;
+use echo_keys::screen::{Desktop, Display};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
@@ -151,16 +153,32 @@ impl Screen {
     /// second start finds what the first one has left. Never the real settings, and never the real library.
     /// Without settings that say `setupDone`, the window shows the first steps and nothing else.
     pub fn start(home: &Path) -> Self {
+        Self::start_on(home, Hiding::Kept)
+    }
+
+    /// The same on a computer of a kind that the test names: one that keeps a window out of a shared screen when
+    /// it is asked to, or one that shows it anyway. Echo knows which it is before its first picture.
+    pub fn start_on(home: &Path, hiding: Hiding) -> Self {
         let library = home.join("library");
         if !library.exists() {
             fill_library(&library);
         }
         let path = home.join("settings.json");
         let settings = Settings { library_dir: Some(library), ..Settings::load(&path) };
-        Self::build(settings, Some(path), installed(), None)
+        Self::build_on(hiding, settings, Some(path), installed(), None)
     }
 
     fn build(settings: Settings, path: Option<PathBuf>, tools: Tools, library: Option<tempfile::TempDir>) -> Self {
+        Self::build_on(Hiding::Kept, settings, path, tools, library)
+    }
+
+    fn build_on(
+        hiding: Hiding,
+        settings: Settings,
+        path: Option<PathBuf>,
+        tools: Tools,
+        library: Option<tempfile::TempDir>,
+    ) -> Self {
         use_stand_ins();
         let theme = if settings.dark == Some(false) { egui::Theme::Light } else { egui::Theme::Dark };
         let mut builder = Harness::builder().with_size([1300.0, 750.0]).with_pixels_per_point(2.0).with_theme(theme);
@@ -174,10 +192,13 @@ impl Screen {
             app.today = Some("2026-12-22".parse().unwrap());
             app.user = "Sergey".into();
             // The same on every computer that runs the tests: a system that keeps a window out of a shared
-            // screen when it is asked to. The tests of the other kind say so themselves.
-            app.hiding = echo::bar::Hiding::Kept;
+            // screen when it is asked to, unless the test names the other kind.
+            app.hiding = hiding;
             // And one that counts its screens in points. What Windows does with pixels has tests of its own.
             app.units = echo::bar::Units::Points;
+            // No test looks at the displays of the computer it runs on. Until one makes some up with
+            // `on_displays`, the system cannot be asked, and egui is all there is to go by.
+            app.displays = Box::new(|| Err(anyhow::anyhow!("the tests have no displays but the ones they make up")));
             app.sources.frozen = true;
             app.sources.apps = [("Google Chrome", true), ("zoom.us", false), ("Telegram", false)]
                 .map(|(name, is_playing)| App {
@@ -212,6 +233,9 @@ impl Screen {
     }
 
     /// One picture, and then the system does with the window what Echo has told it in that picture.
+    ///
+    /// With several events waiting, the harness draws a picture for each, and only what the last one tells the
+    /// window is obeyed and can be asked for with `commands`. Where the others matter, give it one event at a time.
     pub fn step(&mut self) {
         let size = self.harness.input().screen_rect.map_or(self.size(), |window| window.size());
         self.harness.step();
@@ -470,6 +494,17 @@ impl Screen {
         }
         self.settle();
         told
+    }
+
+    /// The displays of the computer from here on, as the system would name them: counted in what the window has
+    /// been told the system counts in, points or pixels.
+    pub fn on_displays(&mut self, displays: Vec<Display>) {
+        let units = match self.app().units {
+            echo::bar::Units::Points => echo_keys::screen::Units::Points,
+            echo::bar::Units::Pixels => echo_keys::screen::Units::Pixels,
+        };
+        let desktop = Desktop { displays, pointer: (0.0, 0.0), units };
+        self.app().displays = Box::new(move || Ok(desktop.clone()));
     }
 
     /// How big the window is right now.

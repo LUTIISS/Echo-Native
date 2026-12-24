@@ -208,7 +208,7 @@ strings! {
     // The control bar of a call: its buttons, its handle, what it says before the first hint, and the switches
     // that ask the system to keep it and the window of Echo out of a shared screen.
     bar_expand, bar_collapse, bar_expand_news, bar_handle, bar_empty, bar_empty_key, hide_from_sharing,
-    bar_shown_anyway, screen_sharing, hide_bar, hide_window, both_shown_anyway, stop_call,
+    bar_shown_anyway, screen_sharing, hide_bar, hide_window, stop_call,
     // The overview: what the recordings add up to, and the tasks that their summaries leave open. The names of the
     // days and of the months are lists, from Monday and from January, with a bar between two names.
     mode_overview, named_value, period_week, period_month, period_all,

@@ -238,7 +238,8 @@ fn the_control_bar_of_a_call() {
         screen.app().live = Some(talking(754));
         screen.settle();
 
-        // A system that shows the bar to the others whatever it is asked: the note under the switch.
+        // A system that shows the bar to the others whatever it is asked: the note under the switch, which is off
+        // there until somebody turns it on.
         screen.app().hiding = echo::bar::Hiding::NotFromWholeScreen;
         screen.click("Развернуть пульт");
         shot(&mut screen, "open-note");
@@ -261,8 +262,9 @@ fn the_control_bar_of_a_call() {
         screen.click("Свернуть пульт");
         shot(&mut screen, "closed-plain");
 
-        // The settings: what Echo asks of the system while a screen is shared, with the note about a system that
-        // does not do it. Without the note they are among the pictures of every screen.
+        // The settings: what Echo asks of the system while a screen is shared. On a system that shows the bar
+        // anyway, only the bar has a switch, and the note says what the others see. With both switches and without
+        // the note they are among the pictures of every screen.
         screen.act(Action::OpenSettings(Some(Section::General)));
         assert!(screen.app().bar.is_none());
         screen.app().hiding = echo::bar::Hiding::NotFromWholeScreen;

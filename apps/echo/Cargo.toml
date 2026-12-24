@@ -12,6 +12,7 @@ cpal.workspace = true
 echo-ai.workspace = true
 echo-capture.workspace = true
 echo-core.workspace = true
+echo-keys.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui-phosphor.workspace = true

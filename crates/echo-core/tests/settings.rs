@@ -130,8 +130,9 @@ fn a_new_computer_starts_with_these() {
     assert!(settings.ui_language.is_none() && settings.language.is_none() && settings.dark.is_none());
     assert!(settings.microphone.is_none() && settings.call_app.is_none() && settings.call_folder.is_none());
     assert_eq!(settings.navigation, Navigation::Left);
-    // The bar of a call asks to be kept out of a shared screen, the window of Echo does not.
-    assert_eq!(settings.bar, BarSettings { place: None, expanded: false, hide: true });
+    // Nobody has said whether the bar of a call is to be kept out of a shared screen, so the window decides by
+    // what the system does. The window of Echo is not kept out.
+    assert_eq!(settings.bar, BarSettings { place: None, expanded: false, hidden: None });
     assert!(!settings.hide_window);
     assert_eq!(settings.library_dir(), default_library_dir());
     assert!(default_library_dir().ends_with(PathBuf::from("Documents").join("EchoTranscripts")));
@@ -241,12 +242,12 @@ fn the_bar_of_a_call_is_kept_as_it_was_left_and_an_old_file_has_it_as_a_new_comp
     let mut settings = Settings::load(&file);
     assert_eq!((settings.bar.clone(), settings.hide_window), (BarSettings::default(), false));
 
-    settings.bar = BarSettings { place: Some([1180.5, 64.0]), expanded: true, hide: false };
+    settings.bar = BarSettings { place: Some([1180.5, 64.0]), expanded: true, hidden: Some(false) };
     settings.hide_window = true;
     settings.save(&file).unwrap();
     let written: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     // Under names that the next version can rely on.
-    assert_eq!(written["bar"], serde_json::json!({"place": [1180.5, 64.0], "expanded": true, "hide": false}));
+    assert_eq!(written["bar"], serde_json::json!({"place": [1180.5, 64.0], "expanded": true, "hidden": false}));
     assert_eq!(written["hideWindow"], true);
     assert_eq!(Settings::load(&file), settings);
 
@@ -257,7 +258,7 @@ fn the_bar_of_a_call_is_kept_as_it_was_left_and_an_old_file_has_it_as_a_new_comp
         ("[1180.5, 64.0]", "[1180.5]", Box::new(|settings| settings.bar.place = None)),
         ("[1180.5, 64.0]", "[null, null]", Box::new(|settings| settings.bar.place = None)),
         ("\"expanded\": true", "\"expanded\": \"yes\"", Box::new(|settings| settings.bar.expanded = false)),
-        ("\"hide\": false", "\"hide\": 0", Box::new(|settings| settings.bar.hide = true)),
+        ("\"hidden\": false", "\"hidden\": 0", Box::new(|settings| settings.bar.hidden = None)),
     ];
     let good = String::from_utf8(fs::read(&file).unwrap()).unwrap();
     for (written, odd, expected) in cases {
@@ -275,4 +276,31 @@ fn the_bar_of_a_call_is_kept_as_it_was_left_and_an_old_file_has_it_as_a_new_comp
     fs::write(&file, without_bar.to_string()).unwrap();
     let expected = Settings { dark: Some(true), use_gpu: false, ..Settings::default() };
     assert_eq!(Settings::load(&file), expected);
+}
+
+/// The version before this one wrote `"hide": true` into the bar of every file it saved, whether anybody had
+/// touched the switch or not. Taken for a choice, it would ask a system for something that system does not do. So
+/// what the user says has a name of its own, and the old one counts as nothing said.
+#[test]
+fn what_the_user_says_about_hiding_the_bar_is_kept_and_what_an_older_version_wrote_by_itself_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    for (written, said) in [
+        (r#"{"bar": {"place": [10.0, 20.0], "expanded": true, "hide": true}}"#, None),
+        (r#"{"bar": {"place": [10.0, 20.0], "expanded": true, "hide": false}}"#, None),
+        (r#"{"bar": {"place": [10.0, 20.0], "expanded": true}}"#, None),
+        (r#"{"bar": {"place": [10.0, 20.0], "expanded": true, "hidden": null}}"#, None),
+        (r#"{"bar": {"place": [10.0, 20.0], "expanded": true, "hidden": true, "hide": false}}"#, Some(true)),
+        (r#"{"bar": {"place": [10.0, 20.0], "expanded": true, "hidden": false, "hide": true}}"#, Some(false)),
+    ] {
+        fs::write(&file, written).unwrap();
+        let settings = Settings::load(&file);
+        let bar = BarSettings { place: Some([10.0, 20.0]), expanded: true, hidden: said };
+        assert_eq!(settings.bar, bar, "{written}");
+        // Saved again, the old name is gone, and what was said is still said.
+        settings.save(&file).unwrap();
+        let on_disk = fs::read_to_string(&file).unwrap();
+        assert!(!on_disk.contains("\"hide\""), "{on_disk}");
+        assert_eq!(Settings::load(&file).bar, bar, "{written}");
+    }
 }

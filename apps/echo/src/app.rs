@@ -22,6 +22,7 @@ use echo_core::text::{self, SpeakerNames};
 use echo_core::tools::{Tools, models_dir};
 use echo_core::transcribe::{Cancel, Options};
 use echo_core::{Entry, Library, Metadata, Note, Recording, Segment, Summary};
+use echo_keys::screen::Desktop;
 use egui::{Context, Rect, Sense, Ui, Vec2, ViewportCommand, pos2, vec2};
 
 use crate::ai::{self, Ai, Purpose};
@@ -251,6 +252,10 @@ pub enum Action {
 /// Asks where a file of some kind shall be saved, and suggests a name for it. `None` if the user backs out.
 pub type SaveDialog = Box<dyn Fn(&str, Format) -> Option<PathBuf>>;
 
+/// Asks the system where its displays are, and what the Dock, the menu bar or the taskbar leave free on each. A Mac
+/// answers on the main thread only, which is the one that draws the window.
+pub type Displays = Box<dyn Fn() -> anyhow::Result<Desktop>>;
+
 pub struct EchoApp {
     pub settings: Settings,
     settings_path: Option<PathBuf>,
@@ -302,6 +307,8 @@ pub struct EchoApp {
     pub hiding: Hiding,
     /// In what this system counts the places on its screens. Tests show both kinds.
     pub units: Units,
+    /// The displays of this computer, for the place of the control bar. Tests make them up.
+    pub displays: Displays,
     /// What the window was last asked: to stay out of a shared screen, or not.
     is_hidden: bool,
     /// Asks for a hint from any other program. Only during a call that has hints.
@@ -387,6 +394,7 @@ impl EchoApp {
             // Until somebody has looked, a Mac is not relied on.
             hiding: if cfg!(target_os = "macos") { Hiding::NotFromWholeScreen } else { Hiding::Kept },
             units: Units::of_this_system(),
+            displays: Box::new(echo_keys::screen::desktop),
             is_hidden: false,
             hotkey: None,
             ai: Ai::default(),
@@ -487,6 +495,17 @@ impl EchoApp {
             }
             _ => Hinting::Nobody,
         }
+    }
+
+    /// Whether the system is asked to keep the control bar out of a shared screen. What the user has said counts.
+    /// Until then Echo asks where the system does it, and does not ask where it shows the bar anyway.
+    pub fn hides_bar(&self) -> bool {
+        self.settings.bar.hidden.unwrap_or(self.hiding == Hiding::Kept)
+    }
+
+    /// The same for the window of Echo: only if the settings say so, and only where the system does it.
+    pub fn hides_window(&self) -> bool {
+        self.settings.hide_window && self.hiding == Hiding::Kept
     }
 
     pub fn act(&mut self, action: Action) {
@@ -825,7 +844,7 @@ impl EchoApp {
             Action::MoveBar => {
                 if let Some(bar) = &mut self.bar {
                     // From here on the bar is where the user puts it.
-                    bar.lift = 0.0;
+                    bar.is_held = true;
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
             }
@@ -1422,23 +1441,29 @@ impl EchoApp {
             // egui is another number of pixels, and the big window has to find its way back from there.
             let per_point = self.units.per_point(ctx);
             let before = Before { size, position: window.outer_rect.map(|window| window.min * per_point), maximized };
-            // The first time it stands in the corner of the big window, so it is on the same screen.
+            let kept = self.settings.bar.place.map(|[x, y]| pos2(x, y));
+            let kept = kept.filter(|place| place.x.is_finite() && place.y.is_finite());
+            // Where it was left, unless no display is there any more: one was unplugged since, or the settings
+            // have come from another desk.
+            let closed = vec2(bar::WIDTH, bar::HEAD);
+            let remembered = kept.and_then(|left| self.in_sight(ctx, left, closed));
+            if kept.is_some() && remembered.is_none() {
+                self.settings.bar.place = None;
+                self.save_settings();
+            }
+            // The first time, and after that, it stands in the corner of the big window: on the same screen.
             let corner = |window: Rect| pos2((window.right() - bar::WIDTH).max(window.left()), window.top());
-            let safe = window.outer_rect.map(|window| corner(window) * per_point);
-            let place = self.settings.bar.place.map(|[x, y]| pos2(x, y));
-            let remembered = place.filter(|place| place.x.is_finite() && place.y.is_finite());
+            let first = || window.outer_rect.map(|window| corner(window) * per_point);
+            let home = remembered.or_else(|| first().map(|first| self.in_sight(ctx, first, closed).unwrap_or(first)));
             send(ViewportCommand::Decorations(false));
             send(ViewportCommand::Resizable(false));
             send(ViewportCommand::MinInnerSize(vec2(bar::WIDTH, bar::HEAD)));
             // A closed bar. An open one finds out how high it is when it is drawn, and the window follows.
             send(ViewportCommand::InnerSize(vec2(bar::WIDTH, bar::HEAD)));
-            let corner = remembered.or(safe);
-            if let Some(corner) = corner {
-                send(ViewportCommand::OuterPosition(corner / per_point));
+            if let Some(home) = home {
+                send(ViewportCommand::OuterPosition(home / per_point));
             }
             send(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-            // Only a window that was on a display can tell that it is on none now.
-            let is_proving = remembered.is_some() && window.monitor_size.is_some();
             let (since, hints) = (ctx.input(|input| input.time), self.hints_to_read());
             self.bar = Some(Bar {
                 before,
@@ -1447,11 +1472,10 @@ impl EchoApp {
                 hints,
                 has_warned: false,
                 lift: 0.0,
-                corner,
-                safe,
+                corner: home,
                 since,
                 moved: since,
-                is_proving,
+                is_held: false,
             });
         } else if !on && let Some(bar) = self.bar.take() {
             self.remember_bar(&bar);
@@ -1460,7 +1484,13 @@ impl EchoApp {
             send(ViewportCommand::Resizable(true));
             send(ViewportCommand::InnerSize(bar.before.size));
             send(ViewportCommand::MinInnerSize(MIN_SIZE));
-            if let Some(position) = bar.before.position {
+            if let Some(was) = bar.before.position {
+                // Where it was, exactly. Unless no display shows any of that place any more: one was unplugged
+                // during the call. Then the window comes up where the bar stands, as far in sight as it fits.
+                let size = bar.before.size;
+                let is_there = self.in_sight(ctx, was, size).is_some();
+                let by_the_bar = || bar.corner.and_then(|corner| self.in_sight(ctx, corner, size));
+                let position = if is_there { was } else { by_the_bar().unwrap_or(was) };
                 send(ViewportCommand::OuterPosition(position / self.units.per_point(ctx)));
             }
             if bar.before.maximized {
@@ -1490,25 +1520,51 @@ impl EchoApp {
         }
     }
 
+    /// Where a window of this size belongs that was left at `left`, both counted the way the system counts its
+    /// screens: there, or as near to it as the whole window can be seen. `None` if it is on no display.
+    fn in_sight(&self, ctx: &Context, left: egui::Pos2, size: Vec2) -> Option<egui::Pos2> {
+        match (self.displays)() {
+            Ok(desktop) => bar::in_sight(left, size, ctx.zoom_factor(), self.units, &desktop.displays),
+            // A system that cannot be asked about its displays says nothing against the place.
+            Err(_) => Some(left),
+        }
+    }
+
+    /// Where a bar of this height stands when its head belongs at `home`, both counted the way the system counts
+    /// its screens: above the Dock or the taskbar of its display. `None` if it is on no display.
+    fn bar_place(&self, ctx: &Context, home: egui::Pos2, height: f32) -> Option<egui::Pos2> {
+        match (self.displays)() {
+            Ok(desktop) => bar::place(home, height, ctx.zoom_factor(), self.units, &desktop.displays),
+            // A system that cannot be asked about its displays. egui tells the size of the one the window is on.
+            Err(_) => {
+                let (per_point, display) =
+                    (self.units.per_point(ctx), ctx.input(|input| input.viewport().monitor_size));
+                Some(bar::place_by_egui(home / per_point, vec2(bar::WIDTH, height), display) * per_point)
+            }
+        }
+    }
+
     /// Makes the window as high as what the bar shows.
     fn fit_bar(&mut self, ctx: &Context, height: f32) {
-        let per_point = self.units.per_point(ctx);
-        let Some(bar) = &mut self.bar else { return };
         let height = height.clamp(bar::HEAD, bar::MAX_HEIGHT);
-        if (height - bar.height).abs() < 0.5 {
-            return;
-        }
-        let (now, display) = ctx.input(|input| (input.time, input.viewport().monitor_size));
+        let Some(bar) = self.bar.as_mut().filter(|bar| (height - bar.height).abs() >= 0.5) else { return };
         bar.height = height;
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(bar::WIDTH, height)));
-        // In the points of the display the bar is on, which is where its edges are known.
-        let Some(home) = bar.home().map(|home| home / per_point) else { return };
-        let place = bar::place(home, vec2(bar::WIDTH, height), display).unwrap_or(home);
-        (bar.lift, bar.corner, bar.moved) = ((home.y - place.y) * per_point, Some(place * per_point), now);
+        let (Some(corner), Some(home)) = (bar.corner, bar.home()) else { return };
+        // A bar that is on no display stays where it stands: its display was unplugged while it was open, and
+        // the system has put the window somewhere else in the meantime.
+        let (place, lift) = match self.bar_place(ctx, home, height) {
+            Some(place) => (place, home.y - place.y),
+            None => (corner, 0.0),
+        };
+        let (now, per_point) = (ctx.input(|input| input.time), self.units.per_point(ctx));
+        if let Some(bar) = &mut self.bar {
+            (bar.lift, bar.corner, bar.moved) = (lift, Some(place), now);
+        }
         // Always said, also when the bar stays where it is. Windows keeps the upper left corner of a window that
         // is told another size. Which corner a Mac keeps is not written down, and the head of the bar must not
         // move away from under the pointer that has just opened it.
-        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(place));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(place / per_point));
     }
 
     /// How many hints of the running call can be seen.
@@ -1517,7 +1573,7 @@ impl EchoApp {
     }
 
     /// What the bar has to notice also while nobody draws it: a hint that has come by itself, a side of the call
-    /// that is lost, and a place that is on no display any more.
+    /// that is lost, and where the user has put it.
     fn follow_bar(&mut self, ctx: &Context) {
         if self.bar.is_some() && self.live.is_none() {
             // The call is over, and the bar has nothing left to show.
@@ -1548,27 +1604,19 @@ impl EchoApp {
             /// where Echo has told it to be: otherwise the next change of its height would send it back there.
             const PATIENCE: f64 = 0.5;
             let is_there = bar.corner.is_none_or(|told| told.distance(seen) < 1.0);
-            if is_there || now - bar.moved > PATIENCE {
+            if bar.is_held && !is_there {
+                // In the hand of the user, a bar that is not where Echo has told it to be is where the user has
+                // put it: at once, and that is where it belongs. An answer that is being written tells the window
+                // its place with every line, and would pull it back from under the pointer.
+                (bar.corner, bar.lift) = (Some(seen), 0.0);
+            } else if is_there || now - bar.moved > PATIENCE {
                 bar.corner = Some(seen);
             }
         }
-        let is_gone = match bar.home() {
-            Some(home) if bar.is_proving && now > bar.since => {
-                // A second is enough for the system to say where the window has ended up.
-                bar.is_proving = now - bar.since < 1.0;
-                bar::place(home / per_point, vec2(bar::WIDTH, bar.height), window.monitor_size).is_none()
-            }
-            _ => false,
-        };
-        if is_gone {
-            // The display it stood on is not there any more. The corner of the big window surely is.
-            (bar.is_proving, bar.lift, bar.corner, bar.moved) = (false, 0.0, bar.safe, now);
-            if let Some(safe) = bar.safe {
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(safe / per_point));
-            }
-            self.settings.bar.place = None;
-            self.save_settings();
-        }
+        // Up to the picture in which the button has come up: that one shows where the bar was let go. A system
+        // that keeps the release to itself leaves the bar held until the next click, which costs nothing: a held
+        // bar that stands where it was told to is treated like any other.
+        bar.is_held &= ctx.input(|input| input.pointer.primary_down());
         if warns {
             self.expand_bar(true);
         }
@@ -1577,7 +1625,7 @@ impl EchoApp {
     /// Asks the system to keep the window out of a shared screen, or not to. The bar and the big window have a
     /// setting each, and the window is told only when the answer changes.
     fn hide_from_sharing(&mut self, ctx: &Context) {
-        let wanted = if self.bar.is_some() { self.settings.bar.hide } else { self.settings.hide_window };
+        let wanted = if self.bar.is_some() { self.hides_bar() } else { self.hides_window() };
         if wanted != self.is_hidden {
             self.is_hidden = wanted;
             ctx.send_viewport_cmd(ViewportCommand::ContentProtected(wanted));

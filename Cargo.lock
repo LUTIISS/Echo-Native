@@ -1204,6 +1204,7 @@ dependencies = [
  "echo-ai",
  "echo-capture",
  "echo-core",
+ "echo-keys",
  "echo-stand-in",
  "eframe",
  "egui",

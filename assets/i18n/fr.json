@@ -505,7 +505,6 @@
   "screenSharing": "Partage d'écran",
   "hideBar": "Masquer la barre de contrôle",
   "hideWindow": "Masquer la fenêtre d'Echo",
-  "bothShownAnyway": "Avec cette version de macOS, les deux restent visibles quand vous partagez tout l'écran. Une autre fenêtre ou un onglet partagé ne les contient pas.",
   "stopCall": "Arrêter l'enregistrement",
   "modeOverview": "Bilan",
   "namedValue": "{name} : {value}",

@@ -505,7 +505,6 @@
   "screenSharing": "Bildschirmfreigabe",
   "hideBar": "Steuerleiste verbergen",
   "hideWindow": "Echo-Fenster verbergen",
-  "bothShownAnyway": "In dieser macOS-Version sind beide zu sehen, wenn Sie den ganzen Bildschirm teilen. In einem anderen geteilten Fenster oder Tab erscheinen sie nicht.",
   "stopCall": "Aufnahme stoppen",
   "modeOverview": "Übersicht",
   "namedValue": "{name}: {value}",

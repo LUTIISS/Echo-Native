@@ -29,7 +29,7 @@ pub struct Settings {
     pub navigation: Navigation,
     /// The control bar of a call, as it was left.
     pub bar: BarSettings,
-    /// The system is asked to keep the window of Echo out of a shared screen.
+    /// The system is asked to keep the window of Echo out of a shared screen, where it does that.
     pub hide_window: bool,
     pub ai: AiSettings,
 }
@@ -46,7 +46,7 @@ pub enum Navigation {
 }
 
 /// The control bar of a call: the narrow window that stays above all others while the browser is in front.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BarSettings {
     /// Where its upper left corner was left, counted the way the system counts its screens: in points on a Mac,
@@ -54,14 +54,13 @@ pub struct BarSettings {
     pub place: Option<[f32; 2]>,
     /// Left open, with the hints under its head.
     pub expanded: bool,
-    /// The system is asked to keep the bar out of a shared screen.
-    pub hide: bool,
-}
-
-impl Default for BarSettings {
-    fn default() -> Self {
-        Self { place: None, expanded: false, hide: true }
-    }
+    /// What the user has said about keeping the bar out of a shared screen. `None` until somebody touches the
+    /// switch. Until then the system is asked where it keeps a window out, and is not asked where it shows the
+    /// window anyway.
+    ///
+    /// Not `hide`, which the version before wrote as `true` into every file it saved, chosen or not. Read as a
+    /// choice, that would ask a system for something it does not do.
+    pub hidden: Option<bool>,
 }
 
 /// Which language model helps, and with what. Keys are not here: the system keeps them with the passwords.

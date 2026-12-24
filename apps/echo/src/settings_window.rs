@@ -166,26 +166,31 @@ fn general(app: &mut EchoApp, ui: &mut Ui) {
 }
 
 /// What Echo asks of the system while a screen is shared: to leave out the control bar of a call, and the window
-/// of Echo. Where the system does not do it, a note says what the others see.
+/// of Echo. Where the system shows them anyway, there is only the switch for the bar, off until the user says
+/// otherwise, and a note about what the others see.
 fn shared_screen(app: &mut EchoApp, ui: &mut Ui) {
     let t = app.t();
+    let is_kept = app.hiding == Hiding::Kept;
     ui.add_space(6.0);
     // The name of the section is also in the list on the left. This one is nowhere else, so it is said.
     let heading = heading_row(ui, &t.screen_sharing);
     widgets::read_aloud(ui, heading, "shared screen", &t.screen_sharing);
-    card(ui, &[&t.hide_bar, &t.hide_window], |ui, index, place| {
+    // The window of Echo is a setting of its own only where asking for it does something.
+    let rows = [t.hide_bar.as_str(), &t.hide_window];
+    card(ui, &rows[..if is_kept { 2 } else { 1 }], |ui, index, place| {
         let end = pos2(place.right(), place.center().y);
-        let (id, label, hidden) = match index {
-            0 => ("hide bar", &t.hide_bar, &mut app.settings.bar.hide),
-            _ => ("hide window", &t.hide_window, &mut app.settings.hide_window),
-        };
-        if let Some(on) = widgets::switch(ui, end, id, label, *hidden) {
-            *hidden = on;
+        if index == 0 {
+            if let Some(on) = widgets::switch(ui, end, "hide bar", &t.hide_bar, app.hides_bar()) {
+                app.settings.bar.hidden = Some(on);
+                app.act(Action::SaveSettings);
+            }
+        } else if let Some(on) = widgets::switch(ui, end, "hide window", &t.hide_window, app.settings.hide_window) {
+            app.settings.hide_window = on;
             app.act(Action::SaveSettings);
         }
     });
-    if app.hiding != Hiding::Kept {
-        let note = &t.both_shown_anyway;
+    if !is_kept {
+        let note = &t.bar_shown_anyway;
         let words =
             paragraph(ui, note, font(12.0, Weight::Regular), colors(ui).secondary, ui.available_width() - 8.0, 17.0);
         let row = strip(ui, words.size().y);
