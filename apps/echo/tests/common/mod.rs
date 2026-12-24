@@ -210,6 +210,8 @@ impl Screen {
             app.sources.microphones = vec!["MacBook Pro Microphone".into()];
             // No test opens the save dialog of the system. Here the user backs out of it, until `save_into` answers.
             app.save_dialog = Box::new(|_, _| None);
+            // Nor does any test open the dialog for a folder. Until one answers with `picks`, the user gives up.
+            app.folder_dialog = Box::new(|| None);
             app
         });
         let mut screen = Self { harness, _library: library, keeps: Corner::UpperLeft, lag: 0, waiting: Vec::new() };
@@ -385,6 +387,13 @@ impl Screen {
         self.click("Эфир");
         self.click("Начать запись");
         self.wait("the recorder", |app| matches!(app.call, Some(Call::Running(..))) && app.live.is_some());
+    }
+
+    /// Answers the next questions for a folder with documents in the place of the system's dialog: with these
+    /// folders, or by giving up when there are none.
+    pub fn picks(&mut self, folders: &[&Path]) {
+        let folders: Vec<PathBuf> = folders.iter().map(|folder| folder.to_path_buf()).collect();
+        self.app().folder_dialog = Box::new(move || (!folders.is_empty()).then(|| folders.clone()));
     }
 
     /// Opens the list of folders under the project chooser.

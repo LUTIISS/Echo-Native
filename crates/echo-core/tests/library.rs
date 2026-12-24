@@ -305,6 +305,27 @@ fn a_recording_whose_name_windows_takes_for_no_file_is_stored_with_its_text_all_
     assert!(text_files(&library.root().join("Дела")).is_empty(), "and they go with it");
 }
 
+/// A window shows a new folder at once and has it written afterwards. The folders on disk may change in between.
+#[test]
+fn a_folder_is_made_first_and_written_afterwards_with_a_name_that_is_still_free() {
+    let (_dir, library) = library();
+    let made = Library::new_folder("Клиенты", None, &library.metadata());
+    assert_eq!(made.name, "Клиенты");
+    assert!(library.metadata().folders.is_empty(), "nothing is written yet");
+    assert!(!library.root().join("Клиенты").exists());
+    // Another folder takes the name before this one is written.
+    library.create_folder("Клиенты", None).unwrap();
+    let written = library.add_folder(made.clone()).unwrap();
+    assert_eq!((written.id.as_str(), written.name.as_str(), written.order), (made.id.as_str(), "Клиенты 2", 1));
+    assert!(library.root().join("Клиенты 2").is_dir());
+    assert_eq!(library.metadata().folders.len(), 2);
+    // The same folder is not written twice.
+    assert!(library.add_folder(made).is_err());
+    assert_eq!(library.metadata().folders.len(), 2);
+    // A name that is taken among the folders the window knows gets its number at once.
+    assert_eq!(Library::new_folder("клиенты", None, &library.metadata()).name, "клиенты 3");
+}
+
 #[test]
 fn a_folder_can_be_given_any_name() {
     let (_dir, library) = library();

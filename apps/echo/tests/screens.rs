@@ -1100,6 +1100,8 @@ fn folders_can_be_made_and_searching_narrows_the_list() {
     assert!(screen.app().meta.folders.iter().any(|folder| folder.name == "Клиенты"));
     assert!(screen.app().library.root().join("Клиенты").is_dir());
 
+    // The new folder is the chosen one, and it is empty. The search is tried on all recordings.
+    screen.act(Action::Choose(None));
     screen.app().sidebar.search = "интервью".into();
     screen.settle();
     assert!(screen.harness.query_by_label("Планёрка.wav").is_none());

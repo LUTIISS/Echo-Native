@@ -236,6 +236,9 @@ pub enum Action {
     SignIn,
     OpenWebsite(&'static str),
     OpenProject(String),
+    /// Asks for a folder with documents on the disk and connects it: to the folder that is chosen, or, with all
+    /// recordings chosen, to a new project that gets the name of that folder.
+    ConnectDocuments,
     AddDocuments {
         folder: bool,
     },
@@ -251,6 +254,8 @@ pub enum Action {
 
 /// Asks where a file of some kind shall be saved, and suggests a name for it. `None` if the user backs out.
 pub type SaveDialog = Box<dyn Fn(&str, Format) -> Option<PathBuf>>;
+/// Asks the user for folders, and returns none when the user gives up.
+pub type FolderDialog = Box<dyn Fn() -> Option<Vec<PathBuf>>>;
 
 /// Asks the system where its displays are, and what the Dock, the menu bar or the taskbar leave free on each. A Mac
 /// answers on the main thread only, which is the one that draws the window.
@@ -290,6 +295,8 @@ pub struct EchoApp {
     pub recorder: fn(Config) -> anyhow::Result<Recorder>,
     /// Asks where a file shall go, with a name to begin with. Tests answer in the place of the system's dialog.
     pub save_dialog: SaveDialog,
+    /// Asks for folders with documents. Tests answer in the place of the system's dialog.
+    pub folder_dialog: FolderDialog,
     /// Makes a file and writes it, on a thread of its own. Tests put a slow disk in its place.
     pub exporter: fn(&export::Job) -> anyhow::Result<()>,
     /// The files that are being written, by their names.
@@ -384,6 +391,7 @@ impl EchoApp {
             call: None,
             recorder: Recorder::start,
             save_dialog: Box::new(export::ask_where),
+            folder_dialog: Box::new(|| rfd::FileDialog::new().pick_folders()),
             exporter: export::save,
             exports: Vec::new(),
             live: None,
@@ -626,6 +634,64 @@ impl EchoApp {
         }
     }
 
+    /// Makes a folder the one whose recordings are listed, or all recordings with `None`.
+    fn choose(&mut self, folder: Option<String>) {
+        self.sidebar.folder = folder.filter(|id| self.meta.folder(id).is_some());
+        // The form of a call begins with the folder that is being looked at. "All recordings" is no folder to
+        // record into, so it leaves the form as it was.
+        if self.sidebar.folder.is_some() && self.settings.call_folder != self.sidebar.folder {
+            self.settings.call_folder = self.sidebar.folder.clone();
+            self.save_settings();
+        }
+    }
+
+    /// Shows a folder that was just made, at once and as the chosen one, and has the library write it. Whoever
+    /// makes a folder wants to see that it is there, and in a long list its place may be out of sight.
+    fn take_in(&mut self, folder: Folder) -> String {
+        let id = folder.id.clone();
+        self.meta.folders.push(folder.clone());
+        self.chooser.reveal = Some(id.clone());
+        self.choose(Some(id.clone()));
+        self.store.change(move |library| library.add_folder(folder).map(drop));
+        id
+    }
+
+    /// Asks for a folder with documents and connects it, in one go. It goes to the folder that is chosen. With all
+    /// recordings chosen there is none: then a project is made for it, with the name of the folder on the disk,
+    /// unless one has these documents already. The window of the project shows what was found there.
+    fn connect_documents(&mut self, ctx: &Context) {
+        let Some(paths) = (self.folder_dialog)().filter(|paths| !paths.is_empty()) else { return };
+        let chosen = self.sidebar.folder.clone().filter(|id| self.meta.folder(id).is_some());
+        let has_them = |folder: &&Folder| paths.iter().all(|path| folder.documents.contains(path));
+        let id = match chosen.or_else(|| self.meta.folders.iter().find(has_them).map(|folder| folder.id.clone())) {
+            Some(id) => id,
+            None => {
+                let name = paths[0].file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                self.take_in(Library::new_folder(&name, None, &self.meta))
+            }
+        };
+        self.choose(Some(id.clone()));
+        let Some(folder) = self.meta.folder(&id).cloned() else { return };
+        // There is no room for the window of a project in the bar.
+        self.set_bar(ctx, false);
+        let mut window = ProjectWindow::open(folder, &self.library, ctx);
+        window.add(paths, &self.library, ctx);
+        // Connected means connected: the documents are written down now, not when the window is closed.
+        self.save_project(window.folder.clone());
+        self.project_window = Some(window);
+    }
+
+    /// Writes down what a project is about and which documents belong to it.
+    fn save_project(&mut self, folder: Folder) {
+        let (id, about, documents) = (folder.id.clone(), folder.about.trim().to_owned(), folder.documents);
+        if let Some(known) = self.meta.folders.iter_mut().find(|known| known.id == id) {
+            (known.about, known.documents) = (about.clone(), documents.clone());
+        }
+        // A document may have been written anew since it was counted.
+        self.chooser.documents.forget(Some(&id));
+        self.store.change(move |library| library.set_project(&id, about, documents));
+    }
+
     pub fn notify(&mut self, ctx: &Context, message: impl Into<String>) {
         self.notice = Some((message.into(), None));
         ctx.request_repaint();
@@ -755,15 +821,7 @@ impl EchoApp {
         match action {
             Action::Show(view) => self.show_view(view),
             Action::Switch(mode) => self.go(|app| app.mode = mode),
-            Action::Choose(folder) => {
-                self.sidebar.folder = folder.filter(|id| self.meta.folder(id).is_some());
-                // The form of a call begins with the folder that is being looked at. "All recordings" is no
-                // folder to record into, so it leaves the form as it was.
-                if self.sidebar.folder.is_some() && self.settings.call_folder != self.sidebar.folder {
-                    self.settings.call_folder = self.sidebar.folder.clone();
-                    self.save_settings();
-                }
-            }
+            Action::Choose(folder) => self.choose(folder),
             Action::Ask(dialog) => {
                 // The bar has no room for a question.
                 self.set_bar(ctx, false);
@@ -822,7 +880,7 @@ impl EchoApp {
                 self.store.change(move |library| library.set_in_project_memory(&id, remembered).map(drop));
             }
             Action::CreateFolder { parent, name } => {
-                self.store.change(move |library| library.create_folder(&name, parent.as_deref()).map(drop));
+                self.take_in(Library::new_folder(&name, parent.as_deref(), &self.meta));
             }
             Action::RenameFolder(id, name) => self.store.change(move |library| library.rename_folder(&id, &name)),
             Action::Copy(id) => {
@@ -900,12 +958,12 @@ impl EchoApp {
                     self.project_window = Some(ProjectWindow::open(folder, &self.library, ctx));
                 }
             }
+            Action::ConnectDocuments => self.connect_documents(ctx),
             Action::AddDocuments { folder } => {
-                let dialog = rfd::FileDialog::new();
                 let picked = if folder {
-                    dialog.pick_folders()
+                    (self.folder_dialog)()
                 } else {
-                    dialog.add_filter("Documents", &documents::EXTENSIONS).pick_files()
+                    rfd::FileDialog::new().add_filter("Documents", &documents::EXTENSIONS).pick_files()
                 };
                 if let (Some(window), Some(paths)) = (&mut self.project_window, picked) {
                     window.add(paths, &self.library, ctx);
@@ -913,13 +971,7 @@ impl EchoApp {
             }
             Action::SaveProject => {
                 if let Some(ProjectWindow { folder, .. }) = self.project_window.take() {
-                    let (id, about, documents) = (folder.id.clone(), folder.about.trim().to_owned(), folder.documents);
-                    if let Some(known) = self.meta.folders.iter_mut().find(|known| known.id == id) {
-                        (known.about, known.documents) = (about.clone(), documents.clone());
-                    }
-                    // A document may have been written anew since it was counted.
-                    self.chooser.documents.forget(Some(&id));
-                    self.store.change(move |library| library.set_project(&id, about, documents));
+                    self.save_project(folder);
                 }
             }
             Action::OpenPrivacySettings => open_privacy_settings(ctx),

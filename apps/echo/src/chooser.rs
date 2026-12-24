@@ -29,6 +29,9 @@ pub struct Chooser {
     sprung: bool,
     /// When it was drawn last, counted in pictures. A list that was not there a picture ago has just been opened.
     drawn: u64,
+    /// A folder that was just made or connected. The open list moves to it once: in a long list its place may be
+    /// out of sight, and then nothing would show that it is there.
+    pub reveal: Option<String>,
     pub documents: Documents,
 }
 
@@ -359,13 +362,10 @@ fn list(app: &mut EchoApp, ui: &mut Ui) {
         app.chooser.query.clear();
         app.sidebar.rename(Naming::NewFolder(None), "");
     }
-    // Documents belong to a folder. Without one there is nothing to connect them to, and the command says so.
-    let folder = app.sidebar.folder.clone().filter(|id| app.meta.folder(id).is_some());
-    let missing = folder.is_none().then_some(t.choose_folder_first.as_str());
-    if command(ui, icons::FOLDER_PLUS, &t.connect_documents, missing)
-        && let Some(folder) = folder
-    {
-        app.act(Action::OpenProject(folder));
+    // Asks for a folder on the disk at once. Its documents go to the folder that is chosen, and with all recordings
+    // chosen a project is made for them: nobody has to know that there are two steps.
+    if command(ui, icons::FOLDER_PLUS, &t.connect_documents, None) {
+        app.act(Action::ConnectDocuments);
         ui.close();
     }
 }
@@ -454,6 +454,10 @@ fn folder(app: &mut EchoApp, ui: &mut Ui, folder: &Folder, depth: usize, census:
     if let Some(ids) = ground(ui, row, &response, is_chosen) {
         app.act(Action::Move(ids, Some(folder.id.clone())));
     }
+    if app.chooser.reveal.as_deref() == Some(&folder.id) {
+        response.scroll_to_me(Some(egui::Align::Center));
+        app.chooser.reveal = None;
+    }
 
     let left = row.left() + 8.0 + depth as f32 * 16.0;
     let glyph = if is_project { icons::BRIEFCASE } else { icons::FOLDER };
@@ -462,7 +466,7 @@ fn folder(app: &mut EchoApp, ui: &mut Ui, folder: &Folder, depth: usize, census:
     if sidebar::is_naming(app, &Naming::Folder(folder.id.clone())) {
         let field =
             Rect::from_min_max(pos2(left - 6.0, row.top() + 10.0), pos2(row.right() - 8.0, row.bottom() - 10.0));
-        return sidebar::naming_field(app, ui, field, 14.0);
+        return named(app, ui, field);
     }
     // The way to the commands of the folder, for whoever does not think of the right button of the mouse. It
     // stays while the pointer or the keys are on it, or it would be gone before it is pressed.
@@ -498,7 +502,20 @@ fn new_folder(app: &mut EchoApp, ui: &mut Ui, depth: usize) {
     let left = row.left() + 8.0 + depth as f32 * 16.0;
     icon(ui.painter(), pos2(left + 9.0, row.center().y), icons::FOLDER, 18.0, IconStyle::Bold, palette.secondary);
     let field = Rect::from_min_max(pos2(left + 20.0, row.top() + 6.0), pos2(row.right() - 8.0, row.bottom() - 6.0));
+    named(app, ui, field);
+}
+
+/// The field for the name of a folder with a sign at its end that takes the name. Enter takes it as well, but
+/// whoever works with the mouse looks for something to click.
+fn named(app: &mut EchoApp, ui: &mut Ui, place: Rect) {
+    const SIGN: f32 = 28.0;
+    let (field, sign) = place.split_left_right_at_x(place.right() - SIGN - 4.0);
+    let done = app.t().done.clone();
     sidebar::naming_field(app, ui, field, 14.0);
+    let sign = Rect::from_center_size(sign.center() + vec2(2.0, 0.0), Vec2::splat(SIGN));
+    // A click on the sign takes the keys away from the field, and a field that loses them saves its name. So the
+    // sign has nothing to do but to be there and be clicked.
+    row_icon_button(ui, sign, "name", icons::CHECK, 14.0, &done);
 }
 
 /// What can be done with one folder, in the place of the list of folders.

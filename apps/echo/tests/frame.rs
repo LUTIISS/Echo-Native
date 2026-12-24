@@ -530,23 +530,12 @@ fn the_project_chooser_has_a_search_of_its_own() {
 fn the_project_chooser_holds_everything_that_can_be_done_with_folders() {
     let mut screen = Screen::new(true);
     const CONNECT: &str = "Подключить папку с документами…";
-    screen.open_chooser();
-    // Documents are connected to a folder. With all recordings chosen there is none, and the command says so.
-    screen.click(CONNECT);
-    assert!(screen.app().project_window.is_none() && screen.has(CONNECT), "nothing has happened");
-    screen.harness.get_by_label(CONNECT).hover();
-    screen.settle();
-    assert!(screen.has("Сначала выберите папку"));
-
-    screen.click("Учёба");
+    // The command asks for a folder on the disk at once, whatever is chosen. `chooser.rs` connects one. Here the
+    // user backs out of the dialog, and nothing has happened.
     screen.open_chooser();
     screen.click(CONNECT);
-    assert!(!screen.has(CONNECT), "the chooser makes room for the window of the project");
-    assert_eq!(screen.app().project_window.as_ref().map(|window| window.folder.id.clone()), Some(id(903)));
-    assert!(screen.has("Добавить файлы") && screen.has("Добавить папку"), "documents are added there");
-    screen.app().project_window.as_mut().unwrap().folder.about = "Курс по сеткам".into();
-    screen.click("Готово");
-    assert!(screen.app().meta.folder(&id(903)).unwrap().is_project());
+    assert!(screen.app().project_window.is_none() && !screen.has(CONNECT), "the list is closed, and that is all");
+    assert_eq!(screen.app().meta.folders.len(), 3);
 
     // Every folder has the same commands, and the way to its own window among them.
     screen.folder_commands("Работа");

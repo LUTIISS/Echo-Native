@@ -340,18 +340,36 @@ impl Library {
     }
 
     pub fn create_folder(&self, name: &str, parent_id: Option<&str>) -> Result<Folder> {
+        self.add_folder(Self::new_folder(name, parent_id, &self.metadata()))
+    }
+
+    /// The folder that [`Library::create_folder`] would make among these folders: with an id of its own, and with a
+    /// name that no folder beside it has. Nothing is written. An interface shows such a folder at once and has it
+    /// written afterwards, with [`Library::add_folder`].
+    pub fn new_folder(name: &str, parent_id: Option<&str>, meta: &Metadata) -> Folder {
+        Folder {
+            id: new_id(),
+            name: unique_name(name, parent_id, meta, None),
+            parent_id: parent_id.map(str::to_owned),
+            color: None,
+            created_at: now_iso(),
+            order: meta.children(parent_id).len() as i64,
+            about: String::new(),
+            documents: Vec::new(),
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    /// Writes a folder that [`Library::new_folder`] has made, and makes its directory. The folders on disk may have
+    /// changed since it was made, so its name and its place among them are looked at once more.
+    pub fn add_folder(&self, folder: Folder) -> Result<Folder> {
         let folder = self.update_metadata(|meta| {
-            let folder = Folder {
-                id: new_id(),
-                name: unique_name(name, parent_id, meta, None),
-                parent_id: parent_id.map(str::to_owned),
-                color: None,
-                created_at: now_iso(),
-                order: meta.children(parent_id).len() as i64,
-                about: String::new(),
-                documents: Vec::new(),
-                extra: serde_json::Map::new(),
-            };
+            if meta.folder(&folder.id).is_some() {
+                bail!("the folder is there already");
+            }
+            let parent = folder.parent_id.as_deref();
+            let (name, order) = (unique_name(&folder.name, parent, meta, None), meta.children(parent).len() as i64);
+            let folder = Folder { name, order, ..folder };
             meta.folders.push(folder.clone());
             Ok(folder)
         })?;

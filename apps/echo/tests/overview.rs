@@ -916,9 +916,9 @@ fn an_empty_library_says_what_the_overview_is_for_and_leads_to_the_first_call() 
     assert_eq!(screen.app().view(), View::Live);
     assert!(screen.has("Начать запись"));
 
-    // A folder without recordings says so by its name, and a call that is begun from there goes into it.
+    // A folder without recordings says so by its name, and a call that is begun from there goes into it. A folder
+    // that was just made is the chosen one.
     screen.act(Action::CreateFolder { parent: None, name: "Клиенты".into() });
-    screen.choose("Клиенты");
     overview(&mut screen);
     shows_all(&mut screen, &["В папке «Клиенты» пока нет записей", "Запишите созвон или перетащите файл в окно"]);
     screen.click("Записать созвон");
