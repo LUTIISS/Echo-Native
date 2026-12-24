@@ -259,6 +259,12 @@ strings! {
     analysis_monologue_at, analysis_pace, analysis_pace_unknown, analysis_pause, analysis_pause_note,
     analysis_pause_unknown, analysis_one_side, analysis_file, analysis_play_from, analysis_show_in_text,
     ai_auto_analysis, overview_tension_average, overview_tension_calls, overview_most_tense, overview_open_analysis,
+    // The tour of the window: its row in the settings, the buttons of a card and its place among the stops, where
+    // the tour is found again, and what each stop says.
+    tour_title, tour_show, tour_place, tour_next, tour_skip, tour_start, tour_again,
+    tour_project, tour_live, tour_bar_title, tour_bar, tour_bar_keys, tour_bar_keys_off,
+    tour_key_record, tour_key_hint, tour_key_bar, tour_records, tour_media, tour_both, tour_overview_chat,
+    tour_dictation_twice, tour_dictation_hold,
 }
 
 /// Spoken languages offered for transcription, by Whisper's codes.

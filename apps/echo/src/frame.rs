@@ -10,7 +10,7 @@ use crate::settings_window::Section;
 use crate::talk::Kind;
 use crate::theme::{IconStyle, RECORDING, Weight, colors, font, frame as size, icons, mono, radius};
 use crate::widgets::{self, Button, ButtonKind, clickable, icon, icon_button, line, paint, pulse};
-use crate::{chooser, sidebar};
+use crate::{chooser, sidebar, tour};
 
 /// Draws the frame into `area` and returns the place that is left for the screen of the open mode.
 pub fn show(app: &mut EchoApp, ui: &mut Ui, area: Rect) -> Rect {
@@ -97,6 +97,7 @@ fn rail(app: &mut EchoApp, ui: &mut Ui) {
     let mut top = tile.bottom() + 18.0;
     for mode in Mode::ALL {
         let place = Rect::from_min_size(pos2(x - size::RAIL_BUTTON.x / 2.0, top), size::RAIL_BUTTON);
+        tour::mark(app, tour::Spot::Mode(mode), place);
         if rail_button(app, ui, place, mode).clicked() {
             app.act(Action::Switch(mode));
         }
@@ -190,6 +191,7 @@ fn tabs(app: &mut EchoApp, ui: &Ui, left_center: Pos2) -> Rect {
     let mut left = group.left() + GAP;
     for (mode, clock, time, width) in measured {
         let rect = Rect::from_min_size(pos2(left, group.top() + GAP), vec2(width, 28.0));
+        tour::mark(app, tour::Spot::Mode(mode), rect);
         left = rect.right() + GAP;
         let is_open = app.mode == mode;
         let response = mode_tab(app, ui, rect, mode, clock.as_deref());

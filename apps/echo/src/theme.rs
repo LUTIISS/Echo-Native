@@ -138,6 +138,11 @@ pub const RECORDING: Color32 = rgb(0xef4444);
 /// The tile behind the logo is black in both themes. Its edge sets it off from a ground that is nearly as dark.
 pub const LOGO_TILE: Color32 = rgb(0x0a0a0a);
 pub const LOGO_TILE_EDGE: Color32 = rgb(0x2e2e2e);
+/// The veil that the tour lays over the window, around the one thing it speaks about. It darkens whatever lies
+/// under it, so it is the same in both themes, and so is the line around its opening, which has to be seen on it.
+/// Half of the light is left: the screen behind it can still be read, in the dark theme as well.
+pub const VEIL: Color32 = Color32::from_black_alpha(128);
+pub const VEIL_EDGE: Color32 = Color32::from_rgba_premultiplied(120, 120, 120, 120);
 
 /// The frame around the screens: where the modes are chosen, the list of recordings, and what a call adds.
 pub mod frame {

@@ -35,6 +35,7 @@ mod store;
 pub mod study;
 pub mod talk;
 mod theme;
+pub mod tour;
 mod transcript;
 mod video;
 pub mod watchdog;

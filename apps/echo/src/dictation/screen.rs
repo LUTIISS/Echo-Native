@@ -236,7 +236,7 @@ pub fn trigger(gesture: DictationGesture) -> Trigger {
 }
 
 /// The key of a gesture in words, as it stands in a sentence: "Option", "правый Option", "клавишу с глобусом".
-fn key_name(gesture: DictationGesture, t: &Strings, mac: bool) -> String {
+pub fn key_name(gesture: DictationGesture, t: &Strings, mac: bool) -> String {
     let (option, control, command) = if mac { ("Option", "Control", "Command") } else { ("Alt", "Ctrl", "Win") };
     let right = |key: &str| fill(&t.key_right, &[("key", key)]);
     match gesture {

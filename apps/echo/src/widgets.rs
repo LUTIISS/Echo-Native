@@ -240,17 +240,32 @@ pub struct Tile<'a> {
     pub alarm: bool,
 }
 
-impl Tile<'_> {
+impl<'a> Tile<'a> {
     pub const SIZE: f32 = 32.0;
 
+    /// A tile in a picture of the bar: its look, with no name and nothing to click.
+    pub fn pictured(kind: ButtonKind, glyph: Option<&'a str>) -> Self {
+        Self { id: "", kind, glyph, label: "", hint: "", has_news: false, enabled: true, alarm: false }
+    }
+
     pub fn show(self, ui: &Ui, rect: Rect) -> Response {
-        let palette = colors(ui);
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
         let mut response = ui.interact(rect, ui.scope_id().with(("tile", self.id)), sense);
         if self.enabled {
             response = response.on_hover_cursor(CursorIcon::PointingHand);
         }
-        let state = feedback(ui, &response);
+        self.paint(ui, rect, &feedback(ui, &response));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, self.enabled, self.label));
+        if response.has_focus() {
+            let ring = Stroke::new(2.0, colors(ui).secondary);
+            ui.painter().rect_stroke(rect.expand(2.0), radius::XL, ring, StrokeKind::Middle);
+        }
+        hover_text(response, self.hint)
+    }
+
+    /// What the tile looks like, this far into its hovered and pressed looks.
+    pub fn paint(&self, ui: &Ui, rect: Rect, state: &Feedback) {
+        let palette = colors(ui);
         let (fill, edge, sign) = match self.kind {
             _ if self.alarm => (
                 blend(palette.surface_raised, palette.destructive, 0.26 + 0.1 * state.hover),
@@ -290,12 +305,6 @@ impl Tile<'_> {
             ui.painter().circle_filled(center, 6.0, palette.chrome);
             ui.painter().circle_filled(center, 4.0, palette.foreground);
         }
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, self.enabled, self.label));
-        if response.has_focus() {
-            let ring = Stroke::new(2.0, palette.secondary);
-            ui.painter().rect_stroke(rect.expand(2.0), radius::XL, ring, StrokeKind::Middle);
-        }
-        hover_text(response, self.hint)
     }
 }
 

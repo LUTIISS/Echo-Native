@@ -16,6 +16,7 @@ use crate::i18n::{Strings, fill};
 use crate::sidebar::{self, Naming};
 use crate::talk;
 use crate::theme::{IconStyle, Weight, colors, font, frame as size, icons, mono, radius};
+use crate::tour;
 use crate::widgets::{self, MenuItem, clickable, icon, icon_button, line, paint, row_icon_button};
 
 /// What the open list remembers while it is open.
@@ -213,6 +214,7 @@ pub fn in_list(app: &mut EchoApp, ui: &mut Ui) {
     let palette = colors(ui);
     let row = strip(ui, 16.0 + 54.0 + 10.0);
     let rect = Rect::from_min_size(row.min + vec2(sidebar::PAD, 16.0), vec2(row.width() - 2.0 * sidebar::PAD, 54.0));
+    tour::mark(app, tour::Spot::Chooser, rect);
     let chosen = chosen(app, ui.ctx());
     let response = button(app, ui, rect, radius::LG, &chosen);
     let top = if chosen.words.is_empty() { rect.center().y } else { rect.top() + 18.0 };
@@ -240,6 +242,10 @@ pub fn in_bar(app: &mut EchoApp, ui: &Ui, room: Rect) {
     let words = (!chosen.words.is_empty() && with_words <= room.width()).then_some(words);
     let width = if words.is_some() { with_words } else { (fixed + name.size().x).min(room.width()).max(0.0) };
     let rect = Rect::from_min_max(pos2(room.right() - width, room.top()), room.max);
+    // A chooser without room for its sign and its arrows is nothing to point at.
+    if width >= fixed {
+        tour::mark(app, tour::Spot::Chooser, rect);
+    }
     let response = button(app, ui, rect, radius::MD, &chosen);
     let y = rect.center().y;
     icon(ui.painter(), pos2(rect.left() + PAD + 8.0, y), chosen.glyph, 16.0, IconStyle::Bold, palette.foreground);

@@ -9,6 +9,7 @@ use crate::bar::Hiding;
 use crate::hotkey::Key;
 use crate::i18n::{Language, SPOKEN, fill};
 use crate::theme::{Weight, colors, font, icons, mono, radius};
+use crate::tour;
 use crate::widgets::{self, Button, ButtonKind, clickable, icon_button, line, paint, paragraph};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,7 +342,7 @@ fn about(app: &mut EchoApp, ui: &mut Ui) {
     let t = app.t();
     let palette = colors(ui);
     let values = [env!("CARGO_PKG_VERSION"), "whisper.cpp, ffmpeg, Silero VAD, egui"];
-    card(ui, &[&t.version, &t.third_party_software, &t.log_file, &t.steps_title], |ui, index, place| {
+    card(ui, &[&t.version, &t.third_party_software, &t.log_file, &t.steps_title, &t.tour_title], |ui, index, place| {
         if let Some(text) = values.get(index) {
             return value(ui, place, text, palette.secondary);
         }
@@ -349,7 +350,16 @@ fn about(app: &mut EchoApp, ui: &mut Ui) {
             pos2(place.right() - 140.0, place.center().y - 14.0),
             pos2(place.right(), place.center().y + 14.0),
         );
-        if index == 3 {
+        if index == 4 {
+            // The tour once more, for whoever has skipped it or wants another look. It lies over the whole
+            // window, so it waits until a call is over. The button is there meanwhile, and says why it does nothing.
+            let is_free = app.call.is_none() && app.live.is_none();
+            let show = Button::new(&t.tour_show, ButtonKind::Outline).small().enabled(is_free).show_in(ui, button);
+            let show = if is_free { show } else { widgets::hover_text(show, &t.not_during_call) };
+            if show.clicked() {
+                app.act(Action::Tour(tour::Step::Begin));
+            }
+        } else if index == 3 {
             // The first steps once more, for whoever has put them aside too early. They take the whole window and
             // look at the devices, so they wait until a call is over.
             let is_free = app.call.is_none() && app.live.is_none();

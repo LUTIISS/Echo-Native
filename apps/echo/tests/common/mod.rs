@@ -813,6 +813,11 @@ impl Screen {
         Picture(self.render())
     }
 
+    /// The same, and kept under this name where pictures are kept, for whoever looks at them afterwards.
+    pub fn picture_named(&mut self, name: &str) -> Picture {
+        Picture(self.save_any(name))
+    }
+
     /// Draws the screen, one picture at a time for all the tests of a file. A build machine draws in software on two
     /// slow cores. With several tests drawing side by side, one picture took longer there than the ten seconds that
     /// the renderer waits, and the test failed although nothing was wrong with the screen.
@@ -860,6 +865,18 @@ impl Picture {
         let (top, bottom) = (dot(place.top(), self.0.height()), dot(place.bottom(), self.0.height()));
         let inside = (top..bottom).flat_map(|y| (left..right).map(move |x| (x, y)));
         inside.filter(|(x, y)| is_wanted([0, 1, 2].map(|part| self.0.get_pixel(*x, *y)[part]))).count()
+    }
+
+    /// How light `place` is as a whole, from 0 to 255: the mean of its dots.
+    pub fn light(&self, place: egui::Rect) -> f32 {
+        let dot = |point: f32, most: u32| ((point * 2.0).round().max(0.0) as u32).min(most);
+        let (left, right) = (dot(place.left(), self.0.width()), dot(place.right(), self.0.width()));
+        let (top, bottom) = (dot(place.top(), self.0.height()), dot(place.bottom(), self.0.height()));
+        let inside = (top..bottom).flat_map(|y| (left..right).map(move |x| (x, y)));
+        let lights: Vec<f32> = inside
+            .map(|(x, y)| self.0.get_pixel(x, y).0[..3].iter().map(|part| f32::from(*part)).sum::<f32>() / 3.0)
+            .collect();
+        if lights.is_empty() { 0.0 } else { lights.iter().sum::<f32>() / lights.len() as f32 }
     }
 
     /// Whether `place` looks the same in both pictures, dot for dot: nothing there was moved, cut or painted over.

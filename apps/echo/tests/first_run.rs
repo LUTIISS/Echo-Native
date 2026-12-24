@@ -250,7 +250,11 @@ fn a_new_computer_is_led_through_three_steps() {
         screen.save(&format!("setup-done-{theme}"));
 
         screen.click("Начать работу");
-        assert!(screen.app().settings.setup_done && screen.has(START), "and the window is there, with its modes");
+        // Somebody new is shown around the window first. The tour has tests of its own, and here it is skipped:
+        // the window is there, with its modes, at the place where a call begins.
+        assert!(screen.app().settings.setup_done && screen.app().tour.is_some());
+        screen.click("Пропустить");
+        assert!(screen.app().tour.is_none() && screen.has("Начать запись"), "and the window is there, with its modes");
         assert!(has_frame(&mut screen) && screen.has("Созвон по редизайну.m4a"));
         assert!(!screen.shows("Начало работы"));
         screen.save(&format!("setup-finished-{theme}"));
@@ -274,13 +278,16 @@ fn the_first_steps_can_be_put_aside_and_brought_back() {
     assert!(screen.app().view() == View::Records && !screen.app().sidebar.collapsed);
     screen.click("Начать работу");
     assert!(has_frame(&mut screen));
+    // The tour that follows the first steps is skipped here.
+    screen.click("Пропустить");
     screen.click("Медиа");
     assert!(screen.has(OFFER), "the model is still offered, where files are turned into text");
     drop(screen);
 
-    // The next start does not begin with them again.
+    // The next start does not begin with them again, nor with the tour.
     let mut screen = Screen::start(home.path());
     assert!(screen.app().settings.setup_done && !screen.shows("Начало работы") && screen.has(START));
+    assert!(screen.app().tour.is_none());
     // They are in the settings for whoever wants them back, and they take the whole window again.
     screen.click("Эфир");
     screen.click("Настройки");

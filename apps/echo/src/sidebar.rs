@@ -114,6 +114,13 @@ impl Sidebar {
         egui::lerp(0.0..=self.width, open)
     }
 
+    /// Brings the list back without the movement, for whoever points at something in it in the next picture.
+    pub fn open_at_once(&mut self, ctx: &egui::Context) {
+        self.collapsed = false;
+        // Without a time to take, the movement is at its end.
+        ctx.animate_bool_with_time(Id::unique("sidebar open"), true, 0.0);
+    }
+
     /// The right edge of the list can be moved. `list` is the place that the list takes now.
     pub fn resize_handle(&mut self, ui: &Ui, list: Rect) {
         if self.collapsed {

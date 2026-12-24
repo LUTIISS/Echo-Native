@@ -54,8 +54,10 @@ fn everything_changed() -> Settings {
         microphone: Some("MacBook Pro Microphone".into()),
         call_folder: Some("5f0c2d1e-0000-4000-8000-000000000901".into()),
         live_text: false,
-        // Version 0.2.0 did not have the first steps, so whoever comes from it sees them once.
+        // Version 0.2.0 did not have the first steps, so whoever comes from it sees them once, and the tour after
+        // them.
         setup_done: false,
+        tour_seen: false,
         // Nor could the navigation be moved. It is where the new window has it by itself.
         navigation: Navigation::Left,
         // And it had no control bar: that one begins as a new computer has it, and the window is not hidden.
@@ -193,6 +195,7 @@ fn a_new_computer_starts_with_these() {
     assert_eq!(settings.bar, BarSettings { place: None, expanded: false, stays_closed: false, hidden: None });
     assert!(!settings.hide_window);
     assert!(settings.global_keys, "the keys work until somebody switches them off");
+    assert!(!settings.setup_done && !settings.tour_seen, "the first steps and the tour are still to come");
     assert_eq!(settings.library_dir(), default_library_dir());
     assert!(default_library_dir().ends_with(PathBuf::from("Documents").join("EchoTranscripts")));
     assert!(!dir.path().join("Нет такой папки").exists(), "reading settings makes no files");
@@ -413,4 +416,34 @@ fn dictation_is_off_until_somebody_switches_it_on_and_its_choices_survive_a_rest
     let read = Settings::load(&file);
     assert_eq!(read.dictation, DictationSettings { gesture: None, ..settings.dictation.clone() });
     assert_eq!((read.language, read.use_gpu), (settings.language, settings.use_gpu));
+}
+
+/// The tour of the window is shown once, to somebody new. A file from before the tour does not mention it: if
+/// its first steps are done, its user knows Echo and is not shown around. If they are not, the tour is still to
+/// come, after them.
+#[test]
+fn the_tour_is_seen_by_whoever_used_an_earlier_version_and_not_by_somebody_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    let read = |written: &str| {
+        fs::write(&file, written).unwrap();
+        Settings::load(&file)
+    };
+    assert!(read(r#"{"setupDone": true, "dark": true}"#).tour_seen, "an earlier version, in use");
+    assert!(!read(r#"{"setupDone": false}"#).tour_seen, "an earlier version, never set up");
+    assert!(!read(r#"{"dark": true}"#).tour_seen, "a version from before the first steps");
+    // What this version has written counts as it is written, whatever the first steps say.
+    assert!(!read(r#"{"setupDone": true, "tourSeen": false}"#).tour_seen, "not shown yet");
+    assert!(read(r#"{"setupDone": false, "tourSeen": true}"#).tour_seen, "shown, and the first steps brought back");
+
+    // Shown once, it stays shown: the file says so under its name, and the next start reads it.
+    let settings = Settings { setup_done: true, tour_seen: true, ..Settings::default() };
+    settings.save(&file).unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(written["tourSeen"], true);
+    assert_eq!(Settings::load(&file), settings);
+    // And a file that has nothing else right about it still does not show the tour to a user of long standing.
+    let odd = r#"{"setupDone": true, "dark": "yes", "ai": {"address": 11434}}"#;
+    let rescued = read(odd);
+    assert!(rescued.setup_done && rescued.tour_seen && rescued.dark.is_none());
 }

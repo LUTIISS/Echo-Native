@@ -25,6 +25,9 @@ pub struct Settings {
     pub live_text: bool,
     /// The first steps on a new computer have been seen and put aside.
     pub setup_done: bool,
+    /// The tour of the window has been shown. A file from before the tour says nothing about it: see
+    /// [`Settings::load`].
+    pub tour_seen: bool,
     /// Where the modes of the window are chosen.
     pub navigation: Navigation,
     /// The control bar of a call, as it was left.
@@ -152,6 +155,7 @@ impl Default for Settings {
             call_folder: None,
             live_text: true,
             setup_done: false,
+            tour_seen: false,
             navigation: Navigation::default(),
             bar: BarSettings::default(),
             hide_window: false,
@@ -166,10 +170,18 @@ impl Settings {
     /// Missing or damaged settings fall back to defaults: losing a preference must not stop the app from opening.
     pub fn load(path: &Path) -> Self {
         let Ok(bytes) = std::fs::read(path) else { return Self::default() };
-        serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        let mut settings: Self = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
             log::warn!("cannot read settings: {error}");
             Self::rescued(&bytes)
-        })
+        });
+        // A file from before the tour does not say whether it was shown. Whoever has put the first steps aside
+        // has worked with Echo and is not shown around. Whoever has not is new, and sees the tour after them.
+        let says_it =
+            serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|file| file.get("tourSeen").is_some());
+        if !says_it {
+            settings.tour_seen = settings.setup_done;
+        }
+        settings
     }
 
     /// What can still be read of settings that are not right as a whole. One choice written in a way that this

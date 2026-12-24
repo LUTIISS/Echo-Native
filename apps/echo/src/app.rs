@@ -45,6 +45,7 @@ use crate::store::{News, Store};
 use crate::study::{Finished, Material, Study, Tab};
 use crate::talk::{self, Talk};
 use crate::theme::colors;
+use crate::tour::{self, Tour};
 use crate::transcript::Transcript;
 use crate::{call_screen, drop_zone, frame, media, project_window, record, settings_window, setup, transcript};
 use crate::{watchdog, widgets};
@@ -301,6 +302,8 @@ pub enum Action {
     ChooseLibrary,
     /// Tries again to open the library, for example after the user has allowed it.
     OpenLibrary,
+    /// The tour of the window: asked for, a stop on or back, or brought to its end.
+    Tour(tour::Step),
 }
 
 /// Asks where a file of some kind shall be saved, and suggests a name for it. `None` if the user backs out.
@@ -408,6 +411,10 @@ pub struct EchoApp {
     pub library_size: Option<u64>,
     counting: Option<Receiver<u64>>,
     dialog: Option<Dialog>,
+    /// The tour of the window, while it is shown.
+    pub tour: Option<Tour>,
+    /// Somebody new has put the first steps aside, and is shown around as soon as nothing else needs an answer.
+    wants_tour: bool,
     /// A message at the bottom of the window, with the time since when it can be seen.
     notice: Option<(String, Option<f64>)>,
     pub user: String,
@@ -500,6 +507,8 @@ impl EchoApp {
             library_size: None,
             counting: None,
             dialog: None,
+            tour: None,
+            wants_tour: false,
             notice: None,
             user: std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default(),
             today: None,
@@ -637,6 +646,14 @@ impl EchoApp {
             // One thing has led to another.
             ctx.request_repaint();
         }
+        // The tour gives way to whatever has just come before it: a question, a window above the screens, a call.
+        // The one that follows the first steps waits until none of them is there.
+        if self.comes_before_tour() {
+            self.end_tour(ctx);
+        } else if self.wants_tour {
+            self.wants_tour = false;
+            self.begin_tour(ctx, true);
+        }
         // Whatever has just changed, the bar or a setting, the window is told in the same frame. The first frame
         // tells it what the settings say.
         self.hide_from_sharing(ctx);
@@ -657,6 +674,7 @@ impl EchoApp {
             return;
         }
         ui.painter().rect_filled(area, 0, palette.canvas);
+        tour::before_the_screens(self, ui);
         // Until the first steps are put aside the window shows only them: there is nothing to go to yet.
         let content = if self.settings.setup_done { frame::show(self, ui, area) } else { area };
         widgets::clipped(ui, content, "content", |ui| self.content(ui));
@@ -666,6 +684,7 @@ impl EchoApp {
         }
         project_window::show(self, ui);
         self.show_dialog(ui);
+        tour::show(self, ui);
         self.show_notice(ui, content);
         self.accept_dropped_files(ui);
         self.shortcuts(ui);
@@ -953,7 +972,11 @@ impl EchoApp {
             }
             Action::CancelDownload => (self.download, self.download_problem) = (None, None),
             Action::CheckSound => self.check_sound(ctx),
-            Action::FinishSetup => self.set_setup_done(true),
+            Action::FinishSetup => {
+                self.set_setup_done(true);
+                // Whoever sees the window for the first time is shown around it.
+                self.wants_tour = !self.settings.tour_seen;
+            }
             Action::ShowSetup => self.set_setup_done(false),
             Action::AddFiles(files) => self.add_files(ctx, files),
             Action::Retry(id) => {
@@ -1145,6 +1168,76 @@ impl EchoApp {
                 self.chat.forget();
                 self.close_recording();
             }
+            Action::Tour(step) => self.walk_tour(step, ctx),
+        }
+    }
+
+    // The tour
+
+    fn walk_tour(&mut self, step: tour::Step, ctx: &Context) {
+        match step {
+            tour::Step::Begin => {
+                // Asked for in the settings, which make room for it.
+                self.settings_section = None;
+                self.begin_tour(ctx, false);
+            }
+            tour::Step::Next | tour::Step::Back => {
+                let on = step == tour::Step::Next;
+                if self.tour.as_mut().is_some_and(|shown| shown.go(on)) {
+                    self.show_stop(ctx);
+                }
+            }
+            tour::Step::End => self.end_tour(ctx),
+        }
+    }
+
+    /// Whether something comes before the tour: the first steps, a window above the screens, a question, a call.
+    fn comes_before_tour(&self) -> bool {
+        !self.settings.setup_done
+            || self.settings_section.is_some()
+            || self.project_window.is_some()
+            || self.dialog.is_some()
+            || self.call.is_some()
+            || self.live.is_some()
+    }
+
+    /// Shows the window around. `is_first` for the tour that follows the first steps by itself.
+    fn begin_tour(&mut self, ctx: &Context, is_first: bool) {
+        if self.tour.is_some() || self.comes_before_tour() {
+            return;
+        }
+        self.tour = Some(Tour::new(self.mode, self.sidebar.collapsed, is_first));
+        if !self.settings.tour_seen {
+            self.settings.tour_seen = true;
+            self.save_settings();
+        }
+        self.show_stop(ctx);
+    }
+
+    /// Opens what the stop of the tour speaks about: its mode, and the list if the thing stands in it.
+    fn show_stop(&mut self, ctx: &Context) {
+        let Some(shown) = &self.tour else { return };
+        let (mode, needs_list) = (shown.mode(), shown.needs_list(self.settings.navigation));
+        self.go(|app| app.mode = mode);
+        if needs_list && self.sidebar.collapsed {
+            self.sidebar.open_at_once(ctx);
+        }
+    }
+
+    /// Takes the veil away. What was open before is open again: the mode, and the list if it was folded away. A
+    /// recording that was open has stayed open all the time. Somebody new is taken to where work begins, and is
+    /// told where the tour is found again.
+    fn end_tour(&mut self, ctx: &Context) {
+        let Some(ended) = self.tour.take() else { return };
+        let (mode, is_list_folded) = ended.before;
+        self.sidebar.collapsed = is_list_folded;
+        // A call that has begun meanwhile has opened its own screen.
+        if self.call.is_none() {
+            let mode = if ended.is_first { Mode::Live } else { mode };
+            self.go(|app| app.mode = mode);
+        }
+        if ended.is_first {
+            self.notify(ctx, tour::again(self.t()));
         }
     }
 
