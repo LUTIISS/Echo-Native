@@ -213,6 +213,10 @@ pub struct Tile<'a> {
     /// A dot in its corner: something has happened that the button leads to. It has a ring in the color of the
     /// control bar around it.
     pub has_news: bool,
+    /// What it does cannot be done right now. It is drawn faintly, takes no click, and its label says why.
+    pub enabled: bool,
+    /// On the tone of a warning: what it stands for is switched off, and nobody should have to look twice.
+    pub alarm: bool,
 }
 
 impl Tile<'_> {
@@ -220,10 +224,18 @@ impl Tile<'_> {
 
     pub fn show(self, ui: &Ui, rect: Rect) -> Response {
         let palette = colors(ui);
-        let response = ui.interact(rect, ui.scope_id().with(("tile", self.id)), Sense::click());
-        let response = response.on_hover_cursor(CursorIcon::PointingHand);
+        let sense = if self.enabled { Sense::click() } else { Sense::hover() };
+        let mut response = ui.interact(rect, ui.scope_id().with(("tile", self.id)), sense);
+        if self.enabled {
+            response = response.on_hover_cursor(CursorIcon::PointingHand);
+        }
         let state = feedback(ui, &response);
         let (fill, edge, sign) = match self.kind {
+            _ if self.alarm => (
+                blend(palette.surface_raised, palette.destructive, 0.26 + 0.1 * state.hover),
+                blend(palette.border, palette.destructive, 0.7),
+                palette.destructive_text,
+            ),
             ButtonKind::Primary => {
                 let fill = blend(palette.foreground, palette.canvas, state.hover * 0.12);
                 (fill, fill, palette.background)
@@ -238,13 +250,17 @@ impl Tile<'_> {
                 palette.foreground,
             ),
         };
+        let mut painter = ui.painter().clone();
+        if !self.enabled {
+            painter.multiply_opacity(0.4);
+        }
         let shrunk = rect.shrink2(rect.size() * 0.015 * state.press);
-        ui.painter().rect(shrunk, radius::LG, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
+        painter.rect(shrunk, radius::LG, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
         match self.glyph {
-            Some(glyph) => icon(ui.painter(), rect.center(), glyph, 16.0 * state.icon_scale(), IconStyle::Bold, sign),
+            Some(glyph) => icon(&painter, rect.center(), glyph, 16.0 * state.icon_scale(), IconStyle::Bold, sign),
             None => {
                 let square = Rect::from_center_size(rect.center(), Vec2::splat(10.0 * state.icon_scale()));
-                ui.painter().rect_filled(square, 2.0, sign);
+                painter.rect_filled(square, 2.0, sign);
             }
         }
         if self.has_news {
@@ -253,7 +269,7 @@ impl Tile<'_> {
             ui.painter().circle_filled(center, 6.0, palette.chrome);
             ui.painter().circle_filled(center, 4.0, palette.foreground);
         }
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, self.label));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, self.enabled, self.label));
         if response.has_focus() {
             let ring = Stroke::new(2.0, palette.secondary);
             ui.painter().rect_stroke(rect.expand(2.0), radius::XL, ring, StrokeKind::Middle);
@@ -1016,8 +1032,14 @@ pub fn menu_divider(ui: &mut Ui) {
     ui.painter().hline(rect.shrink2(vec2(8.0, 0.0)).x_range(), rect.center().y, line);
 }
 
-/// A question that must be answered. `Some(true)` confirms, `Some(false)` backs out.
+/// A question about something that cannot be taken back. `Some(true)` confirms, `Some(false)` backs out.
 pub fn confirm(ui: &Ui, title: &str, text: &str, back: &str, action: &str) -> Option<bool> {
+    question(ui, title, text, back, (action, ButtonKind::Destructive))
+}
+
+/// A question that must be answered, with a button of this kind for "yes". `Some(true)` is that button,
+/// `Some(false)` the other one.
+pub fn question(ui: &Ui, title: &str, text: &str, back: &str, (action, kind): (&str, ButtonKind)) -> Option<bool> {
     let palette = colors(ui);
     let frame = Frame::new()
         .fill(palette.surface_raised)
@@ -1039,7 +1061,7 @@ pub fn confirm(ui: &Ui, title: &str, text: &str, back: &str, action: &str) -> Op
         let mut answer = None;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if Button::new(action, ButtonKind::Destructive).dialog().show(ui).clicked() {
+            if Button::new(action, kind).dialog().show(ui).clicked() {
                 answer = Some(true);
             }
             if Button::new(back, ButtonKind::Outline).dialog().show(ui).clicked() {

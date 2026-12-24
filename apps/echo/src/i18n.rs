@@ -209,6 +209,12 @@ strings! {
     // that ask the system to keep it and the window of Echo out of a shared screen.
     bar_expand, bar_collapse, bar_expand_news, bar_handle, bar_empty, bar_empty_key, hide_from_sharing,
     bar_shown_anyway, screen_sharing, hide_bar, hide_window, stop_call,
+    // The microphone of the whole system during a call, what the recording goes on with, the question about a
+    // microphone that was left off, and the keys that work in any program.
+    mute_all, unmute_microphone, mute_missing, no_microphone, muted_by_volume, muted_again, mute_failed,
+    unmute_failed, choose_microphone_failed, source_change_failed, microphone_change_failed, microphone_for_all,
+    microphone_left_off, microphone_left_off_text, leave_muted, unmute_now,
+    keys_section, keys_anywhere, key_hint, key_record, key_microphone, key_bar, key_taken,
     // The overview: what the recordings add up to, and the tasks that their summaries leave open. The names of the
     // days and of the months are lists, from Monday and from January, with a bar between two names.
     mode_overview, named_value, period_week, period_month, period_all,

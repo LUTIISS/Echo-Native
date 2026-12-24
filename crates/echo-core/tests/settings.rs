@@ -55,6 +55,8 @@ fn everything_changed() -> Settings {
         // And it had no control bar: that one begins as a new computer has it, and the window is not hidden.
         bar: BarSettings::default(),
         hide_window: false,
+        // Nor keys for the whole computer: they work, as on a new computer.
+        global_keys: true,
         ai: AiSettings {
             service: Some("Ollama".into()),
             models: BTreeMap::from([
@@ -134,6 +136,7 @@ fn a_new_computer_starts_with_these() {
     // what the system does. The window of Echo is not kept out.
     assert_eq!(settings.bar, BarSettings { place: None, expanded: false, hidden: None });
     assert!(!settings.hide_window);
+    assert!(settings.global_keys, "the keys work until somebody switches them off");
     assert_eq!(settings.library_dir(), default_library_dir());
     assert!(default_library_dir().ends_with(PathBuf::from("Documents").join("EchoTranscripts")));
     assert!(!dir.path().join("Нет такой папки").exists(), "reading settings makes no files");
@@ -276,6 +279,27 @@ fn the_bar_of_a_call_is_kept_as_it_was_left_and_an_old_file_has_it_as_a_new_comp
     fs::write(&file, without_bar.to_string()).unwrap();
     let expected = Settings { dark: Some(true), use_gpu: false, ..Settings::default() };
     assert_eq!(Settings::load(&file), expected);
+}
+
+/// The keys that work in any program are on until the user switches them off, also for whoever comes from a
+/// version that did not have them.
+#[test]
+fn the_keys_for_the_whole_computer_work_until_they_are_switched_off_and_that_is_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    assert!(!WRITTEN_BY_0_2_0.contains("globalKeys"), "the old file does not know them");
+    fs::write(&file, WRITTEN_BY_0_2_0).unwrap();
+    let mut settings = Settings::load(&file);
+    assert!(settings.global_keys);
+    settings.global_keys = false;
+    settings.save(&file).unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(written["globalKeys"], false, "under a name that the next version can rely on");
+    assert!(!Settings::load(&file).global_keys);
+    // A value that is neither yes nor no falls back alone, to what a new computer has.
+    let good = fs::read_to_string(&file).unwrap();
+    fs::write(&file, good.replace("\"globalKeys\": false", "\"globalKeys\": \"some\"")).unwrap();
+    assert_eq!(Settings::load(&file), Settings { global_keys: true, ..settings });
 }
 
 /// The version before this one wrote `"hide": true` into the bar of every file it saved, whether anybody had

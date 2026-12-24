@@ -38,6 +38,12 @@ pub(crate) const CALL: Voice = Voice { rate: 48_000, pitch: 440.0, waits: 0.0, p
 pub(crate) const MICROPHONE: Voice =
     Voice { rate: 44_100, pitch: 220.0, waits: (PHRASE + PAUSE) / 2.0, pauses: true, dies_after: None };
 
+/// What a made-up recording goes on with when it is told to use another microphone or another source: a device with
+/// a rate and a tone of its own, which speaks without a pause.
+pub(crate) const OTHER_MICROPHONE: Voice =
+    Voice { rate: 16_000, pitch: 330.0, waits: 0.0, pauses: false, dies_after: None };
+pub(crate) const OTHER_CALL: Voice = Voice { rate: 32_000, pitch: 660.0, waits: 0.0, pauses: false, dies_after: None };
+
 impl Voice {
     /// Whether it is in the middle of a phrase so many seconds after it was opened.
     pub fn speaks_at(&self, time: f64) -> bool {

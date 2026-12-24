@@ -149,7 +149,8 @@ fn the_hints_say_which_model_writes_them_and_what_it_knows() {
     screen.act(Action::OpenLibrary);
     a_call_into(&mut screen, Some(903));
     assert_eq!(known(&mut screen), Some(Known { documents: 2, calls: 0 }));
-    assert!(screen.has("знает 2 документа") && !screen.shows("созвон"));
+    // Nothing about earlier calls. "Звук созвона" in the header is another matter.
+    assert!(screen.has("знает 2 документа") && !screen.shows("созвонов") && !screen.shows(" и 1 созвон"));
 
     // A call that goes into no folder knows nothing but itself.
     a_call_into(&mut screen, None);

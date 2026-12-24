@@ -61,6 +61,8 @@ pub struct Bar {
     pub(crate) moved: f64,
     /// The user has the bar by its handle, and the system moves the window along with the pointer.
     pub(crate) is_held: bool,
+    /// The bar is not on the screen at all: the user has put it away with the key, as before a screen is shared.
+    pub is_put_away: bool,
 }
 
 impl Bar {

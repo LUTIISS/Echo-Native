@@ -10,13 +10,14 @@ mod drop_zone;
 pub mod export;
 mod find;
 mod frame;
-mod hotkey;
+pub mod hotkey;
 pub mod i18n;
 pub mod logger;
 mod markdown;
 mod media;
 #[cfg(target_os = "macos")]
 pub mod menu;
+pub mod microphone;
 pub mod overview;
 mod player;
 mod processing;

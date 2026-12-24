@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -56,7 +56,15 @@ pub struct Recorder {
     started: Instant,
     microphone: Option<Track>,
     call: Option<Track>,
+    /// Its sound is made up, and so is every device it goes on with.
+    is_made_up: bool,
 }
+
+/// The name of a made-up microphone and the id of a made-up app that cannot be opened, for tests of what happens
+/// when a recording is to go on with a device that is gone. Only a recorder from [`Recorder::start_made_up`] knows
+/// it.
+#[doc(hidden)]
+pub const GONE: &str = "a made-up device that is gone";
 
 /// How a track is doing, for the interface.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -93,7 +101,7 @@ impl Recorder {
                 tracks.push(("mic.wav", Box::new(move |sink| microphone::open(Some(&name), sink))));
             }
         }
-        Self::with(&config, tracks)
+        Self::with(&config, tracks, false)
     }
 
     /// For tests of whatever uses a recorder. Like [`Recorder::start`] in everything that can be seen from outside:
@@ -109,14 +117,14 @@ impl Recorder {
         if config.microphone != Microphone::Off {
             tracks.push(("mic.wav", Box::new(|sink| Ok(made_up::open(sink, made_up::MICROPHONE)))));
         }
-        Self::with(&config, tracks)
+        Self::with(&config, tracks, true)
     }
 
-    fn with(config: &Config, tracks: Vec<(&str, Opener)>) -> Result<Self> {
+    fn with(config: &Config, tracks: Vec<(&str, Opener)>, is_made_up: bool) -> Result<Self> {
         if tracks.is_empty() {
             bail!("there is nothing to record");
         }
-        let mut recorder = Self { started: Instant::now(), microphone: None, call: None };
+        let mut recorder = Self { started: Instant::now(), microphone: None, call: None, is_made_up };
         // One after another: two permission dialogs at once would be confusing.
         for (file, open) in tracks {
             let side = if file == "mic.wav" { Side::Microphone } else { Side::Call };
@@ -150,6 +158,45 @@ impl Recorder {
         self.call.as_ref().map(Track::status)
     }
 
+    /// Goes on with another microphone, in the same file. Returns at once: opening a headset takes a second. The
+    /// answer comes when the new microphone is heard, or when it cannot be opened. Then the one that was recorded
+    /// goes on being recorded: the recording comes first.
+    ///
+    /// [`Microphone::Default`] asks the system again which one that is, so this is also the way to follow a
+    /// default that has changed. A recording keeps the tracks it began with: it cannot leave the microphone out
+    /// from here on, and one that began without a microphone does not get one.
+    pub fn use_microphone(&self, microphone: Microphone) -> Receiver<Result<()>> {
+        let Some(track) = &self.microphone else {
+            return refused("this recording has no track for the microphone");
+        };
+        let open: Opener = match (microphone, self.is_made_up) {
+            (Microphone::Off, _) => return refused("a recording cannot leave the microphone out once it has begun"),
+            (Microphone::Named(name), true) if name == GONE => Box::new(|_| bail!("this microphone is gone")),
+            // The default once more is the made-up microphone that every made-up call begins with. One that is
+            // named is another device.
+            (Microphone::Default, true) => Box::new(|sink| Ok(made_up::open(sink, made_up::MICROPHONE))),
+            (Microphone::Named(_), true) => Box::new(|sink| Ok(made_up::open(sink, made_up::OTHER_MICROPHONE))),
+            (Microphone::Default, false) => Box::new(|sink| microphone::open(None, sink)),
+            (Microphone::Named(name), false) => Box::new(move |sink| microphone::open(Some(&name), sink)),
+        };
+        track.go_on(open)
+    }
+
+    /// Goes on with the sound of another app, or of the whole computer, as the other side of the call. Like
+    /// [`Recorder::use_microphone`]: at once, with the answer later, and the old source goes on if the new one
+    /// cannot be opened.
+    pub fn use_call(&self, source: CallSource) -> Receiver<Result<()>> {
+        let Some(track) = &self.call else {
+            return refused("this recording has no track for the sound of the call");
+        };
+        let open: Opener = match (&source, self.is_made_up) {
+            (CallSource::App(id), true) if id == GONE => Box::new(|_| bail!("this app is gone")),
+            (_, true) => Box::new(|sink| Ok(made_up::open(sink, made_up::OTHER_CALL))),
+            (_, false) => Box::new(move |sink| system::open(&source, sink)),
+        };
+        track.go_on(open)
+    }
+
     /// Ends both tracks at the same moment.
     pub fn stop(mut self) -> Result<Finished> {
         let duration = self.started.elapsed();
@@ -169,10 +216,24 @@ impl Recorder {
 
 type Opener = Box<dyn Fn(Sink) -> Result<Opened> + Send>;
 
+/// Another device for a track that is being recorded, and where to say whether it could be opened.
+struct Change {
+    open: Opener,
+    answer: Sender<Result<()>>,
+}
+
+/// An answer that is there already: the change was not even tried.
+fn refused(why: &'static str) -> Receiver<Result<()>> {
+    let (answer, answered) = mpsc::channel();
+    let _ = answer.send(Err(anyhow::anyhow!(why)));
+    answered
+}
+
 struct Track {
     shared: Arc<Shared>,
     begin: Sender<Instant>,
     stop: Sender<Duration>,
+    change: Sender<Change>,
     thread: Option<JoinHandle<Result<()>>>,
 }
 
@@ -190,18 +251,19 @@ impl Track {
         let shared = Arc::new(Shared::default());
         let (begin, begun) = mpsc::channel();
         let (stop, stopped) = mpsc::channel();
+        let (change, changes) = mpsc::channel();
         let (ready, is_ready) = mpsc::channel();
         let path = path.to_owned();
         let thread = std::thread::Builder::new().name("recording".into()).spawn({
             let shared = shared.clone();
             // The stream is opened, used and closed on this one thread: on Windows it is tied to it.
             move || {
-                run(&path, &open, &shared, listener, &ready, &begun, &stopped)
+                run(&path, open, &shared, listener, &ready, &begun, &stopped, &changes)
                     .inspect_err(|error| log::error!("{} is not recorded any more: {error:#}", path.display()))
             }
         })?;
         match is_ready.recv() {
-            Ok(()) => Ok(Self { shared, begin, stop, thread: Some(thread) }),
+            Ok(()) => Ok(Self { shared, begin, stop, change, thread: Some(thread) }),
             Err(_) => match Stopping(thread).wait() {
                 Err(error) => Err(error),
                 Ok(()) => bail!("the recording ended before it began"),
@@ -211,6 +273,16 @@ impl Track {
 
     fn begin(&self, at: Instant) {
         let _ = self.begin.send(at);
+    }
+
+    /// Asks the thread of the track to go on with what `open` opens. The answer comes from that thread.
+    fn go_on(&self, open: Opener) -> Receiver<Result<()>> {
+        let (answer, answered) = mpsc::channel();
+        match self.change.send(Change { open, answer }) {
+            Ok(()) => answered,
+            // The thread has ended: the disk is full, or the file cannot be written.
+            Err(_) => refused("this track is not recorded any more"),
+        }
     }
 
     fn status(&self) -> TrackStatus {
@@ -236,14 +308,16 @@ const STALLED: Duration = Duration::from_secs(3);
 /// How long to wait before opening a broken stream again.
 const RETRY: Duration = Duration::from_secs(1);
 
+#[expect(clippy::too_many_arguments, reason = "the one thread of a track, with every way to talk to it")]
 fn run(
     path: &Path,
-    open: &Opener,
+    mut open: Opener,
     shared: &Arc<Shared>,
     listener: Option<(Side, Listener)>,
     ready: &Sender<()>,
     begun: &mpsc::Receiver<Instant>,
     stopped: &mpsc::Receiver<Duration>,
+    changes: &mpsc::Receiver<Change>,
 ) -> Result<()> {
     let opening = Instant::now();
     let (sink, mut samples) = channel(shared.clone());
@@ -270,6 +344,30 @@ fn run(
         if let Some(end) = end {
             drop(current);
             return writer.finish(end);
+        }
+
+        // The user has chosen another microphone, or another source for the sound of the call. The stream that
+        // runs is kept until the new one is open, so nothing is lost if it cannot be opened.
+        if let Ok(change) = changes.try_recv() {
+            let (sink, fresh) = channel(shared.clone());
+            let answer = match (change.open)(sink) {
+                Ok(opened) => {
+                    // What the old stream has delivered while the new one was being opened belongs to the file.
+                    writer.drain(&mut samples, started.elapsed())?;
+                    log::info!("{} goes on with another device at {} Hz", path.display(), opened.rate);
+                    writer.set_input_rate(opened.rate);
+                    writer.last_data = Instant::now();
+                    (samples, current, open) = (fresh, Some(opened), change.open);
+                    // Whatever the old stream said about itself while it was closed is of no use any more.
+                    shared.failed.store(false, Ordering::Relaxed);
+                    Ok(())
+                }
+                Err(error) => {
+                    log::warn!("{} stays with its device, the new one cannot be opened: {error:#}", path.display());
+                    Err(error)
+                }
+            };
+            let _ = change.answer.send(answer);
         }
 
         if let Some(opened) = &mut current
@@ -590,6 +688,7 @@ mod tests {
             microphone: Some(open(&microphone, Side::Microphone).unwrap()),
             // Its folder has disappeared, as when a disk is pulled out.
             call: Some(open(&dir.path().join("gone").join("system.wav"), Side::Call).unwrap()),
+            is_made_up: false,
         };
         recorder.started = Instant::now();
         for track in recorder.microphone.iter().chain(&recorder.call) {
@@ -686,5 +785,133 @@ mod tests {
             assert_eq!(error.to_string(), "there is nothing to record");
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// A tone of this pitch without an end, from a device with this rate.
+    fn voice(sink: Sink, rate: u32, pitch: f64) -> Opened {
+        made_up::open(sink, Voice { rate, pitch, waits: 0.0, pauses: false, dies_after: None })
+    }
+
+    /// How often in a second the sound goes up through zero between two moments of a file: the pitch of a tone.
+    fn pitch(samples: &[i16], rate: u32, from: f64, to: f64) -> f64 {
+        let part = &samples[(from * f64::from(rate)) as usize..(to * f64::from(rate)) as usize];
+        part.windows(2).filter(|pair| pair[0] < 0 && pair[1] >= 0).count() as f64 / (to - from)
+    }
+
+    /// The longest stretch without sound between two moments of a file, in seconds.
+    fn longest_silence(samples: &[i16], rate: u32, from: f64, to: f64) -> f64 {
+        let part = &samples[(from * f64::from(rate)) as usize..(to * f64::from(rate)) as usize];
+        let (mut longest, mut run) = (0, 0);
+        for sample in part {
+            run = if sample.unsigned_abs() < 200 { run + 1 } else { 0 };
+            longest = longest.max(run);
+        }
+        f64::from(longest) / f64::from(rate)
+    }
+
+    fn answer_of(change: Receiver<Result<()>>) -> Result<()> {
+        change.recv_timeout(Duration::from_secs(10)).expect("the track answers")
+    }
+
+    #[test]
+    fn a_recording_goes_on_with_another_device_and_its_file_has_no_hole_but_the_moment_of_the_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mic.wav");
+        // The microphone of the laptop, at 48 kHz.
+        let track = Track::open(&path, Box::new(|sink| Ok(voice(sink, 48_000, 440.0))), None).unwrap();
+        let started = Instant::now();
+        track.begin(started);
+        std::thread::sleep(Duration::from_millis(1200));
+        // A headset at 16 kHz. Its tone is an octave higher, so the file shows which of the two is heard.
+        let asked = started.elapsed().as_secs_f64();
+        answer_of(track.go_on(Box::new(|sink| Ok(voice(sink, 16_000, 880.0))))).unwrap();
+        let answered = started.elapsed().as_secs_f64();
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!track.status().lost && track.status().level > 0.4);
+        let end = started.elapsed();
+        track.stop(end).wait().unwrap();
+
+        let (spec, samples) = read(&path);
+        let length = end.as_secs_f64();
+        assert_eq!(spec.sample_rate, 48_000, "the file keeps the rate it started with");
+        assert!((samples.len() as f64 / 48_000.0 - length).abs() < 0.13);
+        let before = pitch(&samples, 48_000, 0.3, asked - 0.2);
+        let after = pitch(&samples, 48_000, answered + 0.4, length - 0.3);
+        assert!((before - 440.0).abs() < 15.0 && (after - 880.0).abs() < 30.0, "{before} Hz, then {after} Hz");
+        // The old device is heard until the new one is open, so the hole is as long as the change itself.
+        let hole = longest_silence(&samples, 48_000, 0.2, length - 0.3);
+        assert!(hole < 0.3, "{hole} seconds without sound");
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_opened_leaves_the_recording_with_the_one_it_has_and_the_caller_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("system.wav");
+        let track = Track::open(&path, Box::new(|sink| Ok(voice(sink, 48_000, 440.0))), None).unwrap();
+        let started = Instant::now();
+        track.begin(started);
+        std::thread::sleep(Duration::from_millis(700));
+        let error = answer_of(track.go_on(Box::new(|_| bail!("the app has quit")))).unwrap_err();
+        assert_eq!(error.to_string(), "the app has quit");
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(!track.status().lost && track.status().level > 0.4, "the recording comes first");
+        let end = started.elapsed();
+        track.stop(end).wait().unwrap();
+
+        let (_, samples) = read(&path);
+        let length = end.as_secs_f64();
+        assert!((samples.len() as f64 / 48_000.0 - length).abs() < 0.13);
+        let tone = pitch(&samples, 48_000, 0.3, length - 0.3);
+        assert!((tone - 440.0).abs() < 15.0, "the same device from the first second to the last: {tone} Hz");
+        let hole = longest_silence(&samples, 48_000, 0.2, length - 0.3);
+        assert!(hole < 0.2, "{hole} seconds without sound");
+        // A track that has ended answers as well, instead of leaving the caller waiting.
+        let open: Opener = Box::new(|sink| Ok(voice(sink, 48_000, 440.0)));
+        let ended = Track::open(&dir.path().join("mic.wav"), open, None).unwrap();
+        ended.begin(Instant::now());
+        ended.stop.send(Duration::from_millis(10)).unwrap();
+        let patient = Instant::now();
+        while !ended.status().lost {
+            assert!(patient.elapsed() < Duration::from_secs(10), "the track never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let error = answer_of(ended.go_on(Box::new(|sink| Ok(voice(sink, 16_000, 880.0))))).unwrap_err();
+        assert_eq!(error.to_string(), "this track is not recorded any more");
+    }
+
+    /// What the tests of the window get: the same answers as from real devices, with made-up sound.
+    #[test]
+    fn a_made_up_recorder_goes_on_with_another_device_or_says_that_it_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |folder: &str, microphone| {
+            let dir = dir.path().join(folder);
+            std::fs::create_dir(&dir).unwrap();
+            Config { dir, call: Some(CallSource::System), microphone, listener: None }
+        };
+        let recorder = Recorder::start_made_up(config("both", Microphone::Default)).unwrap();
+        answer_of(recorder.use_microphone(Microphone::Named("Headset".into()))).unwrap();
+        answer_of(recorder.use_call(CallSource::App("meeting".into()))).unwrap();
+        let gone = answer_of(recorder.use_microphone(Microphone::Named(GONE.into()))).unwrap_err();
+        assert_eq!(gone.to_string(), "this microphone is gone");
+        let gone = answer_of(recorder.use_call(CallSource::App(GONE.into()))).unwrap_err();
+        assert_eq!(gone.to_string(), "this app is gone");
+        // A recording keeps the tracks it began with.
+        let left_out = answer_of(recorder.use_microphone(Microphone::Off)).unwrap_err();
+        assert_eq!(left_out.to_string(), "a recording cannot leave the microphone out once it has begun");
+        // The devices that it has gone on with speak without a pause, so both sides are loud at any moment.
+        std::thread::sleep(Duration::from_millis(600));
+        let (microphone, call) = (recorder.microphone().unwrap(), recorder.call().unwrap());
+        assert!(!microphone.lost && !call.lost && microphone.level > 0.4 && call.level > 0.4);
+        // "The default once more" is the made-up microphone that a call begins with.
+        answer_of(recorder.use_microphone(Microphone::Default)).unwrap();
+        assert!(!recorder.microphone().unwrap().lost);
+        recorder.stop().unwrap();
+        let (spec, _) = read(&dir.path().join("both").join("mic.wav"));
+        assert_eq!(spec.sample_rate, 44_100, "the rate of the device it began with");
+
+        let without = Recorder::start_made_up(config("call only", Microphone::Off)).unwrap();
+        let none = answer_of(without.use_microphone(Microphone::Default)).unwrap_err();
+        assert_eq!(none.to_string(), "this recording has no track for the microphone");
+        without.stop().unwrap();
     }
 }

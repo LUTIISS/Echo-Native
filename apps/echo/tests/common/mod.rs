@@ -2,13 +2,15 @@
 #![allow(dead_code, reason = "every test file uses its own part")]
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use echo::EchoApp;
 use echo::ai::State;
 use echo::app::{Action, Call};
 use echo::bar::Hiding;
+use echo::microphone::{Input, MuteControl, SoundSystem};
 use echo::record::Live;
 use echo::talk::Talk;
 use echo_ai::chat::Model;
@@ -39,6 +41,186 @@ pub struct Screen {
     pub lag: usize,
     /// What the window was told and has not done yet, with the pictures that are left to wait.
     waiting: Vec<(usize, egui::ViewportCommand)>,
+    /// The sound settings of the made-up computer. Echo reaches no others.
+    pub sound: Arc<Sound>,
+}
+
+/// The sound settings of a made-up computer: its microphones, which of them every program gets, and which are
+/// switched off. A test changes them as a user or the system would, and looks at what Echo has made of them.
+#[derive(Default)]
+pub struct Sound {
+    state: Mutex<SoundState>,
+    released: Condvar,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SoundState {
+    pub inputs: Vec<Input>,
+    /// The ids of the microphones that nobody hears.
+    pub off: Vec<String>,
+    /// The ones among them that Echo has switched off, as its note on disk would say.
+    pub noted: Vec<String>,
+    /// Whatever is asked to change fails with these words.
+    pub fails: Option<String>,
+    /// The sound service hangs: whoever asks waits until it is released.
+    pub is_held: bool,
+    /// The threads that have asked something.
+    pub asked_from: Vec<ThreadId>,
+    /// What was changed, in the order in which it was: "off", "on", "use" with an id.
+    pub changes: Vec<String>,
+    /// How many times the system still says "on" after it was told to switch the microphone off: both real
+    /// systems carry a change out a moment after they have answered.
+    pub late: usize,
+    /// Who is waiting for an answer, in the order in which they asked.
+    waiting: Vec<u64>,
+    asked: u64,
+}
+
+impl SoundState {
+    /// Nobody hears this microphone any more, and Echo notes that it was Echo who switched it off.
+    fn switch_off(&mut self, id: &str) {
+        for list in [&mut self.off, &mut self.noted] {
+            list.retain(|known| known != id);
+            list.push(id.to_owned());
+        }
+    }
+}
+
+/// A microphone of the made-up computer, with a switch.
+pub fn input(id: &str, name: &str) -> Input {
+    Input { id: id.into(), name: name.into(), is_default: false, mute: MuteControl::Switch }
+}
+
+impl Sound {
+    /// One microphone with a switch, which every program gets.
+    fn with_one_microphone() -> Self {
+        let sound = Self::default();
+        sound.change(|state| {
+            state.inputs = vec![Input { is_default: true, ..input("built-in", "MacBook Pro Microphone") }]
+        });
+        sound
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SoundState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the settings are right now.
+    pub fn state(&self) -> SoundState {
+        self.lock().clone()
+    }
+
+    /// Changes them behind the back of Echo, as the user does in the settings of the system, or the system itself
+    /// when a headset connects.
+    pub fn change(&self, change: impl FnOnce(&mut SoundState)) {
+        change(&mut self.lock());
+        self.released.notify_all();
+    }
+
+    /// Every program gets this microphone from now on, and it is on: what a system does when a headset connects.
+    pub fn connect(&self, id: &str, name: &str) {
+        self.change(|state| {
+            state.inputs.iter_mut().for_each(|input| input.is_default = false);
+            state.inputs.push(Input { is_default: true, ..input(id, name) });
+        });
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.lock().is_held
+    }
+
+    /// Whether nobody hears the microphone that every program gets.
+    pub fn is_off(&self) -> bool {
+        let state = self.lock();
+        state.inputs.iter().any(|input| input.is_default && state.off.contains(&input.id))
+    }
+
+    /// Somebody asks: the thread is noted, and waits for as long as the service hangs. Like the real one, it gives
+    /// up after three seconds, so a question from the wrong thread costs a test its time and not its end.
+    ///
+    /// Of those who wait, the last to ask is answered first. Nothing promises an order to two threads that ask a
+    /// real system at once, and this is the order that shows whoever relies on one.
+    fn asked(&self) -> anyhow::Result<MutexGuard<'_, SoundState>> {
+        let mut state = self.lock();
+        state.asked_from.push(std::thread::current().id());
+        state.asked += 1;
+        let ticket = state.asked;
+        state.waiting.push(ticket);
+        let patience = Duration::from_secs(3);
+        let is_waiting = |state: &mut SoundState| state.is_held || state.waiting.last() != Some(&ticket);
+        let waited = self.released.wait_timeout_while(state, patience, is_waiting);
+        let (mut state, _) = waited.unwrap_or_else(PoisonError::into_inner);
+        state.waiting.retain(|waiting| *waiting != ticket);
+        self.released.notify_all();
+        if state.is_held {
+            anyhow::bail!("the sound system does not answer");
+        }
+        Ok(state)
+    }
+}
+
+impl SoundSystem for Sound {
+    fn inputs(&self) -> anyhow::Result<Vec<Input>> {
+        Ok(self.asked()?.inputs.clone())
+    }
+
+    fn is_muted(&self) -> anyhow::Result<bool> {
+        let mut state = self.asked()?;
+        let is_off = state.inputs.iter().any(|input| input.is_default && state.off.contains(&input.id));
+        if is_off && state.late > 0 {
+            // Told to switch it off, and not there yet.
+            state.late -= 1;
+            return Ok(false);
+        }
+        Ok(is_off)
+    }
+
+    fn set_muted(&self, muted: bool, _: &Path) -> anyhow::Result<()> {
+        let mut state = self.asked()?;
+        if let Some(why) = &state.fails {
+            anyhow::bail!("{why}");
+        }
+        let Some(default) = state.inputs.iter().find(|input| input.is_default).cloned() else {
+            anyhow::bail!("no microphone is connected");
+        };
+        if muted {
+            if default.mute == MuteControl::Missing {
+                anyhow::bail!("this microphone has neither a switch nor a volume");
+            }
+            state.switch_off(&default.id);
+            state.changes.push("off".into());
+        } else {
+            // Switching on brings back every microphone that Echo has switched off, and the default one.
+            let noted = std::mem::take(&mut state.noted);
+            state.off.retain(|id| *id != default.id && !noted.contains(id));
+            state.changes.push("on".into());
+        }
+        Ok(())
+    }
+
+    fn use_input(&self, id: &str, _: &Path) -> anyhow::Result<()> {
+        let mut state = self.asked()?;
+        if let Some(why) = &state.fails {
+            anyhow::bail!("{why}");
+        }
+        if state.inputs.iter().all(|input| input.id != id) {
+            anyhow::bail!("this microphone is not connected");
+        }
+        // A microphone that is switched off stays off, and the new one is switched off before it takes over.
+        let was_off = state.inputs.iter().any(|input| input.is_default && state.off.contains(&input.id));
+        if was_off {
+            state.switch_off(id);
+        }
+        state.inputs.iter_mut().for_each(|input| input.is_default = input.id == id);
+        state.changes.push(format!("use {id}"));
+        Ok(())
+    }
+
+    fn left_muted(&self, _: &Path) -> anyhow::Result<bool> {
+        let state = self.asked()?;
+        let is_connected = |id: &String| state.inputs.iter().any(|input| input.id == *id);
+        Ok(state.noted.iter().any(|id| state.off.contains(id) && is_connected(id)))
+    }
 }
 
 /// A corner of the window.
@@ -179,6 +361,28 @@ impl Screen {
         tools: Tools,
         library: Option<tempfile::TempDir>,
     ) -> Self {
+        Self::build_with(Arc::new(Sound::with_one_microphone()), hiding, settings, path, tools, library)
+    }
+
+    /// The same on a computer whose sound settings the test has prepared: what Echo finds when it starts.
+    pub fn start_with(home: &Path, sound: Arc<Sound>) -> Self {
+        let library = home.join("library");
+        if !library.exists() {
+            fill_library(&library);
+        }
+        let path = home.join("settings.json");
+        let settings = Settings { library_dir: Some(library), ..Settings::load(&path) };
+        Self::build_with(sound, Hiding::Kept, settings, Some(path), installed(), None)
+    }
+
+    fn build_with(
+        sound: Arc<Sound>,
+        hiding: Hiding,
+        settings: Settings,
+        path: Option<PathBuf>,
+        tools: Tools,
+        library: Option<tempfile::TempDir>,
+    ) -> Self {
         use_stand_ins();
         let theme = if settings.dark == Some(false) { egui::Theme::Light } else { egui::Theme::Dark };
         let mut builder = Harness::builder().with_size([1300.0, 750.0]).with_pixels_per_point(2.0).with_theme(theme);
@@ -187,7 +391,8 @@ impl Screen {
             // system. The other tests stay strict, so that no text of Echo itself ever needs that.
             builder = builder.allow_missing_glyphs();
         }
-        let harness = builder.with_step_dt(0.25).wgpu().build_eframe(|cc| {
+        let made_up_sound = sound.clone();
+        let harness = builder.with_step_dt(0.25).wgpu().build_eframe(move |cc| {
             let mut app = EchoApp::with_settings(&cc.egui_ctx, settings, path, tools);
             app.today = Some("2026-12-22".parse().unwrap());
             app.user = "Sergey".into();
@@ -199,6 +404,8 @@ impl Screen {
             // No test looks at the displays of the computer it runs on. Until one makes some up with
             // `on_displays`, the system cannot be asked, and egui is all there is to go by.
             app.displays = Box::new(|| Err(anyhow::anyhow!("the tests have no displays but the ones they make up")));
+            // Nor at its microphone, and none ever switches it off: the sound settings are made up as well.
+            app.microphone.system = made_up_sound;
             app.sources.frozen = true;
             app.sources.apps = [("Google Chrome", true), ("zoom.us", false), ("Telegram", false)]
                 .map(|(name, is_playing)| App {
@@ -214,7 +421,8 @@ impl Screen {
             app.folder_dialog = Box::new(|| None);
             app
         });
-        let mut screen = Self { harness, _library: library, keeps: Corner::UpperLeft, lag: 0, waiting: Vec::new() };
+        let (keeps, waiting) = (Corner::UpperLeft, Vec::new());
+        let mut screen = Self { harness, _library: library, keeps, lag: 0, waiting, sound };
         screen.settle();
         screen
     }
@@ -227,8 +435,10 @@ impl Screen {
     pub fn settle(&mut self) {
         self.steps(6);
         let start = std::time::Instant::now();
-        while self.app().is_busy() {
-            assert!(start.elapsed() < Duration::from_secs(20), "the library never finished");
+        // The library works on a thread of its own, and so does every question to the sound system. One that
+        // hangs on purpose is not waited for.
+        while self.app().is_busy() || (self.app().microphone.is_asking() && !self.sound.is_held()) {
+            assert!(start.elapsed() < Duration::from_secs(20), "the library or the sound system never finished");
             std::thread::sleep(Duration::from_millis(1));
         }
         self.steps(6);

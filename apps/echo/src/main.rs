@@ -61,6 +61,8 @@ fn main() -> eframe::Result {
                 None => EchoApp::new(&cc.egui_ctx, Some(data_dir().join("settings.json")), tools),
             };
             app.hiding = hiding;
+            // Only the window that is started for a user reaches the sound settings of the computer.
+            app.microphone.system = std::sync::Arc::new(echo::microphone::System);
             #[cfg(target_os = "macos")]
             {
                 app.menu = Some(echo::menu::Menu::new(&cc.egui_ctx, app.language)?);

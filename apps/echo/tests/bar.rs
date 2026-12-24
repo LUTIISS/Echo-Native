@@ -10,6 +10,7 @@ use common::{ANSWER, Corner, Screen, connected, id, is, talking};
 use echo::EchoApp;
 use echo::app::{Action, Call, Dialog, MIN_SIZE, Mode, View};
 use echo::bar::{Hiding, Units};
+use echo::hotkey;
 use echo::i18n::Language;
 use echo::record::Live;
 use echo::settings_window::Section;
@@ -28,6 +29,7 @@ use egui_kittest::kittest::{NodeT as _, Queryable as _};
 /// The button of the big window that turns it into the bar.
 const BAR: &str = "Пульт поверх остальных окон";
 const HANDLE: &str = "Вернуть обычное окно";
+const MUTE: &str = "Выключить микрофон для всех программ";
 const HINT: &str = "Подсказать";
 const OPEN: &str = "Развернуть пульт";
 const CLOSE: &str = "Свернуть пульт";
@@ -39,6 +41,8 @@ const SHOWN_ANYWAY: &str = "В этой версии macOS пульт виден
 const LOST: &str = "Одна из дорожек больше не записывается. Возможно, на диске кончилось место.";
 /// A closed bar, and how wide an open one is.
 const CLOSED: Vec2 = vec2(324.0, 48.0);
+/// The two rows of an open bar, with the air above and under them: the microphone and the sound of the call.
+const ROWS: f32 = 6.0 + 36.0 + 36.0 + 6.0;
 /// Where the big window of these tests is, with the frame of the system around it.
 const BIG: Rect = Rect::from_min_max(pos2(100.0, 50.0), pos2(1400.0, 830.0));
 /// The corner of the big window in which the bar appears the first time.
@@ -177,9 +181,9 @@ fn the_head_of_the_bar_holds_the_time_of_a_long_call_and_its_buttons_with_nothin
         assert_eq!(screen.size(), CLOSED, "a closed bar is its head and nothing else");
 
         let (time, handle) = (place(&screen, "Идёт запись, 1:12:34"), place(&screen, HANDLE));
-        let buttons = [HINT, OPEN, STOP].map(|button| place(&screen, button));
-        // Three buttons of 32 points with 8 between them, 8 from the right edge, in the middle of the head.
-        for (button, right) in buttons.iter().zip([236.0, 276.0, 316.0]) {
+        let buttons = [MUTE, HINT, OPEN, STOP].map(|button| place(&screen, button));
+        // Four buttons of 32 points with 8 between them, 8 from the right edge, in the middle of the head.
+        for (button, right) in buttons.iter().zip([196.0, 236.0, 276.0, 316.0]) {
             assert_eq!((button.size(), button.right(), button.center().y), (Vec2::splat(32.0), right, 24.0));
         }
         // The time begins 14 points from the edge, after the dot, and is whole.
@@ -212,9 +216,9 @@ fn the_head_of_the_bar_holds_the_time_of_a_long_call_and_its_buttons_with_nothin
             assert_eq!(seen.dots(side, is(edge)), seen.dots(side, |_| true), "the edge at {side:?}");
         }
         // The square of the button that stops: white, 10 points, on red.
-        let square = Rect::from_center_size(buttons[2].center(), Vec2::splat(7.0));
+        let square = Rect::from_center_size(buttons[3].center(), Vec2::splat(7.0));
         assert_eq!(seen.dots(square, is(0xffffff)), seen.dots(square, |_| true));
-        assert!(seen.dots(buttons[2].shrink(3.0), is(0xcc0000)) > 2_000, "and the red around it");
+        assert!(seen.dots(buttons[3].shrink(3.0), is(0xcc0000)) > 2_000, "and the red around it");
     }
 }
 
@@ -257,11 +261,13 @@ fn every_part_of_the_head_has_a_name_and_says_what_it_does() {
     screen.click(BAR);
     let key = if cfg!(target_os = "macos") { "Ctrl+Option+H" } else { "Ctrl+Alt+H" };
     assert_eq!(screen.said_of(HINT), format!("Подсказать ({key})"), "the key that asks from any program");
+    let key = hotkey::Key::Microphone.name();
+    assert_eq!(screen.said_of(MUTE), format!("{MUTE} ({key})"), "and the one for the microphone");
     assert_eq!(screen.said_of(OPEN), OPEN);
     assert_eq!(screen.said_of(STOP), STOP, "not just \"stop\": an answer that is being written has one of its own");
     assert_eq!(screen.said_of(HANDLE), "Перетащите пульт. Нажатие вернёт окно.");
     assert!(screen.has("Идёт запись, 12:34"), "the time is painted, and said");
-    for button in [HANDLE, HINT, OPEN, STOP] {
+    for button in [HANDLE, MUTE, HINT, OPEN, STOP] {
         assert_eq!(screen.harness.get_by_label(button).accesskit_node().role(), Role::Button, "{button}");
     }
     // A pointer that rests on the time rests on the handle: it is told what the handle does.
@@ -269,11 +275,16 @@ fn every_part_of_the_head_has_a_name_and_says_what_it_does() {
     screen.harness.hover_at(time);
     screen.harness.run_steps(8);
     assert!(screen.shows("Перетащите пульт"), "the hover text of the handle");
-    // When another program has taken the key for the whole system, the button does not promise it.
-    screen.app().sources.frozen = false;
+    // When another program has taken a key for the whole system, the button does not promise it.
+    screen.app().keys.taken = vec![hotkey::Key::Hint];
     screen.settle();
     assert_eq!(screen.said_of(HINT), HINT);
-    screen.app().sources.frozen = true;
+    assert_eq!(screen.said_of(MUTE), format!("{MUTE} ({key})"), "the other keys are not its business");
+    // Nor when the user has switched the keys off.
+    screen.app().keys.taken.clear();
+    screen.app().settings.global_keys = false;
+    screen.settle();
+    assert_eq!((screen.said_of(HINT).as_str(), screen.said_of(MUTE).as_str()), (HINT, MUTE));
 }
 
 /// Presses the button of the mouse at `from` and moves the pointer away in a few steps, a quarter of a second
@@ -339,7 +350,7 @@ fn the_keys_reach_every_part_of_the_bar() {
     a_call_with_hints(&mut screen);
     screen.click(BAR);
     // Tab goes through the head from the left: the handle first.
-    for part in [HANDLE, HINT, OPEN, STOP] {
+    for part in [HANDLE, MUTE, HINT, OPEN, STOP] {
         screen.press(Key::Tab);
         assert!(has_focus(&screen, part), "Tab has come to {part}");
     }
@@ -504,7 +515,7 @@ fn the_bar_is_as_high_as_what_it_shows_and_its_hints_scroll_beyond_the_limit() {
     let told = screen.told_after(|screen| screen.harness.get_by_label(OPEN).click());
     let empty = screen.size();
     assert_eq!(sizes(&told), [empty], "the window is told once, when the height has changed: {told:?}");
-    assert!(empty.x == 324.0 && (150.0..260.0).contains(&empty.y) && fits(&screen), "{empty:?}");
+    assert!(empty.x == 324.0 && (150.0 + ROWS..260.0 + ROWS).contains(&empty.y) && fits(&screen), "{empty:?}");
     assert!(screen.shows(NO_HINTS) && fields(&screen).len() == 1);
     assert!(screen.told_after(|_| {}).is_empty(), "and nothing more while nothing changes");
 
@@ -525,18 +536,21 @@ fn the_bar_is_as_high_as_what_it_shows_and_its_hints_scroll_beyond_the_limit() {
     assert_eq!(longer.y, one.y + 20.0, "one line of 20 points more: {longer:?}");
     assert!(fits(&screen));
 
-    // More than fits: the hints have 300 points, and are scrolled beyond that.
+    // More than fits: the bar stops at 520 points, and the hints are scrolled in what that leaves them.
     let many: Vec<Hint> = (0..6).map(|number| now(600.0 + 20.0 * f64::from(number), LONG)).collect();
     let told = screen.told_after(|screen| screen.app().talk.as_mut().unwrap().hints = many);
-    // The head, the hints, the field with the air around it, and the row of the switch, with a line before each.
-    let full = vec2(324.0, 48.0 + 1.0 + 300.0 + 1.0 + (10.0 + 32.0 + 10.0) + 1.0 + 40.0);
+    // The head, the hints, the field with the air around it, the two rows and the row of the switch, with a line
+    // before each. With 300 points for the hints that would be 528.
+    let hints = 520.0 - (48.0 + 1.0) - (1.0 + 10.0 + 32.0 + 10.0) - (1.0 + ROWS) - (1.0 + 40.0);
+    assert_eq!(hints, 292.0);
+    let full = vec2(324.0, 520.0);
     assert_eq!((sizes(&told), screen.size()), (vec![full], full), "{told:?}");
     assert!(fits(&screen), "the switch is still in the window: {:?}", place(&screen, HIDE));
     let window = |screen: &Screen| Rect::from_min_size(Pos2::ZERO, screen.size());
     let field = fields(&screen)[0];
     assert!(window(&screen).contains_rect(field) && field.height() == 32.0, "and so is the field: {field:?}");
     let list = Rect::from_min_max(pos2(0.0, 49.0), pos2(324.0, field.top() - 11.0));
-    assert_eq!(list.height(), 300.0);
+    assert_eq!(list.height(), hints);
     // The newest one is at the top, where the eyes are. The oldest is further down than the list reaches.
     let (newest, oldest) = (place(&screen, "11:40"), place(&screen, "10:00"));
     assert!(list.contains_rect(newest) && newest.top() < 70.0, "{newest:?}");
@@ -562,7 +576,8 @@ fn the_bar_is_as_high_as_what_it_shows_and_its_hints_scroll_beyond_the_limit() {
         screen.app().hiding = Hiding::NotFromWholeScreen;
         screen.app().live = Some(Live { microphone: Some(TrackStatus { lost: true, ..heard }), ..talking(760) });
     });
-    assert_eq!((sizes(&told), screen.size()), (vec![vec2(324.0, 520.0)], vec2(324.0, 520.0)), "{told:?}");
+    // The bar was as high as it gets already, so the window is told nothing about its size.
+    assert_eq!((sizes(&told), screen.size()), (Vec::new(), vec2(324.0, 520.0)), "{told:?}");
     let (warning, field, note) =
         (place(&screen, LOST), fields(&screen)[0], screen.harness.get_by_label_contains(SHOWN_ANYWAY).rect());
     for part in [warning, field, place(&screen, HIDE), note] {
@@ -570,7 +585,7 @@ fn the_bar_is_as_high_as_what_it_shows_and_its_hints_scroll_beyond_the_limit() {
     }
     assert!((note.bottom() + 12.0 - 520.0).abs() < 0.5, "the note ends the bar: {note:?}");
     let list = field.top() - 11.0 - (warning.bottom() + 12.0 + 1.0);
-    assert!((150.0..300.0).contains(&list), "what is left for the hints: {list}");
+    assert!((64.0..300.0).contains(&list), "what is left for the hints: {list}");
 
     // Closed, the bar is its head again.
     let told = screen.told_after(|screen| screen.harness.get_by_label(CLOSE).click());
@@ -1533,14 +1548,17 @@ fn a_call_that_nobody_helps_with_has_no_button_for_hints_and_no_hints_in_the_bar
     let mut screen = Screen::new(true);
     a_call(&mut screen, 754);
     screen.click(BAR);
-    assert!(!screen.has(HINT) && screen.has(OPEN) && screen.has(STOP), "two buttons");
-    // The handle has the room that the button would have taken.
-    assert!((place(&screen, HANDLE).right() - (place(&screen, OPEN).left() - 4.0)).abs() < 0.5);
+    assert!(!screen.has(HINT) && screen.has(MUTE) && screen.has(OPEN) && screen.has(STOP), "three buttons");
+    // The microphone stands where the hint would, and the handle has the room that a fourth button would take.
+    assert_eq!(place(&screen, MUTE).right(), 236.0);
+    assert!((place(&screen, HANDLE).right() - (place(&screen, MUTE).left() - 4.0)).abs() < 0.5);
     screen.click(OPEN);
     assert!(fields(&screen).is_empty() && !screen.shows(NO_HINTS) && !screen.shows("Подключите нейросеть"));
     assert!(!screen.has("Подключить"), "the bar does not advertise: the screen of the call does");
-    // Under the head there is the switch, and nothing else: the head, a line, and a row of 40 points.
-    assert!(screen.has(HIDE) && screen.size() == vec2(324.0, 48.0 + 1.0 + 40.0), "{:?}", screen.size());
+    // Under the head there are the two rows and the switch, and nothing else: the head, a line, the rows, a line,
+    // and a row of 40 points.
+    let plain = vec2(324.0, 48.0 + 1.0 + ROWS + 1.0 + 40.0);
+    assert!(screen.has(HIDE) && screen.size() == plain, "{:?}", screen.size());
     // The keys ask nobody, and open nothing.
     screen.click(CLOSE);
     screen.harness.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
@@ -1556,9 +1574,9 @@ fn a_call_that_nobody_helps_with_has_no_button_for_hints_and_no_hints_in_the_bar
     screen.click(BAR);
     assert!(!screen.has(HINT) && screen.has(OPEN) && screen.has(STOP));
     screen.click(OPEN);
-    assert!(fields(&screen).is_empty() && screen.size() == vec2(324.0, 89.0));
+    assert!(fields(&screen).is_empty() && screen.size() == vec2(324.0, 89.0 + 1.0 + ROWS));
     screen.act(Action::Help(Kind::Now));
-    assert!(screen.has(CLOSE) && screen.size() == vec2(324.0, 89.0));
+    assert!(screen.has(CLOSE) && screen.size() == vec2(324.0, 89.0 + 1.0 + ROWS));
 }
 
 #[test]
@@ -1706,10 +1724,10 @@ fn the_words_of_the_bar_fit_in_every_language() {
         assert!(place(&screen, &said[0]).height() <= 36.0, "{code}: two quiet lines before the first hint");
         assert!((window.bottom() - place(&screen, &said[1]).bottom() - 12.0).abs() < 0.5, "{code}");
         // Without the key of the whole system, the words name the button instead. Two lines as well.
-        screen.app().sources.frozen = false;
+        screen.app().keys.taken = vec![hotkey::Key::Hint];
         screen.settle();
         let without = place(&screen, &t.bar_empty);
-        screen.app().sources.frozen = true;
+        screen.app().keys.taken.clear();
         assert!(inner.contains_rect(without) && without.height() <= 36.0, "{code}: {without:?}");
         // The names of the buttons are for the ear and for a pointer that rests on them.
         for name in [&t.not_on_top, &t.hint_now, &t.bar_collapse, &t.stop_call] {

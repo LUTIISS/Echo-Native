@@ -18,7 +18,7 @@ mod track;
 mod system;
 
 pub use microphone::{Denied, microphones};
-pub use recorder::{Config, Finished, Heard, Listener, Microphone, Recorder, Side, TrackStatus};
+pub use recorder::{Config, Finished, GONE, Heard, Listener, Microphone, Recorder, Side, TrackStatus};
 pub use system::apps;
 
 /// An app whose sound can be recorded.

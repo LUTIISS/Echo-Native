@@ -6,7 +6,9 @@ mod common;
 
 use std::time::Duration;
 
-use common::{ANSWER, CHOOSER, Screen, call_text, connected, id, knowing, projects, sum_up, talking, tell_the_model};
+use common::{
+    ANSWER, CHOOSER, Screen, Sound, call_text, connected, id, input, knowing, projects, sum_up, talking, tell_the_model,
+};
 use echo::ai::State;
 use echo::app::{Access, Action, MIN_SIZE, Mode, View};
 use echo::record::Live;
@@ -296,6 +298,104 @@ fn the_control_bar_in_every_language() {
         screen.app().talk.as_mut().unwrap().problem = Some(Problem::SignedOut);
         screen.settle();
         screen.save_any(&format!("bar-open-problem-{code}"));
+    }
+}
+
+/// The microphone of the whole system, the two choices of a running call, the question about a microphone that was
+/// left off, and the keys in the settings, in both themes. The pictures of the bar are as big as the bar.
+#[test]
+fn the_controls_of_a_call() {
+    const MUTE: &str = "Выключить микрофон для всех программ";
+    const MICROPHONE: &str = "Микрофон: MacBook Pro Microphone";
+    const SOURCE: &str = "Звук созвона: Весь звук компьютера";
+    let answer = "Первая картинка грузится сразу, остальные по мере листания.";
+    let asked = talk::Kind::Heard("А это не замедлит загрузку страницы?".into());
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let shot = |screen: &mut Screen, name: &str| {
+            screen.harness.remove_cursor();
+            screen.settle();
+            screen.save_any(&format!("{name}-{theme}"));
+        };
+        let mut screen = Screen::new(dark);
+        screen.sound.change(|state| state.inputs.push(input("headset", "Гарнитура")));
+        connected(&mut screen);
+        let text = call_text(&mut screen);
+        screen.app().mode = Mode::Live;
+        screen.app().live = Some(talking(754));
+        with_hints(&mut screen, text, vec![Hint::for_test(asked.clone(), 748.0, answer, talk::State::Done)]);
+        screen.wait("the system has named its microphones", |app| app.microphone.known.is_some());
+
+        // The screen of a call: the two choices and the microphone in its header, and their menus.
+        screen.save(&format!("call-controls-{theme}"));
+        screen.click(MICROPHONE);
+        screen.save(&format!("call-menu-microphone-{theme}"));
+        screen.press(egui::Key::Escape);
+        screen.click(SOURCE);
+        screen.save(&format!("call-menu-sound-{theme}"));
+        screen.press(egui::Key::Escape);
+        // The bar: the microphone on, its two rows, and each of the two lists.
+        screen.click("Пульт поверх остальных окон");
+        screen.click("Развернуть пульт");
+        shot(&mut screen, "bar-rows");
+        screen.click(MICROPHONE);
+        shot(&mut screen, "bar-list-microphone");
+        screen.click(SOURCE);
+        shot(&mut screen, "bar-list-sound");
+        screen.press(egui::Key::Escape);
+
+        // Off: the crossed sign on the tone of a warning, closed and open.
+        screen.click(MUTE);
+        screen.click("Свернуть пульт");
+        shot(&mut screen, "bar-closed-muted");
+        // Everything that a call can have to say at once: the system has changed the microphone, its silence is
+        // a volume that was turned down, and a change of the source has failed.
+        screen.sound.change(|state| state.inputs[0].mute = echo::microphone::MuteControl::Volume);
+        screen.app().microphone.was_brought_back = true;
+        let failed = echo::app::Follow::Source(None);
+        screen.app().call_problem = Some((failed, "the app has quit".into()));
+        screen.click("Развернуть пульт");
+        screen.wait("the system has said what the microphone can do", |app| app.microphone.is_off_by_volume());
+        shot(&mut screen, "bar-open-said");
+        screen.click("Вернуть обычное окно");
+        screen.save(&format!("call-said-{theme}"));
+        screen.app().call_problem = None;
+
+        // A microphone that the system cannot switch off: the button is there, and faint.
+        let mut screen = Screen::new(dark);
+        screen.sound.change(|state| state.inputs[0].mute = echo::microphone::MuteControl::Missing);
+        screen.app().mode = Mode::Live;
+        screen.app().live = Some(talking(754));
+        screen.app().talk = Some(Talk::for_test(Text { is_ready: true, ..Text::default() }, Vec::new(), None));
+        screen.wait("the system has said what the microphone can do", |app| app.microphone.known.is_some());
+        screen.click("Пульт поверх остальных окон");
+        shot(&mut screen, "bar-closed-no-switch");
+
+        // After a start: a microphone that Echo switched off is still off.
+        let home = tempfile::tempdir().unwrap();
+        let settings = echo_core::settings::Settings {
+            ui_language: Some("ru".into()),
+            dark: Some(dark),
+            setup_done: true,
+            ..Default::default()
+        };
+        settings.save(&home.path().join("settings.json")).unwrap();
+        let sound = std::sync::Arc::new(Sound::default());
+        sound.change(|state| {
+            state.inputs =
+                vec![echo::microphone::Input { is_default: true, ..input("built-in", "MacBook Pro Microphone") }];
+            (state.off, state.noted) = (vec!["built-in".into()], vec!["built-in".into()]);
+        });
+        let mut screen = Screen::start_with(home.path(), sound);
+        screen.wait_for("the question", |screen| screen.has("Микрофон остался выключенным"));
+        screen.save(&format!("microphone-left-off-{theme}"));
+        screen.click("Оставить выключенным");
+
+        // The settings: the keys, and the same with two of them in the hands of another program.
+        screen.act(Action::OpenSettings(Some(Section::Keys)));
+        screen.save(&format!("settings-keys-{theme}"));
+        screen.app().keys.taken = vec![echo::hotkey::Key::Record, echo::hotkey::Key::Bar];
+        screen.settle();
+        screen.save(&format!("settings-keys-taken-{theme}"));
     }
 }
 

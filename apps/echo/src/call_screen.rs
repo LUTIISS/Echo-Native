@@ -10,13 +10,14 @@ use egui::{
 };
 
 use crate::ai::{self, Purpose};
-use crate::app::{Action, EchoApp, Hinting, strip};
+use crate::app::{Action, EchoApp, Follow, Hinting, strip};
 use crate::bar::{self, Hiding};
 use crate::find::Found;
 use crate::hotkey;
 use crate::i18n::{Strings, fill};
 use crate::markdown;
-use crate::record::{Live, Warning, clock, warning, wave};
+use crate::microphone::{MuteControl, Wish};
+use crate::record::{self, Live, Warning, clock, warning, wave};
 use crate::rows;
 use crate::settings_window::Section;
 use crate::talk::{Hint, Kind, Known, State, Talk};
@@ -34,6 +35,15 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui) {
     header(app, ui, head, &live);
     let palette = colors(ui);
     ui.painter().hline(area.x_range(), head.bottom(), Stroke::new(1.0, palette.border));
+    // What the call has to say about its microphone and its sound, in a strip of its own under the header.
+    let said = remarks(app);
+    let body = if said.is_empty() {
+        body
+    } else {
+        let bottom = show_remarks(ui, body.shrink2(vec2(20.0, 0.0)).with_min_y(body.top() + 10.0), &said, 13.0);
+        ui.painter().hline(area.x_range(), bottom + 0.5, Stroke::new(1.0, palette.border));
+        body.with_min_y(bottom + 1.0)
+    };
 
     let panel = (area.width() * 0.4).clamp(*PANEL.start(), *PANEL.end());
     let (left, right) = body.split_left_right_at_x(body.right() - panel);
@@ -66,7 +76,14 @@ pub fn bar(app: &mut EchoApp, ui: &mut Ui) {
     let was_typing = ui.data(|data| data.get_temp::<bool>(typing)).unwrap_or(false);
     let is_busy = egui::Popup::is_any_open(ui.ctx()) || was_typing;
     if is_open && !is_busy && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-        app.act(Action::ExpandBar(false));
+        // A list that is open is what Escape closes first.
+        match open_list(ui) {
+            Some(_) => set_open_list(ui, None),
+            None => app.act(Action::ExpandBar(false)),
+        }
+    }
+    if !is_open {
+        set_open_list(ui, None);
     }
     let head = window.with_max_y(window.top() + bar::HEAD);
     bar_head(app, ui, head, &live, lost.as_ref());
@@ -100,7 +117,9 @@ fn bar_head(app: &mut EchoApp, ui: &Ui, head: Rect, live: &Live, lost: Option<&W
         Rect::from_min_max(pos2(right - Tile::SIZE, y - Tile::SIZE / 2.0), pos2(right, y + Tile::SIZE / 2.0))
     };
     let (stop, toggle, hint) = (tile(0.0), tile(1.0), tile(2.0));
-    let first = if can_answer { hint } else { toggle };
+    // The microphone stands before the hint, and in its place where nobody can be asked.
+    let microphone = if can_answer { tile(3.0) } else { hint };
+    let first = microphone;
 
     // The handle comes before the buttons, so the Tab key reaches it first.
     let handle = Rect::from_min_max(head.min, pos2(first.left() - GAP / 2.0, head.bottom()));
@@ -149,11 +168,13 @@ fn bar_head(app: &mut EchoApp, ui: &Ui, head: Rect, live: &Live, lost: Option<&W
     // that is asked for first, and the sign has more to say.
     widgets::hover_text(response, &t.bar_handle);
 
+    microphone_tile(app, ui, microphone);
     if can_answer {
         // The key that asks from any other program, for whoever does not know it yet.
-        let key = if app.shows_hotkey() { format!("{} ({})", t.hint_now, hotkey::NAME) } else { t.hint_now.clone() };
+        let key = with_key(app, &t.hint_now, hotkey::Key::Hint);
         let (kind, glyph) = (ButtonKind::Primary, Some(icons::SPARKLE));
-        let ask = Tile { id: "hint", kind, glyph, label: &t.hint_now, hint: &key, has_news: false };
+        let (enabled, alarm) = (true, false);
+        let ask = Tile { id: "hint", kind, glyph, label: &t.hint_now, hint: &key, has_news: false, enabled, alarm };
         if ask.show(ui, hint).clicked() {
             app.act(Action::Help(Kind::Now));
         }
@@ -163,22 +184,28 @@ fn bar_head(app: &mut EchoApp, ui: &Ui, head: Rect, live: &Live, lost: Option<&W
         (false, true) => (icons::CARET_DOWN, &t.bar_expand_news),
         (false, false) => (icons::CARET_DOWN, &t.bar_expand),
     };
-    let open = Tile { id: "open", kind: ButtonKind::Raised, glyph: Some(arrow), label, hint: label, has_news };
+    let (kind, glyph, enabled, alarm) = (ButtonKind::Raised, Some(arrow), true, false);
+    let open = Tile { id: "open", kind, glyph, label, hint: label, has_news, enabled, alarm };
     if open.show(ui, toggle).clicked() {
         app.act(Action::ExpandBar(!is_open));
     }
     // In full: an answer that is being written has a small "Stop" of its own, and this one ends the recording.
     let (kind, label) = (ButtonKind::Destructive, &t.stop_call);
-    let end = Tile { id: "stop", kind, glyph: None, label, hint: label, has_news: false };
+    let (enabled, alarm) = (true, false);
+    let end = Tile { id: "stop", kind, glyph: None, label, hint: label, has_news: false, enabled, alarm };
     if end.show(ui, stop).clicked() {
         app.act(Action::StopRecording);
     }
 }
 
+/// What a button is called towards a pointer that rests on it: its name, and the key that does the same from any
+/// program, while that key works.
+fn with_key(app: &EchoApp, name: &str, key: hotkey::Key) -> String {
+    app.key_name(key).map_or_else(|| name.to_owned(), |key| format!("{name} ({key})"))
+}
+
 /// What an open bar shows keeps this far from its sides, as the head does on the left.
 const BAR_SIDE: f32 = 14.0;
-/// The hints of the bar are scrolled beyond this height, or beyond what the highest bar leaves them.
-const BAR_HINTS: f32 = 300.0;
 /// The field for a question in the bar: one line.
 const BAR_FIELD: f32 = 32.0;
 /// Above and under that field.
@@ -201,19 +228,29 @@ fn bar_body(app: &mut EchoApp, ui: &mut Ui, head: Rect, lost: Option<&Warning>) 
         y = banner(app, ui, area, warning, BAR_SIDE) + 12.0;
     }
     let hide = bar_hide_height(app, ui, head.width());
-    match app.hinting() {
+    let said = remarks(app);
+    let rows = bar_rows_height(ui, head.width(), &said);
+    match (open_list(ui), app.hinting()) {
+        // The bar is too small for a menu that hangs over it. So a list stands where the hints stand, for as
+        // long as it is open.
+        (Some(which), _) => {
+            divide(ui, &mut y);
+            // Like the hints, a list has what the highest bar leaves it, and is scrolled beyond that.
+            let room = bar::MAX_HEIGHT - (y - head.top()) - 1.0 - rows - 1.0 - hide;
+            y = bar_list(app, ui, head.with_min_y(y), which, room);
+        }
         // A call that nobody helps with has no hints to show, and nothing to ask.
-        Hinting::Nobody => {}
-        Hinting::Broken(problem) => {
+        (None, Hinting::Nobody) => {}
+        (None, Hinting::Broken(problem)) => {
             divide(ui, &mut y);
             y = bar_problem(app, ui, head.with_min_y(y), &problem);
         }
-        Hinting::Ready => {
+        (None, Hinting::Ready) => {
             divide(ui, &mut y);
             // Whatever else the bar shows keeps its place, and the hints take what the highest bar has left.
             let (field, line) = (BAR_FIELD + 2.0 * BAR_FIELD_AIR, 1.0);
-            let room = bar::MAX_HEIGHT - (y - head.top()) - line - field - line - hide;
-            y = bar_hints(app, ui, head.with_min_y(y), room.clamp(2.0 * BAR_FIELD, BAR_HINTS));
+            let room = bar::MAX_HEIGHT - (y - head.top()) - line - field - line - rows - line - hide;
+            y = bar_hints(app, ui, head.with_min_y(y), room.max(2.0 * BAR_FIELD));
             // A line here as well: hints that are scrolled end at it, and do not run into the field.
             divide(ui, &mut y);
             let size = vec2(head.width() - 2.0 * BAR_SIDE, BAR_FIELD);
@@ -223,8 +260,318 @@ fn bar_body(app: &mut EchoApp, ui: &mut Ui, head: Rect, lost: Option<&Warning>) 
         }
     }
     divide(ui, &mut y);
+    bar_rows(app, ui, head.with_min_y(y), &said);
+    y += rows;
+    divide(ui, &mut y);
     bar_hide(app, ui, head.with_min_y(y));
     y + hide
+}
+
+/// A row of the bar with a word and what is chosen for it.
+const BAR_CHOICE: f32 = 36.0;
+/// Above the first of those rows and under the last.
+const BAR_CHOICE_AIR: f32 = 6.0;
+
+/// One of the two things that a running call lets the user choose anew.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chooses {
+    /// The microphone that every program gets.
+    Microphone,
+    /// What the other side of the call is recorded from.
+    Source,
+}
+
+/// An entry of such a list.
+struct Choice {
+    label: String,
+    /// A quiet word at its right end: an app that plays something right now.
+    note: Option<String>,
+    is_current: bool,
+    action: Action,
+}
+
+impl Chooses {
+    const BOTH: [Self; 2] = [Self::Microphone, Self::Source];
+
+    fn word(self, t: &Strings) -> &str {
+        match self {
+            Self::Microphone => &t.microphone,
+            Self::Source => &t.call_sound,
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Microphone => "choose microphone",
+            Self::Source => "choose call sound",
+        }
+    }
+
+    fn sign(self) -> &'static str {
+        match self {
+            Self::Microphone => icons::MICROPHONE,
+            Self::Source => icons::SPEAKER_HIGH,
+        }
+    }
+
+    /// What is chosen now, and whether another choice is on its way.
+    fn value(self, app: &EchoApp) -> (String, bool) {
+        let t = app.t();
+        match self {
+            Self::Microphone => {
+                let chosen = app.microphone.default_input().map(|input| input.name.clone());
+                // Until the system has said which one it is.
+                let name = chosen.unwrap_or_else(|| t.microphone_default.clone());
+                (name, app.microphone.is_choosing() || app.is_following(false))
+            }
+            Self::Source => {
+                let chosen = record::call_sources(app).into_iter().find(|(id, ..)| *id == app.settings.call_app);
+                (chosen.map_or_else(|| t.whole_system.clone(), |(_, name, _)| name), app.is_following(true))
+            }
+        }
+    }
+
+    fn choices(self, app: &EchoApp) -> Vec<Choice> {
+        match self {
+            Self::Microphone => {
+                let inputs = app.microphone.known.iter().flat_map(|known| &known.inputs);
+                let choice = |input: &crate::microphone::Input| Choice {
+                    label: input.name.clone(),
+                    note: None,
+                    is_current: input.is_default,
+                    action: Action::UseMicrophone(input.id.clone()),
+                };
+                inputs.map(choice).collect()
+            }
+            Self::Source => {
+                let choice = |(id, label, note): (Option<String>, String, Option<String>)| Choice {
+                    label,
+                    note,
+                    is_current: id == app.settings.call_app,
+                    action: Action::UseCallSource(id),
+                };
+                record::call_sources(app).into_iter().map(choice).collect()
+            }
+        }
+    }
+
+    /// What has to be said under the list: where the choice reaches beyond Echo, or why there is nothing to choose.
+    fn note(self, app: &EchoApp) -> Option<&str> {
+        let t = app.t();
+        match self {
+            Self::Microphone if app.microphone.known.as_ref().is_some_and(|known| known.inputs.is_empty()) => {
+                Some(&t.no_microphone)
+            }
+            Self::Microphone => Some(&t.microphone_for_all),
+            Self::Source => None,
+        }
+    }
+}
+
+/// The entries of a list, one under the other. Returns the entry that was clicked.
+fn show_choices(ui: &mut Ui, choices: Vec<Choice>) -> Option<Choice> {
+    let mut clicked = None;
+    for choice in choices {
+        let mark = choice.is_current.then_some(icons::CHECK);
+        let note = choice.note.as_deref().filter(|_| !choice.is_current);
+        let item = MenuItem { selected: choice.is_current, trailing: mark, note, ..MenuItem::new(&choice.label) };
+        if item.show(ui) {
+            clicked = Some(choice);
+        }
+    }
+    clicked
+}
+
+/// Does what an entry of a list stands for. The one that is chosen already asks for nothing: a click on it only
+/// closes the list.
+fn choose(app: &mut EchoApp, choice: Choice) {
+    if !choice.is_current {
+        app.act(choice.action);
+    }
+}
+
+/// Which list of the bar is open. The bar keeps it for as long as it is open itself.
+fn open_list(ui: &Ui) -> Option<Chooses> {
+    ui.data(|data| data.get_temp::<Option<Chooses>>(egui::Id::unique("list of the bar"))).flatten()
+}
+
+fn set_open_list(ui: &Ui, list: Option<Chooses>) {
+    ui.data_mut(|data| data.insert_temp(egui::Id::unique("list of the bar"), list));
+}
+
+/// One of the two lists, between the head of the bar and the rows, in no more than `room` points. Returns where
+/// it ends.
+fn bar_list(app: &mut EchoApp, ui: &mut Ui, area: Rect, which: Chooses, room: f32) -> f32 {
+    /// As many entries as can be seen at once, where the bar has the room. More than that are scrolled.
+    const SEEN: f32 = 6.0;
+    const ENTRY: f32 = 28.0;
+    /// The word above the entries, and the air under them.
+    const TITLE: f32 = 28.0;
+    const AIR: f32 = 6.0;
+    let t = app.t();
+    let palette = colors(ui);
+    if which == Chooses::Source {
+        // Apps come and go while the call runs.
+        app.sources.refresh(ui);
+    }
+    let title = line(ui, which.word(t), font(11.0, Weight::Semibold), palette.secondary, area.width());
+    paint(ui.painter(), title, Align2::LEFT_CENTER, pos2(area.left() + BAR_SIDE, area.top() + 16.0));
+    // What has to be said under the entries keeps its room, and the entries are scrolled in what is left: two of
+    // them at the least.
+    let width = area.width() - 2.0 * BAR_SIDE;
+    let note = which
+        .note(app)
+        .map(|note| (paragraph(ui, note, font(12.0, Weight::Regular), palette.secondary, width, 17.0), note));
+    let said = note.as_ref().map_or(0.0, |(words, _)| words.size().y + 10.0);
+    let seen = ((room - TITLE - AIR - said) / ENTRY).floor().clamp(2.0, SEEN);
+    let choices = which.choices(app);
+    let height = ENTRY * (choices.len() as f32).min(seen);
+    let list = Rect::from_min_size(pos2(area.left() + 4.0, area.top() + TITLE), vec2(area.width() - 8.0, height));
+    let mut chosen = None;
+    widgets::inside(ui, list, ("choices", which.id()), |ui| {
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| chosen = show_choices(ui, choices));
+    });
+    let mut y = list.bottom() + AIR;
+    if let Some((words, note)) = note {
+        let place = paint(ui.painter(), words, Align2::LEFT_TOP, pos2(area.left() + BAR_SIDE, y));
+        widgets::read_aloud(ui, place, "about the choice", note);
+        y = place.bottom() + 10.0;
+    }
+    if let Some(choice) = chosen {
+        choose(app, choice);
+        set_open_list(ui, None);
+    }
+    y
+}
+
+/// How high the two rows are, with what the call has to say under them.
+fn bar_rows_height(ui: &Ui, width: f32, said: &[Remark]) -> f32 {
+    let words = remarks_height(ui, width - 2.0 * BAR_SIDE, said, 12.5);
+    2.0 * BAR_CHOICE_AIR + 2.0 * BAR_CHOICE + if said.is_empty() { 0.0 } else { words + 4.0 }
+}
+
+/// The microphone that every program gets and what the call is recorded from, each with a button that opens its
+/// list. Under them, in words, whatever went wrong with either and what the user should know about the microphone.
+fn bar_rows(app: &mut EchoApp, ui: &mut Ui, area: Rect, said: &[Remark]) {
+    let t = app.t();
+    let palette = colors(ui);
+    let open = open_list(ui);
+    let mut y = area.top() + BAR_CHOICE_AIR;
+    for which in Chooses::BOTH {
+        let row = Rect::from_min_size(pos2(area.left() + BAR_SIDE, y), vec2(area.width() - 2.0 * BAR_SIDE, BAR_CHOICE));
+        let word = line(ui, which.word(t), font(13.0, Weight::Regular), palette.secondary, 120.0);
+        let word = paint(ui.painter(), word, Align2::LEFT_CENTER, row.left_center());
+        let is_open = open == Some(which);
+        let arrow = if is_open { icons::CARET_UP } else { icons::CARET_DOWN };
+        let (value, is_working) = which.value(app);
+        // The word of the row is only painted, so the button is called by both.
+        let name = fill(&t.named_value, &[("name", which.word(t)), ("value", &value)]);
+        let button =
+            Button::new(&value, ButtonKind::Raised).small().opens(arrow, is_working).known_as(which.id(), &name);
+        let width = button.width(ui).min(row.right() - word.right() - 12.0);
+        let place = Rect::from_min_max(
+            pos2(row.right() - width, row.center().y - 14.0),
+            pos2(row.right(), row.center().y + 14.0),
+        );
+        if button.show_in(ui, place).clicked() {
+            set_open_list(ui, (!is_open).then_some(which));
+        }
+        y = row.bottom();
+    }
+    if !said.is_empty() {
+        let place = Rect::from_min_max(
+            pos2(area.left() + BAR_SIDE, y + BAR_CHOICE_AIR),
+            pos2(area.right() - BAR_SIDE, f32::INFINITY),
+        );
+        show_remarks(ui, place, said, 12.5);
+    }
+}
+
+/// Something that a call has to say in words about its microphone or about what it is recorded from.
+struct Remark {
+    text: String,
+    /// Something could not be done. Otherwise it is only good to know.
+    is_problem: bool,
+}
+
+/// What the call has to say right now, what went wrong first.
+fn remarks(app: &EchoApp) -> Vec<Remark> {
+    let t = app.t();
+    let mut said = Vec::new();
+    if let Some((wish, error)) = &app.microphone.problem {
+        let words = match wish {
+            Wish::Off => &t.mute_failed,
+            Wish::On => &t.unmute_failed,
+            Wish::Choose => &t.choose_microphone_failed,
+        };
+        said.push(Remark { text: fill(words, &[("error", error)]), is_problem: true });
+    }
+    if let Some((follow, error)) = &app.call_problem {
+        let words = match follow {
+            Follow::Microphone => &t.microphone_change_failed,
+            Follow::Source(_) => &t.source_change_failed,
+        };
+        said.push(Remark { text: fill(words, &[("error", error)]), is_problem: true });
+    }
+    if app.microphone.was_brought_back {
+        said.push(Remark { text: t.muted_again.clone(), is_problem: false });
+    }
+    if app.microphone.is_off_by_volume() {
+        said.push(Remark { text: t.muted_by_volume.clone(), is_problem: false });
+    }
+    said
+}
+
+/// How far one remark keeps from the next.
+const REMARK_AIR: f32 = 8.0;
+
+fn remark_words(ui: &Ui, width: f32, remark: &Remark, size: f32) -> std::sync::Arc<egui::Galley> {
+    let palette = colors(ui);
+    let color = if remark.is_problem { palette.destructive_text } else { palette.secondary };
+    paragraph(ui, &remark.text, font(size, Weight::Regular), color, width, (size * 1.45).round())
+}
+
+fn remarks_height(ui: &Ui, width: f32, said: &[Remark], size: f32) -> f32 {
+    said.iter().map(|remark| remark_words(ui, width, remark, size).size().y + REMARK_AIR).sum()
+}
+
+/// Writes them one under the other from the top of `area`, as wide as it is. Returns where the last one ends,
+/// with the air under it.
+fn show_remarks(ui: &Ui, area: Rect, said: &[Remark], size: f32) -> f32 {
+    let mut y = area.top();
+    for (index, remark) in said.iter().enumerate() {
+        let words = remark_words(ui, area.width(), remark, size);
+        let place = paint(ui.painter(), words, Align2::LEFT_TOP, pos2(area.left(), y));
+        // Painted, so it is said as well: a failure that nobody hears of is a microphone that stays on.
+        widgets::read_aloud(ui, place, ("remark", index), &remark.text);
+        y = place.bottom() + REMARK_AIR;
+    }
+    y
+}
+
+/// The button for the microphone of the whole system: the microphone, or the crossed microphone on the tone of a
+/// warning when nobody hears it. Where the system cannot switch it, the button is there and says why.
+fn microphone_tile(app: &mut EchoApp, ui: &Ui, place: Rect) {
+    let t = app.t();
+    let is_off = app.microphone.is_off();
+    let name = if is_off { &t.unmute_microphone } else { &t.mute_all };
+    let obstacle = match app.microphone.known.as_ref().map(|known| known.default_input()) {
+        Some(None) => Some(&t.no_microphone),
+        Some(Some(input)) if input.mute == MuteControl::Missing => Some(&t.mute_missing),
+        // Not known yet, or it can be switched.
+        _ => None,
+    };
+    let (label, hint) = match obstacle {
+        Some(why) => (format!("{name}. {why}"), format!("{name}. {why}")),
+        None => (name.clone(), with_key(app, name, hotkey::Key::Microphone)),
+    };
+    let glyph = Some(if is_off { icons::MICROPHONE_SLASH } else { icons::MICROPHONE });
+    let (kind, enabled) = (ButtonKind::Raised, obstacle.is_none());
+    let tile =
+        Tile { id: "microphone", kind, glyph, label: &label, hint: &hint, has_news: false, enabled, alarm: is_off };
+    if tile.show(ui, place).clicked() {
+        app.act(Action::ToggleMicrophone);
+    }
 }
 
 /// Nobody can answer: why, and the way to the settings where that is repaired. Returns where it ends.
@@ -254,8 +601,10 @@ fn bar_hints(app: &mut EchoApp, ui: &mut Ui, area: Rect, room: f32) -> f32 {
     let visible: Vec<(usize, &Hint)> =
         talk.hints.iter().enumerate().rev().filter(|(_, hint)| hint.is_visible()).collect();
     if visible.is_empty() {
-        let text =
-            if app.shows_hotkey() { fill(&t.bar_empty_key, &[("key", hotkey::NAME)]) } else { t.bar_empty.clone() };
+        let text = match app.key_name(hotkey::Key::Hint) {
+            Some(key) => fill(&t.bar_empty_key, &[("key", &key)]),
+            None => t.bar_empty.clone(),
+        };
         let width = area.width() - 2.0 * BAR_SIDE;
         let words = paragraph(ui, &text, font(12.5, Weight::Regular), palette.secondary, width, 18.0);
         let place = paint(ui.painter(), words, Align2::LEFT_TOP, area.min + vec2(BAR_SIDE, 12.0));
@@ -362,8 +711,59 @@ fn header(app: &mut EchoApp, ui: &Ui, area: Rect, live: &Live) {
     if icon_button(ui, small, icons::PICTURE_IN_PICTURE, 18.0, &t.on_top).clicked() {
         app.act(Action::SetBar(true));
     }
+    let silence = Rect::from_center_size(pos2(small.left() - 8.0 - Tile::SIZE / 2.0, y), Vec2::splat(Tile::SIZE));
+    microphone_tile(app, ui, silence);
+    // What the call is recorded from and the microphone that every program gets, each with its list. They take
+    // what the two sides of the call leave them. Where that is not enough for both names, the microphone is its
+    // sign alone: its button stands right next to it. In a window narrower still, so is the sound of the call,
+    // and a name that is too long ends in an ellipsis. The pointer and the screen reader are told all of it.
+    let mut right = silence.left() - 12.0;
+    // What is chosen for each, what the button is called in full, and whether another choice is on its way.
+    let both = Chooses::BOTH.map(|which| {
+        let (value, is_working) = which.value(app);
+        let name = fill(&t.named_value, &[("name", which.word(t)), ("value", &value)]);
+        (which, value, name, is_working)
+    });
+    let natural = |which: Chooses, label: &str| header_choice(which, label).width(ui).min(250.0);
+    let sign = natural(Chooses::Microphone, "");
+    let [microphone, sound] = [natural(both[0].0, &both[0].1), natural(both[1].0, &both[1].1)];
+    // Each wave needs 80 points for the name above it.
+    let room = right - left - 2.0 * (80.0 + 24.0) - 8.0;
+    let widths = if microphone + sound <= room {
+        [(true, microphone), (true, sound)]
+    } else if room - sign >= 110.0 {
+        [(false, sign), (true, sound.min(room - sign))]
+    } else {
+        [(false, sign), (false, sign)]
+    };
+    let mut chosen = None;
+    for ((which, value, name, is_working), (is_named, width)) in both.into_iter().zip(widths) {
+        let label = if is_named { value.as_str() } else { "" };
+        let button = header_choice(which, label).opens(icons::CARET_DOWN, is_working).known_as(which.id(), &name);
+        let place = Rect::from_min_max(pos2(right - width, y - 14.0), pos2(right, y + 14.0));
+        let response = widgets::hover_text(button.show_in(ui, place), &name);
+        if which == Chooses::Source && egui::Popup::is_id_open(ui.ctx(), widgets::popover_id(&response)) {
+            // Apps come and go while the call runs.
+            app.sources.refresh(ui);
+        }
+        widgets::dropdown(&response, 280.0, |ui| {
+            if let Some(choice) = show_choices(ui, which.choices(app)) {
+                chosen = Some(choice);
+                // A click closes a menu by itself. The Enter key does not.
+                ui.close();
+            }
+            if let Some(note) = which.note(app) {
+                widgets::menu_divider(ui);
+                widgets::menu_note(ui, note);
+            }
+        });
+        right = place.left() - 8.0;
+    }
+    if let Some(choice) = chosen {
+        choose(app, choice);
+    }
     // Both sides of the call, so that a glance shows that both are heard.
-    let width = ((small.left() - 24.0 - left - 24.0) / 2.0).clamp(0.0, 170.0);
+    let width = ((right - 16.0 - left - 24.0) / 2.0).clamp(0.0, 170.0);
     let tracks = [(&t.speaker_others, live.call), (&t.speaker_me, live.microphone)];
     for (index, (name, status)) in tracks.into_iter().enumerate() {
         let place = Rect::from_min_size(pos2(left + (width + 24.0) * index as f32, y - 18.0), vec2(width, 36.0));
@@ -375,6 +775,11 @@ fn header(app: &mut EchoApp, ui: &Ui, area: Rect, live: &Live) {
         let color = if status.is_some() { palette.foreground } else { palette.border };
         wave(ui, place.with_min_y(place.top() + 14.0), &live.history[index], color);
     }
+}
+
+/// The button of a choice in the header of a call: its sign, what is chosen, and an arrow.
+fn header_choice(which: Chooses, label: &str) -> Button<'_> {
+    Button::new(label, ButtonKind::Raised).small().icon(which.sign()).opens(icons::CARET_DOWN, false)
 }
 
 /// Something needs attention. `side` is how far it keeps from the edges of `area`. Returns where the rest can
@@ -775,9 +1180,9 @@ fn ask(app: &mut EchoApp, ui: &mut Ui) {
     if Button::new(&t.hint_now, ButtonKind::Primary).icon(icons::SPARKLE).show_in(ui, help).clicked() {
         app.act(Action::Help(Kind::Now));
     }
-    if app.shows_hotkey() {
+    if let Some(name) = app.key_name(hotkey::Key::Hint) {
         let color = colors(ui).background.gamma_multiply(0.6);
-        let key = line(ui, hotkey::NAME, font(11.0, Weight::Regular), color, 100.0);
+        let key = line(ui, &name, font(11.0, Weight::Regular), color, 100.0);
         paint(ui.painter(), key, Align2::RIGHT_CENTER, pos2(help.right() - 12.0, help.center().y));
     }
     question_field(app, ui, area.with_min_y(area.bottom() - 38.0));

@@ -31,6 +31,8 @@ pub struct Settings {
     pub bar: BarSettings,
     /// The system is asked to keep the window of Echo out of a shared screen, where it does that.
     pub hide_window: bool,
+    /// The keys that work while another program is in front: a hint, the recording, the microphone, the bar.
+    pub global_keys: bool,
     pub ai: AiSettings,
 }
 
@@ -109,6 +111,7 @@ impl Default for Settings {
             navigation: Navigation::default(),
             bar: BarSettings::default(),
             hide_window: false,
+            global_keys: true,
             ai: AiSettings::default(),
         }
     }

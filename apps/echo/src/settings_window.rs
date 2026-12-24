@@ -6,13 +6,16 @@ use egui::{Align2, Color32, Frame, Id, Modal, Rect, Stroke, StrokeKind, Ui, Vec2
 use crate::ai_settings;
 use crate::app::{Action, EchoApp, strip};
 use crate::bar::Hiding;
-use crate::i18n::{Language, SPOKEN};
+use crate::hotkey::Key;
+use crate::i18n::{Language, SPOKEN, fill};
 use crate::theme::{Weight, colors, font, icons, mono, radius};
 use crate::widgets::{self, Button, ButtonKind, clickable, icon_button, line, paint, paragraph};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     General,
+    /// The keys that work while another program is in front.
+    Keys,
     Ai,
     Storage,
     System,
@@ -60,6 +63,7 @@ fn window_content(app: &mut EchoApp, ui: &mut Ui, window: Rect, section: Section
     ui.painter().vline(menu.right(), menu.y_range(), Stroke::new(1.0, palette.border));
     let sections = [
         (Section::General, &t.general_section),
+        (Section::Keys, &t.keys_section),
         (Section::Ai, &t.ai_section),
         (Section::Storage, &t.storage_section),
         (Section::System, &t.system_section),
@@ -87,6 +91,7 @@ fn window_content(app: &mut EchoApp, ui: &mut Ui, window: Rect, section: Section
         heading_row(ui, heading);
         match section {
             Section::General => general(app, ui),
+            Section::Keys => keys(app, ui),
             Section::Ai => ai_settings::show(app, ui),
             Section::Storage => storage(app, ui),
             Section::System => system(app, ui),
@@ -163,6 +168,50 @@ fn general(app: &mut EchoApp, ui: &mut Ui) {
         }
     });
     shared_screen(app, ui);
+}
+
+/// The keys that work while another program is in front: one switch for all of them, what each of them does, and
+/// in words which of them another program holds.
+fn keys(app: &mut EchoApp, ui: &mut Ui) {
+    const ROW: f32 = 44.0;
+    let t = app.t();
+    let palette = colors(ui);
+    card(ui, &[&t.keys_anywhere], |ui, _, place| {
+        let end = pos2(place.right(), place.center().y);
+        if let Some(on) = widgets::switch(ui, end, "global keys", &t.keys_anywhere, app.settings.global_keys) {
+            app.settings.global_keys = on;
+            app.act(Action::SaveSettings);
+        }
+    });
+    let does = [&t.key_hint, &t.key_record, &t.key_microphone, &t.key_bar];
+    let list = strip(ui, ROW * does.len() as f32 + 8.0);
+    ui.painter().rect_filled(list, radius::LG, palette.card);
+    for (index, (key, does)) in Key::ALL.into_iter().zip(does).enumerate() {
+        let place =
+            Rect::from_min_size(list.min + vec2(16.0, 4.0 + ROW * index as f32), vec2(list.width() - 32.0, ROW));
+        if index > 0 {
+            ui.painter().hline(place.x_range(), place.top(), Stroke::new(1.0, palette.card_divider));
+        }
+        // A key that does nothing right now is there, and quiet.
+        let color = if app.keys.works(key) { palette.foreground } else { palette.secondary };
+        let name = line(ui, &key.name(), mono(13.0, Weight::Medium), color, 150.0);
+        let name = paint(ui.painter(), name, Align2::RIGHT_CENTER, pos2(place.right(), place.center().y));
+        let room = name.left() - 16.0 - place.left();
+        let words = line(ui, does, font(15.0, Weight::Regular), color, room);
+        paint(ui.painter(), words, Align2::LEFT_CENTER, pos2(place.left(), place.center().y));
+        // Both are painted. Whoever listens hears them as one: what the key does, and what to press.
+        let said = fill(&t.named_value, &[("name", does), ("value", &key.name())]);
+        widgets::read_aloud(ui, place, ("key", index), &said);
+    }
+    ui.add_space(10.0);
+    for (index, key) in app.keys.taken.iter().enumerate() {
+        let note = fill(&t.key_taken, &[("key", &key.name())]);
+        let words =
+            paragraph(ui, &note, font(12.0, Weight::Regular), palette.secondary, ui.available_width() - 8.0, 17.0);
+        let row = strip(ui, words.size().y + 4.0);
+        let place = paint(ui.painter(), words, Align2::LEFT_TOP, pos2(row.left() + 4.0, row.top()));
+        widgets::read_aloud(ui, place, ("taken", index), &note);
+    }
 }
 
 /// What Echo asks of the system while a screen is shared: to leave out the control bar of a call, and the window

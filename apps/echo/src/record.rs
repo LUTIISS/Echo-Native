@@ -31,7 +31,8 @@ pub struct Sources {
 }
 
 impl Sources {
-    fn refresh(&mut self, ui: &Ui) {
+    /// Asks again what can be recorded, if the last answer is old. Whoever shows the list calls this.
+    pub(crate) fn refresh(&mut self, ui: &Ui) {
         const EVERY: Duration = Duration::from_secs(2);
         if self.frozen {
             return;
@@ -95,6 +96,22 @@ impl Live {
 /// The name of an app by its [`App::id`], for the time when it is not running.
 pub fn app_name(id: &str) -> String {
     Path::new(id).file_stem().map_or_else(|| id.to_owned(), |name| name.to_string_lossy().into_owned())
+}
+
+/// What the other side of a call can be recorded from: the whole computer, and every app that runs, with a word
+/// about the ones that play something right now. The form of a call offers these, and so does a call that runs.
+pub(crate) fn call_sources(app: &EchoApp) -> Vec<(Option<String>, String, Option<String>)> {
+    let t = app.t();
+    let mut sources = vec![(None, t.whole_system.clone(), None)];
+    let apps = app.sources.apps.iter();
+    sources.extend(
+        apps.map(|app| (Some(app.id.clone()), app.name.clone(), app.is_playing.then(|| t.playing_now.clone()))),
+    );
+    // The app from the last call stays chosen even if it has not been started yet.
+    if let Some(chosen) = app.settings.call_app.clone().filter(|id| app.sources.apps.iter().all(|app| app.id != *id)) {
+        sources.push((Some(chosen.clone()), app_name(&chosen), None));
+    }
+    sources
 }
 
 const WIDTH: f32 = 460.0;
@@ -175,17 +192,7 @@ fn idle(app: &mut EchoApp, ui: &mut Ui) {
         }
     }
 
-    let mut apps = vec![(None, t.whole_system.clone(), None)];
-    apps.extend(
-        app.sources
-            .apps
-            .iter()
-            .map(|app| (Some(app.id.clone()), app.name.clone(), app.is_playing.then(|| t.playing_now.clone()))),
-    );
-    // The app from the last call stays chosen even if it has not been started yet.
-    if let Some(chosen) = app.settings.call_app.clone().filter(|id| app.sources.apps.iter().all(|app| app.id != *id)) {
-        apps.push((Some(chosen.clone()), app_name(&chosen), None));
-    }
+    let apps = call_sources(app);
     if let Some(chosen) = widgets::combo(ui, field(row(0.0)), "call app", &app.settings.call_app, &apps) {
         app.settings.call_app = chosen;
         app.act(Action::SaveSettings);

@@ -29,8 +29,9 @@ use crate::ai::{self, Ai, Purpose};
 use crate::bar::{self, Bar, Hiding, Units};
 use crate::chooser::Chooser;
 use crate::export::{self, Format};
-use crate::hotkey::Hotkey;
+use crate::hotkey::{Key, Keys};
 use crate::i18n::{Language, Strings, fill};
+use crate::microphone::{self, SystemWide, Wake};
 use crate::overview::{self, Overview};
 use crate::project_window::ProjectWindow;
 use crate::record::{Live, Sources};
@@ -166,6 +167,17 @@ pub enum Dialog {
     CancelSession(String),
     /// The window should close, but work is still going on.
     Quit,
+    /// A microphone that Echo switched off is still off, and no call runs: switch it on?
+    MicrophoneLeftOff,
+}
+
+/// What a running recording is asked to go on with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Follow {
+    /// The microphone that the system gives to every program from now on.
+    Microphone,
+    /// Another source for the sound of the call: an app by its id, or the whole computer.
+    Source(Option<String>),
 }
 
 pub enum Action {
@@ -222,6 +234,19 @@ pub enum Action {
     Help(talk::Kind),
     /// What should I say now? Asked while another program is in front.
     HelpFromElsewhere,
+    /// The key for the recording was pressed while another program is in front: begin one, or stop the one that
+    /// runs.
+    RecordFromElsewhere,
+    /// Switches the microphone off for every program, or on again.
+    ToggleMicrophone,
+    /// Makes another microphone the one that every program gets, by its id in the system. The recording follows.
+    UseMicrophone(String),
+    /// Records the other side of the call from another app, or from the whole computer.
+    UseCallSource(Option<String>),
+    /// The answer to the question about a microphone that was left off: switch it on, or leave it.
+    SettleMicrophone(bool),
+    /// Takes the control bar off the screen, or puts it back.
+    ToggleBar,
     StopHint,
     /// Plays the open recording from this second.
     Play(f64),
@@ -318,8 +343,18 @@ pub struct EchoApp {
     pub displays: Displays,
     /// What the window was last asked: to stay out of a shared screen, or not.
     is_hidden: bool,
-    /// Asks for a hint from any other program. Only during a call that has hints.
-    pub hotkey: Option<Hotkey>,
+    /// The keys that work while another program is in front.
+    pub keys: Keys,
+    /// The microphone that every program gets: whether it is switched on, and which one it is.
+    pub microphone: SystemWide,
+    /// The recorder is opening another device in the middle of the call: what for, and where it will say whether
+    /// it could.
+    following: Vec<(Follow, Receiver<anyhow::Result<()>>)>,
+    /// Why the recording could not go on with another device. It goes on with the one it had.
+    pub call_problem: Option<(Follow, String)>,
+    /// The call was begun with the key, from another program: it shows the bar and not the big window.
+    begun_by_key: bool,
+    was_in_call: bool,
     pub ai: Ai,
     /// What models are doing for finished recordings, by entry.
     pub studies: HashMap<String, Study>,
@@ -344,8 +379,6 @@ pub struct EchoApp {
     pub actions: Vec<Action>,
     may_quit: bool,
     had_focus: bool,
-    /// Another program has the key for hints. There is no point in asking again.
-    is_hotkey_taken: bool,
     /// Only in the real app. Tests leave the screen alone.
     #[cfg(target_os = "macos")]
     pub menu: Option<crate::menu::Menu>,
@@ -404,7 +437,14 @@ impl EchoApp {
             units: Units::of_this_system(),
             displays: Box::new(echo_keys::screen::desktop),
             is_hidden: false,
-            hotkey: None,
+            keys: Keys::default(),
+            // Nobody is asked until a window is given sound settings: the one that is started for a user gets
+            // those of the computer, a test makes some up.
+            microphone: SystemWide::new(Arc::new(microphone::Unconnected), notes_folder(settings_path.as_deref())),
+            following: Vec::new(),
+            call_problem: None,
+            begun_by_key: false,
+            was_in_call: false,
             ai: Ai::default(),
             studies: HashMap::new(),
             tab: Tab::default(),
@@ -424,7 +464,6 @@ impl EchoApp {
             actions: Vec::new(),
             may_quit: false,
             had_focus: true,
-            is_hotkey_taken: false,
             #[cfg(target_os = "macos")]
             menu: None,
             settings,
@@ -537,6 +576,8 @@ impl EchoApp {
         self.sound_check.update();
         self.follow_call(ctx);
         self.follow_bar(ctx);
+        self.follow_microphone(ctx);
+        self.follow_keys(ctx);
         self.follow_models(ctx);
         self.guard_close(ctx);
         self.apply_actions(ctx);
@@ -766,6 +807,24 @@ impl EchoApp {
                 &t.cancel,
                 &t.quit_anyway,
             ),
+            Dialog::MicrophoneLeftOff => {
+                // Nothing is lost by either answer, so neither is the color of a warning. If the system has just
+                // refused to switch it on, the question says so.
+                let text = match &self.microphone.problem {
+                    Some((_, error)) => {
+                        format!("{} {}", t.microphone_left_off_text, fill(&t.unmute_failed, &[("error", error)]))
+                    }
+                    None => t.microphone_left_off_text.clone(),
+                };
+                let kind = widgets::ButtonKind::Primary;
+                let answer =
+                    widgets::question(ui, &t.microphone_left_off, &text, &t.leave_muted, (&t.unmute_now, kind));
+                if let Some(switch_on) = answer {
+                    self.dialog = None;
+                    self.act(Action::SettleMicrophone(switch_on));
+                }
+                return;
+            }
         };
         let Some(confirmed) = widgets::confirm(ui, &title, &text, back, action) else { return };
         let Some(dialog) = self.dialog.take().filter(|_| confirmed) else { return };
@@ -797,6 +856,8 @@ impl EchoApp {
                 self.may_quit = true;
                 ui.ctx().send_viewport_cmd(ViewportCommand::Close);
             }
+            // Answered where it is asked.
+            Dialog::MicrophoneLeftOff => {}
         }
     }
 
@@ -893,7 +954,6 @@ impl EchoApp {
             Action::StartRecording => self.start_call(ctx),
             Action::StopRecording => {
                 self.set_bar(ctx, false);
-                self.hotkey = None;
                 self.stop_call();
             }
             Action::SetBar(on) => self.set_bar(ctx, on),
@@ -908,9 +968,11 @@ impl EchoApp {
             }
             Action::Help(kind) => {
                 self.ask_in_call(kind);
-                // The answer is written under the head of the bar, or why there is none.
+                // The answer is written under the head of the bar, or why there is none. Whoever asks wants to
+                // read it, so a bar that was put away comes back.
                 if (self.bar.is_some() || self.wants_bar) && self.hinting() != Hinting::Nobody {
                     self.expand_bar(true);
+                    self.put_bar_away(ctx, false);
                 }
             }
             Action::HelpFromElsewhere => {
@@ -921,6 +983,12 @@ impl EchoApp {
                 }
                 self.apply(Action::Help(talk::Kind::Now), ctx);
             }
+            Action::RecordFromElsewhere => self.record_from_elsewhere(ctx),
+            Action::ToggleMicrophone => self.microphone.toggle(&wake(ctx)),
+            Action::UseMicrophone(id) => self.microphone.choose(id, &wake(ctx)),
+            Action::UseCallSource(source) => self.use_call_source(source),
+            Action::SettleMicrophone(switch_on) => self.microphone.settle_what_was_left(switch_on, &wake(ctx)),
+            Action::ToggleBar => self.toggle_bar(ctx),
             Action::StopHint => self.talk.iter_mut().for_each(Talk::stop),
             Action::Play(seconds) => transcript::play(self, seconds),
             Action::OpenAt(id, seconds) => {
@@ -1528,9 +1596,14 @@ impl EchoApp {
                 since,
                 moved: since,
                 is_held: false,
+                is_put_away: false,
             });
         } else if !on && let Some(bar) = self.bar.take() {
             self.remember_bar(&bar);
+            if bar.is_put_away {
+                // The usual window is never left where nobody can see it.
+                send(ViewportCommand::Visible(true));
+            }
             send(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
             send(ViewportCommand::Decorations(true));
             send(ViewportCommand::Resizable(true));
@@ -1670,7 +1743,34 @@ impl EchoApp {
         // bar that stands where it was told to is treated like any other.
         bar.is_held &= ctx.input(|input| input.pointer.primary_down());
         if warns {
+            // Also when the bar was put away: a call that is not recorded any more is worth more than a screen
+            // that shows nothing of Echo.
             self.expand_bar(true);
+            self.put_bar_away(ctx, false);
+        }
+    }
+
+    /// Takes the bar off the screen altogether, or puts it back. The window goes on working without being drawn:
+    /// the call, the keys and whatever opens the bar by itself do not need a picture.
+    fn put_bar_away(&mut self, ctx: &Context, away: bool) {
+        if let Some(bar) = self.bar.as_mut().filter(|bar| bar.is_put_away != away) {
+            bar.is_put_away = away;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(!away));
+        }
+    }
+
+    /// The key for the bar: off the screen if it is there, and back if it is not. With the usual window in front,
+    /// the bar is what comes.
+    fn toggle_bar(&mut self, ctx: &Context) {
+        if self.live.is_none() {
+            return;
+        }
+        match self.bar.as_ref().map(|bar| bar.is_put_away) {
+            Some(is_away) => self.put_bar_away(ctx, !is_away),
+            None => {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                self.set_bar(ctx, true);
+            }
         }
     }
 
@@ -1684,9 +1784,159 @@ impl EchoApp {
         }
     }
 
-    /// Whether the key for hints works now. Tests never take it away from other programs, and show it nevertheless.
-    pub fn shows_hotkey(&self) -> bool {
-        self.hotkey.is_some() || self.sources.frozen
+    /// What to press for this, from any program. `None` while the key does nothing: the user has switched the
+    /// keys off, or another program holds this one.
+    pub fn key_name(&self, key: Key) -> Option<String> {
+        self.keys.works(key).then(|| key.name())
+    }
+
+    /// Takes the keys of the whole computer when Echo starts, gives them back when the settings say so, and does
+    /// what a pressed one asks for.
+    fn follow_keys(&mut self, ctx: &Context) {
+        let wanted = self.settings.global_keys;
+        if wanted != self.keys.is_on() {
+            if self.sources.frozen {
+                // Not in tests: a key belongs to the whole computer, and another program may be using it.
+                self.keys.pretend(wanted);
+            } else {
+                self.keys.set(wanted, waker(ctx));
+            }
+        }
+        for key in self.keys.take_pressed() {
+            let in_call = self.live.is_some();
+            match key {
+                Key::Hint if self.talk.as_ref().is_some_and(Talk::is_connected) => self.act(Action::HelpFromElsewhere),
+                Key::Record => self.act(Action::RecordFromElsewhere),
+                Key::Microphone if in_call => self.act(Action::ToggleMicrophone),
+                Key::Bar if in_call => self.act(Action::ToggleBar),
+                // Outside a call there is nobody to ask, no microphone to keep silent and no bar.
+                Key::Hint | Key::Microphone | Key::Bar => {}
+            }
+        }
+    }
+
+    /// The key for the recording, pressed in another program. It does what the button of the form does, and the
+    /// call that it begins shows the bar: the user is somewhere else and has not asked for the big window.
+    fn record_from_elsewhere(&mut self, ctx: &Context) {
+        match &self.call {
+            Some(Call::Running(..)) => self.apply(Action::StopRecording, ctx),
+            // It is beginning or ending already: one press is enough.
+            Some(Call::Starting(_) | Call::Stopping(_)) => {}
+            // The first steps are all that the window shows, and they say what is missing.
+            None if !self.settings.setup_done => self.come_forward(ctx),
+            None => {
+                self.begun_by_key = true;
+                self.start_call(ctx);
+            }
+        }
+    }
+
+    /// Brings the big window to the front, wherever it was: it has something to say.
+    fn come_forward(&mut self, ctx: &Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    /// Asks the system about its microphone while that matters, and takes in what it has answered.
+    fn follow_microphone(&mut self, ctx: &Context) {
+        let (wake, now, in_call) = (wake(ctx), ctx.input(|input| input.time), self.live.is_some());
+        if self.was_in_call && !in_call {
+            // However the call has ended: what Echo has switched off is switched on.
+            self.microphone.end_call(&wake);
+            (self.following, self.call_problem) = (Vec::new(), None);
+        }
+        self.was_in_call = in_call;
+        for event in self.microphone.update(now, in_call, &wake) {
+            match event {
+                microphone::Event::Chosen(id) => self.follow_the_chosen_microphone(&id),
+            }
+        }
+        // The question waits for the big window: the bar has no room for it.
+        let is_asked = matches!(self.dialog, Some(Dialog::MicrophoneLeftOff));
+        if self.microphone.was_left_off && self.dialog.is_none() && !in_call {
+            self.dialog = Some(Dialog::MicrophoneLeftOff);
+            ctx.request_repaint();
+        } else if is_asked && !self.microphone.was_left_off {
+            // Somebody has switched it on in the meantime.
+            self.dialog = None;
+        }
+        if self.microphone.is_watched(in_call) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    /// Every program has just been given another microphone, and Echo is one of them: the recording goes on with
+    /// it, and a form that named a microphone follows the system from here on.
+    fn follow_the_chosen_microphone(&mut self, id: &str) {
+        let records_it = self.settings.microphone.as_deref() != Some("");
+        if let Some(Call::Running(_, recorder)) = &self.call
+            && records_it
+        {
+            // By its name: the system makes it the default a moment after it has said so, and a recorder that
+            // asked for "the default" in that moment would open the old one again. A name that the recorder does
+            // not find is the default for it, as always.
+            let inputs = self.microphone.known.iter().flat_map(|known| &known.inputs);
+            let chosen =
+                inputs.filter(|input| input.id == id).map(|input| Microphone::Named(input.name.clone())).next();
+            self.call_problem = None;
+            let answer = recorder.use_microphone(chosen.unwrap_or(Microphone::Default));
+            self.following.push((Follow::Microphone, answer));
+        }
+        if records_it && self.settings.microphone.is_some() {
+            self.settings.microphone = None;
+            self.save_settings();
+        }
+    }
+
+    /// The other side of the call is recorded from another app, or from the whole computer. A recording that runs
+    /// goes on from there, and the form remembers the choice once the recording has it.
+    fn use_call_source(&mut self, chosen: Option<String>) {
+        if chosen == self.settings.call_app {
+            return;
+        }
+        if let Some(Call::Running(_, recorder)) = &self.call {
+            let source = chosen.clone().map_or(CallSource::System, CallSource::App);
+            self.call_problem = None;
+            self.following.push((Follow::Source(chosen), recorder.use_call(source)));
+        } else {
+            // Nothing is being recorded yet, so the form is all there is to change.
+            self.settings.call_app = chosen;
+            self.save_settings();
+        }
+    }
+
+    /// Whether the recording is being moved to another device right now: the other side of the call if
+    /// `is_source`, else the microphone.
+    pub fn is_following(&self, is_source: bool) -> bool {
+        self.following.iter().any(|(follow, _)| matches!(follow, Follow::Source(_)) == is_source)
+    }
+
+    /// Hears from the recorder whether it could go on with the device it was asked to open.
+    fn follow_changes(&mut self, recording: &mut Recording) {
+        for (follow, answer) in std::mem::take(&mut self.following) {
+            let result = match answer.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    self.following.push((follow, answer));
+                    continue;
+                }
+                Ok(result) => result,
+                Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("the recording thread ended")),
+            };
+            match (result, follow) {
+                (Ok(()), Follow::Source(chosen)) => {
+                    recording.app = chosen.as_deref().map(record::app_name);
+                    self.settings.call_app = chosen;
+                    self.save_settings();
+                }
+                (Ok(()), Follow::Microphone) => {}
+                (Err(error), follow) => {
+                    // The recording comes first: it goes on with the device it had.
+                    log::warn!("the recording stays with its device: {error:#}");
+                    self.call_problem = Some((follow, format!("{error:#}")));
+                }
+            }
+        }
     }
 
     fn ask_in_call(&mut self, kind: talk::Kind) {
@@ -1719,6 +1969,10 @@ impl EchoApp {
                     log::error!("the recording did not start: {error}");
                     self.sources.error = Some(error);
                     self.talk = None;
+                    if std::mem::take(&mut self.begun_by_key) {
+                        // Asked for from another program, and it did not begin: the form says why.
+                        self.come_forward(ctx);
+                    }
                     None
                 }
             },
@@ -1744,23 +1998,19 @@ impl EchoApp {
                     None
                 }
             },
-            Some(Call::Running(recording, recorder)) => {
+            Some(Call::Running(mut recording, recorder)) => {
                 let live = self.live.get_or_insert_default();
                 live.update(&recorder);
                 if let Some(talk) = &mut self.talk {
                     let is_visible = ctx.input(|input| input.viewport().visible().unwrap_or(true));
                     let is_watched = is_visible && self.bar.is_none() && self.mode == Mode::Live;
                     talk.update(live.elapsed, self.settings.ai.auto_hints, is_watched);
-                    if !talk.is_connected() {
-                        self.hotkey = None;
-                    } else if self.hotkey.is_none() && !self.is_hotkey_taken && !self.sources.frozen {
-                        // Not in tests: the key belongs to the whole computer, and another program may be using it.
-                        self.hotkey = Hotkey::register();
-                        self.is_hotkey_taken = self.hotkey.is_none();
-                    }
                 }
-                if self.hotkey.as_ref().is_some_and(Hotkey::was_pressed) {
-                    self.act(Action::HelpFromElsewhere);
+                self.follow_changes(&mut recording);
+                if std::mem::take(&mut self.begun_by_key) {
+                    // Begun from another program: the bar, above whatever is in front there.
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    self.set_bar(ctx, true);
                 }
                 Some(Call::Running(recording, recorder))
             }
@@ -1913,6 +2163,17 @@ fn waker(ctx: &Context) -> impl Fn() + Send + Sync + Clone + 'static {
     move || ctx.request_repaint()
 }
 
+/// The same for the questions to the sound system.
+fn wake(ctx: &Context) -> Wake {
+    Arc::new(waker(ctx))
+}
+
+/// Where the sound system notes which microphones Echo has switched off: next to the settings, so that the note
+/// outlives a crash. A window without settings on disk is a test, whose made-up sound system writes nothing.
+fn notes_folder(settings: Option<&std::path::Path>) -> PathBuf {
+    settings.and_then(std::path::Path::parent).map_or_else(std::env::temp_dir, std::path::Path::to_owned)
+}
+
 impl eframe::App for EchoApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.work(ctx);
@@ -1939,6 +2200,8 @@ impl eframe::App for EchoApp {
             // The next start finds the call and finishes it.
             let _ = finish_call(recording, recorder, self.talk.take(), PATIENCE);
         }
+        // Nobody is left to switch it on later.
+        self.microphone.switch_on_before_exit();
         // On Windows a program that Echo has started would otherwise go on for hours, with nobody to see it.
         self.queue.end();
         let start = Instant::now();
