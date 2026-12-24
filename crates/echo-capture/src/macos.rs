@@ -651,8 +651,8 @@ mod tests {
             Some("/Applications/zoom.us.app")
         );
         assert_eq!(
-            app("/Users/sergey/Программы/Яндекс Музыка.app/Contents/MacOS/Яндекс Музыка").as_deref(),
-            Some("/Users/sergey/Программы/Яндекс Музыка.app")
+            app("/Users/matvey/Программы/Яндекс Музыка.app/Contents/MacOS/Яндекс Музыка").as_deref(),
+            Some("/Users/matvey/Программы/Яндекс Музыка.app")
         );
         // An app inside an app belongs to the outer one, also when a folder on the way looks like an app's name.
         assert_eq!(

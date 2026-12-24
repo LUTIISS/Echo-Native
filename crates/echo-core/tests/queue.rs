@@ -234,14 +234,14 @@ fn a_file_becomes_an_entry_with_its_text_next_to_the_library() {
 #[test]
 fn a_name_that_the_finder_has_taken_apart_is_put_together_again() {
     let desk = Desk::new();
-    let apart = "Интервью с Сергеем о ёлке.m4a".replace('й', "и\u{306}").replace('ё', "е\u{308}");
-    assert_ne!(apart, "Интервью с Сергеем о ёлке.m4a");
+    let apart = "Интервью с Матвеем о ёлке.m4a".replace('й', "и\u{306}").replace('ё', "е\u{308}");
+    assert_ne!(apart, "Интервью с Матвеем о ёлке.m4a");
     let file = desk.media(&apart);
     let events = desk.work(Source::File(file.clone()));
     let entry = done(&events);
-    assert_eq!(entry.file_name, "Интервью с Сергеем о ёлке.m4a");
+    assert_eq!(entry.file_name, "Интервью с Матвеем о ёлке.m4a");
     assert_eq!(entry.source_file_path.as_deref(), file.to_str(), "the file itself is found where it is");
-    assert!(desk.library.root().join("Интервью с Сергеем о ёлке_transcript.txt").is_file());
+    assert!(desk.library.root().join("Интервью с Матвеем о ёлке_transcript.txt").is_file());
 }
 
 #[test]

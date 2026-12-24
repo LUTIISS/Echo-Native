@@ -252,7 +252,7 @@ fn models_and_accounts_are_understood() {
 fn every_letter_crosses_the_pipes_unharmed() {
     use_stand_ins();
     let said =
-        "stand-in, say it back\nПривет, «мир»! \"quotes\" 'single' \\ C:\\Users\\Сергей 日本語 🙂\tтаб\r\nи ещё строка";
+        "stand-in, say it back\nПривет, «мир»! \"quotes\" 'single' \\ C:\\Users\\Матвей 日本語 🙂\tтаб\r\nи ещё строка";
     for service in [Service::Claude, Service::ChatGpt] {
         let mut chat = open(service);
         assert_eq!(ask(&mut *chat, said).unwrap(), said, "{service:?}");

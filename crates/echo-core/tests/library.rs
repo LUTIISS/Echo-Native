@@ -1240,19 +1240,19 @@ fn a_call_gets_a_folder_of_its_own() {
 fn a_name_is_the_same_name_however_its_letters_were_put_together() {
     let (_dir, library) = library();
     let apart = |name: &str| name.replace('й', "и\u{306}").replace('ё', "е\u{308}");
-    assert_ne!(apart("Сергей"), "Сергей");
-    assert_eq!(clean_name(&apart("Сергей и ёж")), "Сергей и ёж");
+    assert_ne!(apart("Матвей"), "Матвей");
+    assert_eq!(clean_name(&apart("Матвей и ёж")), "Матвей и ёж");
 
     // An entry that an earlier version has stored in pieces is handed out whole.
-    add(&library, "a", &apart("Сергей.m4a"));
-    assert_eq!(library.entry("a").unwrap().file_name, "Сергей.m4a");
-    assert_eq!(library.entries()[0].file_name, "Сергей.m4a");
-    library.rename("a", &apart("Ёлка у Сергея.m4a")).unwrap();
-    assert_eq!(library.entry("a").unwrap().file_name, "Ёлка у Сергея.m4a");
+    add(&library, "a", &apart("Матвей.m4a"));
+    assert_eq!(library.entry("a").unwrap().file_name, "Матвей.m4a");
+    assert_eq!(library.entries()[0].file_name, "Матвей.m4a");
+    library.rename("a", &apart("Ёлка у Матвея.m4a")).unwrap();
+    assert_eq!(library.entry("a").unwrap().file_name, "Ёлка у Матвея.m4a");
 
     // Two folders that look the same are one name, so the second gets a number.
-    let first = library.create_folder("Сергей", None).unwrap();
-    let second = library.create_folder(&apart("Сергей"), None).unwrap();
-    assert_eq!(first.name, "Сергей");
-    assert_eq!(second.name, "Сергей 2");
+    let first = library.create_folder("Матвей", None).unwrap();
+    let second = library.create_folder(&apart("Матвей"), None).unwrap();
+    assert_eq!(first.name, "Матвей");
+    assert_eq!(second.name, "Матвей 2");
 }

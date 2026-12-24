@@ -541,13 +541,13 @@ fn a_search_finds_a_name_however_its_letters_are_stored() {
     // Written by an earlier version of Echo, with the name as the Finder gave it.
     let file = screen.app().library.root().join(".echo").join(format!("{}.json", id(3)));
     let stored = std::fs::read_to_string(&file).unwrap();
-    std::fs::write(&file, stored.replace("Голосовая заметка", &apart("Сергей о планах"))).unwrap();
+    std::fs::write(&file, stored.replace("Голосовая заметка", &apart("Матвей о планах"))).unwrap();
     screen.act(Action::OpenLibrary);
-    assert!(screen.has("Сергей о планах.m4a"), "it is shown with whole letters");
+    assert!(screen.has("Матвей о планах.m4a"), "it is shown with whole letters");
 
-    for typed in ["сергей", "СЕРГЕЙ", &apart("сергей")] {
+    for typed in ["матвей", "МАТВЕЙ", &apart("матвей")] {
         screen.app().sidebar.search = typed.to_owned();
         screen.settle();
-        assert_eq!(screen.listed(), ["Сергей о планах.m4a"], "{typed:?}");
+        assert_eq!(screen.listed(), ["Матвей о планах.m4a"], "{typed:?}");
     }
 }

@@ -114,7 +114,7 @@ fn run(model: &Model, partial: &Path, target: &Path, cancel: &Cancel) -> Result<
             let mut run = command(&curl);
             // curl is started in the folder and told only the name of the file. On Windows it reads what it is
             // started with in the code page of the system, and the folder of a user may have letters from another
-            // one: with the whole path curl could not write a single byte for somebody called Сергей.
+            // one: with the whole path curl could not write a single byte for somebody called Матвей.
             run.current_dir(dir);
             run.args(["-fL", "--silent", "--show-error", "--retry", "5", "--continue-at", "-", "--output"]);
             run.arg(partial.file_name().context("no name for the model")?).arg(model.source);

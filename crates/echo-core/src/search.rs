@@ -138,10 +138,10 @@ mod tests {
     /// A Mac hands out names in which "й" is "и" and a sign after it, and text is pasted from anywhere.
     #[test]
     fn a_letter_in_two_pieces_is_the_same_as_a_whole_one() {
-        let apart = "Сергеи\u{306} пришёл";
-        assert_eq!(found("Сергей пришёл", "сергеи\u{306}"), ["Сергей"], "typed in pieces");
-        assert_eq!(found(apart, "сергей"), ["Сергеи\u{306}"], "stored in pieces, and found with both of them");
-        assert_eq!(found(apart, "СЕРГЕИ\u{306}"), ["Сергеи\u{306}"]);
+        let apart = "Матвеи\u{306} пришёл";
+        assert_eq!(found("Матвей пришёл", "матвеи\u{306}"), ["Матвей"], "typed in pieces");
+        assert_eq!(found(apart, "матвей"), ["Матвеи\u{306}"], "stored in pieces, and found with both of them");
+        assert_eq!(found(apart, "МАТВЕИ\u{306}"), ["Матвеи\u{306}"]);
         // "ё" in pieces is still "е".
         assert_eq!(found("Все\u{308} решили, все", "все"), ["Все\u{308}", "все"]);
         assert_eq!(found("Всё решили, все", "все\u{308}"), ["Всё", "все"]);

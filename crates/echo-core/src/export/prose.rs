@@ -278,7 +278,7 @@ mod tests {
             "*",
             "**",
             "`",
-            "C:\\Users\\sergey",
+            "C:\\Users\\matvey",
             "[ссылка](https://example.com/a_b)",
         ] {
             assert_eq!(spans(kept), [plain(kept)], "{kept}");

@@ -412,7 +412,7 @@ impl Screen {
         let harness = builder.with_step_dt(0.25).renderer(renderer()).build_eframe(move |cc| {
             let mut app = EchoApp::with_settings(&cc.egui_ctx, settings, path, tools);
             app.today = Some("2026-12-22".parse().unwrap());
-            app.user = "Sergey".into();
+            app.user = "Matvey".into();
             // The same on every computer that runs the tests: a system that keeps a window out of a shared
             // screen when it is asked to, unless the test names the other kind.
             app.hiding = hiding;

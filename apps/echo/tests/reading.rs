@@ -223,7 +223,7 @@ fn long_call(screen: &mut Screen) -> String {
     entry.audio_duration = Some(3600.0);
     let text = |number: usize| match number {
         // Pasted from a file name of a Mac: "й" is "и" and a sign after it.
-        250 => "Строка 250: Сергеи\u{306} расскажет подробнее.".to_owned(),
+        250 => "Строка 250: Матвеи\u{306} расскажет подробнее.".to_owned(),
         300 => "Строка 300: Ёлку поставим в углу.".to_owned(),
         437 => "Строка 437: здесь выросла ежевика.".to_owned(),
         _ => format!("Строка {number}: говорим о планах на неделю."),
@@ -443,8 +443,8 @@ fn big_letters_yo_and_letters_in_pieces_make_no_difference_to_the_search() {
         ("ёлку", "Строка 300"),
         ("ЕЛКУ ПОСТАВИМ", "Строка 300"),
         // The text has the letter in two pieces, the question in one, and the other way round.
-        ("сергей", "Строка 250"),
-        ("сергеи\u{306}", "Строка 250"),
+        ("матвей", "Строка 250"),
+        ("матвеи\u{306}", "Строка 250"),
         ("здесь  выросла", "Строка 437"),
     ] {
         screen.find(typed);

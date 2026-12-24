@@ -185,10 +185,10 @@ fn saving_makes_the_folder_and_replaces_the_file_whole() {
     let file = folder.join("settings.json");
     let mut settings = everything_changed();
     // A path as Windows writes it, with a space and letters of two alphabets.
-    settings.library_dir = Some(PathBuf::from(r"C:\Users\Сергей\Documents\Мои записи"));
+    settings.library_dir = Some(PathBuf::from(r"C:\Users\Матвей\Documents\Мои записи"));
     settings.save(&file).unwrap();
     assert_eq!(Settings::load(&file), settings);
-    assert_eq!(settings.library_dir(), PathBuf::from(r"C:\Users\Сергей\Documents\Мои записи"));
+    assert_eq!(settings.library_dir(), PathBuf::from(r"C:\Users\Матвей\Documents\Мои записи"));
 
     settings.microphone = Some(String::new());
     settings.ai.models.clear();
