@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+use echo_ai::chat::Problem;
 use echo_capture::{CallSource, Config, Denied, Microphone, Recorder};
 use echo_core::documents;
 use echo_core::download::{Download, LARGE_TURBO, Model};
@@ -24,6 +25,7 @@ use echo_core::{Entry, Library, Metadata, Note, Recording, Segment, Summary};
 use egui::{Context, Rect, Sense, Ui, Vec2, ViewportCommand, pos2, vec2};
 
 use crate::ai::{self, Ai, Purpose};
+use crate::bar::{self, Bar, Hiding, Units};
 use crate::chooser::Chooser;
 use crate::export::{self, Format};
 use crate::hotkey::Hotkey;
@@ -131,10 +133,22 @@ pub enum Call {
 }
 
 /// Where a window was, and how big.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Before {
     pub size: Vec2,
+    /// Its upper left corner, counted the way the system counts its screens: see [`Units`].
     pub position: Option<egui::Pos2>,
     pub maximized: bool,
+}
+
+/// Whether the running call has somebody to ask for hints.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hinting {
+    /// Nobody: the call writes no text down, or no language model is connected.
+    Nobody,
+    /// Somebody who cannot answer, and why.
+    Broken(Problem),
+    Ready,
 }
 
 pub enum Dialog {
@@ -188,8 +202,14 @@ pub enum Action {
     Reveal(PathBuf),
     StartRecording,
     StopRecording,
-    /// A small window above the others, for the time of a call.
-    SetMini(bool),
+    /// The window becomes the control bar of the call, above all other windows, or the usual window again.
+    SetBar(bool),
+    /// Opens the bar, to show the hints and what else is under its head, or closes it.
+    ExpandBar(bool),
+    /// What the bar shows is this high. The window follows if it is not that high already.
+    FitBar(f32),
+    /// The handle of the bar is being dragged: the system moves the window along with the pointer.
+    MoveBar,
     /// Asks for a hint.
     Help(talk::Kind),
     /// What should I say now? Asked while another program is in front.
@@ -265,10 +285,16 @@ pub struct EchoApp {
     /// The text and the hints of the running call, if they are wanted.
     pub talk: Option<Talk>,
     pub live_rows: Rows,
-    /// The window as it was before it became small.
-    pub mini: Option<Before>,
-    /// The window shall become small as soon as it has left the full screen.
-    wants_mini: bool,
+    /// The window while it is the control bar of the call.
+    pub bar: Option<Bar>,
+    /// The window shall become the bar as soon as it has left the full screen.
+    wants_bar: bool,
+    /// What this system does when it is asked to keep a window out of a shared screen. Tests show both answers.
+    pub hiding: Hiding,
+    /// In what this system counts the places on its screens. Tests show both kinds.
+    pub units: Units,
+    /// What the window was last asked: to stay out of a shared screen, or not.
+    is_hidden: bool,
     /// Asks for a hint from any other program. Only during a call that has hints.
     pub hotkey: Option<Hotkey>,
     pub ai: Ai,
@@ -345,8 +371,12 @@ impl EchoApp {
             live: None,
             talk: None,
             live_rows: Rows::default(),
-            mini: None,
-            wants_mini: false,
+            bar: None,
+            wants_bar: false,
+            // Until somebody has looked, a Mac is not relied on.
+            hiding: if cfg!(target_os = "macos") { Hiding::NotFromWholeScreen } else { Hiding::Kept },
+            units: Units::of_this_system(),
+            is_hidden: false,
             hotkey: None,
             ai: Ai::default(),
             studies: HashMap::new(),
@@ -436,6 +466,16 @@ impl EchoApp {
         self.meta.memory_of(folder)
     }
 
+    /// Whether the running call has somebody to ask for hints, and whether that one can answer.
+    pub fn hinting(&self) -> Hinting {
+        match &self.talk {
+            Some(talk) if ai::service(&self.settings).is_some() => {
+                talk.problem.clone().map_or(Hinting::Ready, Hinting::Broken)
+            }
+            _ => Hinting::Nobody,
+        }
+    }
+
     pub fn act(&mut self, action: Action) {
         self.actions.push(action);
     }
@@ -456,6 +496,7 @@ impl EchoApp {
         self.follow_download(ctx);
         self.sound_check.update();
         self.follow_call(ctx);
+        self.follow_bar(ctx);
         self.follow_models(ctx);
         self.guard_close(ctx);
         self.apply_actions(ctx);
@@ -469,16 +510,22 @@ impl EchoApp {
             // One thing has led to another.
             ctx.request_repaint();
         }
+        // Whatever has just changed, the bar or a setting, the window is told in the same frame. The first frame
+        // tells it what the settings say.
+        self.hide_from_sharing(ctx);
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
         let _busy = watchdog::busy("drawing");
         let palette = colors(ui);
         let area = ui.max_rect();
-        if self.mini.is_some() && self.live.is_some() {
-            widgets::clipped(ui, area, "mini", |ui| call_screen::mini(self, ui));
-            self.show_dialog(ui);
-            self.show_notice(ui, area);
+        // In the picture in which the window becomes the bar it is still as big as before, so that picture shows
+        // what it showed, and the bar is drawn from the next one on.
+        let now = ui.input(|input| input.time);
+        if self.live.is_some() && self.bar.as_ref().is_some_and(|bar| now > bar.since) {
+            // Nothing else has room in the bar. A question brings the big window back before it is asked, and a
+            // message waits for it: its six seconds begin when it can be seen.
+            widgets::clipped(ui, area, "bar", |ui| call_screen::bar(self, ui));
             self.apply_actions(ui.ctx());
             return;
         }
@@ -659,6 +706,8 @@ impl EchoApp {
         let busy = self.call.is_some() || self.sessions.iter().any(|s| !matches!(s.status, Status::Failed(_)));
         if busy && !self.may_quit && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            // The bar has no room for a question.
+            self.set_bar(ctx, false);
             // The question has to be seen, also when the window was closed from the taskbar.
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -682,7 +731,11 @@ impl EchoApp {
                     self.save_settings();
                 }
             }
-            Action::Ask(dialog) => self.dialog = Some(dialog),
+            Action::Ask(dialog) => {
+                // The bar has no room for a question.
+                self.set_bar(ctx, false);
+                self.dialog = Some(dialog);
+            }
             Action::PickFiles => {
                 let picked = rfd::FileDialog::new().add_filter("Media", &SUPPORTED_EXTENSIONS).pick_files();
                 self.add_files(ctx, picked.unwrap_or_default());
@@ -748,19 +801,34 @@ impl EchoApp {
             Action::Reveal(path) => reveal(&path),
             Action::StartRecording => self.start_call(ctx),
             Action::StopRecording => {
-                self.set_mini(ctx, false);
+                self.set_bar(ctx, false);
                 self.hotkey = None;
                 self.stop_call();
             }
-            Action::SetMini(on) => self.set_mini(ctx, on),
-            Action::Help(kind) => self.ask_in_call(kind),
+            Action::SetBar(on) => self.set_bar(ctx, on),
+            Action::ExpandBar(open) => self.expand_bar(open),
+            Action::FitBar(height) => self.fit_bar(ctx, height),
+            Action::MoveBar => {
+                if let Some(bar) = &mut self.bar {
+                    // From here on the bar is where the user puts it.
+                    bar.lift = 0.0;
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+            }
+            Action::Help(kind) => {
+                self.ask_in_call(kind);
+                // The answer is written under the head of the bar, or why there is none.
+                if (self.bar.is_some() || self.wants_bar) && self.hinting() != Hinting::Nobody {
+                    self.expand_bar(true);
+                }
+            }
             Action::HelpFromElsewhere => {
                 if !ctx.input(|input| input.viewport().focused.unwrap_or(true)) {
                     // The answer has to be seen, and the big window would cover the call.
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    self.set_mini(ctx, true);
+                    self.set_bar(ctx, true);
                 }
-                self.ask_in_call(talk::Kind::Now);
+                self.apply(Action::Help(talk::Kind::Now), ctx);
             }
             Action::StopHint => self.talk.iter_mut().for_each(Talk::stop),
             Action::Play(seconds) => transcript::play(self, seconds),
@@ -788,8 +856,8 @@ impl EchoApp {
             }
             Action::OpenProject(id) => {
                 if let Some(folder) = self.meta.folder(&id).cloned() {
-                    // There is no room for it in the small window.
-                    self.set_mini(ctx, false);
+                    // There is no room for it in the bar.
+                    self.set_bar(ctx, false);
                     self.project_window = Some(ProjectWindow::open(folder, &self.library, ctx));
                 }
             }
@@ -825,8 +893,8 @@ impl EchoApp {
                     self.ai.look_again(ctx, &self.settings);
                 }
                 if section.is_some() {
-                    // There is no room for them in the small window.
-                    self.set_mini(ctx, false);
+                    // There is no room for them in the bar.
+                    self.set_bar(ctx, false);
                 }
                 self.settings_section = section;
             }
@@ -1305,17 +1373,18 @@ impl EchoApp {
         }
     }
 
-    /// A small window in the corner, above all others, or the usual one.
-    fn set_mini(&mut self, ctx: &Context, on: bool) {
-        const MINI: Vec2 = vec2(400.0, 620.0);
+    /// Makes the window the control bar of the call: narrow, without the frame of the system, above all other
+    /// windows, and where it was left the last time. Or gives the usual window back, exactly as it was.
+    fn set_bar(&mut self, ctx: &Context, on: bool) {
         let send = |command| ctx.send_viewport_cmd(command);
-        self.wants_mini = false;
-        if on && self.mini.is_none() {
+        self.wants_bar = false;
+        // It is the bar of a running call, and of nothing else.
+        if on && self.bar.is_none() && self.live.is_some() {
             let window = ctx.input(|input| input.viewport().clone());
             if window.fullscreen == Some(true) {
                 // The system takes a moment for it and would forget everything else that it is told now.
                 send(ViewportCommand::Fullscreen(false));
-                self.wants_mini = true;
+                self.wants_bar = true;
                 return;
             }
             let maximized = window.maximized == Some(true);
@@ -1323,24 +1392,169 @@ impl EchoApp {
                 send(ViewportCommand::Maximized(false));
             }
             let size = if maximized { SIZE } else { ctx.content_rect().size() };
-            self.mini = Some(Before { size, position: window.outer_rect.map(|window| window.min), maximized });
-            send(ViewportCommand::MinInnerSize(vec2(330.0, 420.0)));
-            send(ViewportCommand::InnerSize(MINI));
-            if let Some(window) = window.outer_rect {
-                // In the corner of the big window, so it stays on the same screen.
-                send(ViewportCommand::OuterPosition(pos2((window.right() - MINI.x).max(window.left()), window.top())));
+            // Places are kept the way the system counts them: the bar may be left on a display where a point of
+            // egui is another number of pixels, and the big window has to find its way back from there.
+            let per_point = self.units.per_point(ctx);
+            let before = Before { size, position: window.outer_rect.map(|window| window.min * per_point), maximized };
+            // The first time it stands in the corner of the big window, so it is on the same screen.
+            let corner = |window: Rect| pos2((window.right() - bar::WIDTH).max(window.left()), window.top());
+            let safe = window.outer_rect.map(|window| corner(window) * per_point);
+            let place = self.settings.bar.place.map(|[x, y]| pos2(x, y));
+            let remembered = place.filter(|place| place.x.is_finite() && place.y.is_finite());
+            send(ViewportCommand::Decorations(false));
+            send(ViewportCommand::Resizable(false));
+            send(ViewportCommand::MinInnerSize(vec2(bar::WIDTH, bar::HEAD)));
+            // A closed bar. An open one finds out how high it is when it is drawn, and the window follows.
+            send(ViewportCommand::InnerSize(vec2(bar::WIDTH, bar::HEAD)));
+            let corner = remembered.or(safe);
+            if let Some(corner) = corner {
+                send(ViewportCommand::OuterPosition(corner / per_point));
             }
             send(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-        } else if !on && let Some(before) = self.mini.take() {
+            // Only a window that was on a display can tell that it is on none now.
+            let is_proving = remembered.is_some() && window.monitor_size.is_some();
+            let (since, hints) = (ctx.input(|input| input.time), self.hints_to_read());
+            self.bar = Some(Bar {
+                before,
+                height: bar::HEAD,
+                has_news: false,
+                hints,
+                has_warned: false,
+                lift: 0.0,
+                corner,
+                safe,
+                since,
+                moved: since,
+                is_proving,
+            });
+        } else if !on && let Some(bar) = self.bar.take() {
+            self.remember_bar(&bar);
             send(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-            send(ViewportCommand::InnerSize(before.size));
+            send(ViewportCommand::Decorations(true));
+            send(ViewportCommand::Resizable(true));
+            send(ViewportCommand::InnerSize(bar.before.size));
             send(ViewportCommand::MinInnerSize(MIN_SIZE));
-            if let Some(position) = before.position {
-                send(ViewportCommand::OuterPosition(position));
+            if let Some(position) = bar.before.position {
+                send(ViewportCommand::OuterPosition(position / self.units.per_point(ctx)));
             }
-            if before.maximized {
+            if bar.before.maximized {
                 send(ViewportCommand::Maximized(true));
             }
+        }
+    }
+
+    /// The next bar stands where this one was left.
+    fn remember_bar(&mut self, bar: &Bar) {
+        let place = bar.home().filter(|home| home.x.is_finite() && home.y.is_finite()).map(|home| [home.x, home.y]);
+        if place.is_some() && place != self.settings.bar.place {
+            self.settings.bar.place = place;
+            self.save_settings();
+        }
+    }
+
+    /// Opens the bar or closes it, and the next bar begins the same way.
+    fn expand_bar(&mut self, open: bool) {
+        if open && let Some(bar) = &mut self.bar {
+            // Whoever opens the bar sees the hint that has come.
+            bar.has_news = false;
+        }
+        if self.settings.bar.expanded != open {
+            self.settings.bar.expanded = open;
+            self.save_settings();
+        }
+    }
+
+    /// Makes the window as high as what the bar shows.
+    fn fit_bar(&mut self, ctx: &Context, height: f32) {
+        let per_point = self.units.per_point(ctx);
+        let Some(bar) = &mut self.bar else { return };
+        let height = height.clamp(bar::HEAD, bar::MAX_HEIGHT);
+        if (height - bar.height).abs() < 0.5 {
+            return;
+        }
+        let (now, display) = ctx.input(|input| (input.time, input.viewport().monitor_size));
+        bar.height = height;
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(bar::WIDTH, height)));
+        // In the points of the display the bar is on, which is where its edges are known.
+        let Some(home) = bar.home().map(|home| home / per_point) else { return };
+        let place = bar::place(home, vec2(bar::WIDTH, height), display).unwrap_or(home);
+        (bar.lift, bar.corner, bar.moved) = ((home.y - place.y) * per_point, Some(place * per_point), now);
+        // Always said, also when the bar stays where it is. Windows keeps the upper left corner of a window that
+        // is told another size. Which corner a Mac keeps is not written down, and the head of the bar must not
+        // move away from under the pointer that has just opened it.
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(place));
+    }
+
+    /// How many hints of the running call can be seen.
+    fn hints_to_read(&self) -> usize {
+        self.talk.as_ref().map_or(0, |talk| talk.hints.iter().filter(|hint| hint.is_visible()).count())
+    }
+
+    /// What the bar has to notice also while nobody draws it: a hint that has come by itself, a side of the call
+    /// that is lost, and a place that is on no display any more.
+    fn follow_bar(&mut self, ctx: &Context) {
+        if self.bar.is_some() && self.live.is_none() {
+            // The call is over, and the bar has nothing left to show.
+            self.set_bar(ctx, false);
+        }
+        if self.bar.is_none() {
+            return;
+        }
+        let (hints, per_point) = (self.hints_to_read(), self.units.per_point(ctx));
+        let is_open = self.settings.bar.expanded;
+        let tracks = self.live.as_ref().map(|live| [live.call, live.microphone]);
+        let is_lost = tracks.is_some_and(|tracks| tracks.iter().flatten().any(|track| track.lost));
+        let Some(bar) = &mut self.bar else { return };
+
+        // A hint that is asked for opens the bar. One more in a closed bar has come by itself, because the others
+        // have asked something. It lights a sign and opens nothing: whoever is talking decides when to read.
+        if hints > bar.hints && !is_open {
+            bar.has_news = true;
+        }
+        bar.hints = hints;
+        // The one thing that opens the bar unasked: a part of the call is not being recorded any more.
+        let warns = is_lost && !bar.has_warned;
+        bar.has_warned = is_lost;
+
+        let (now, window) = ctx.input(|input| (input.time, input.viewport().clone()));
+        if let Some(seen) = window.outer_rect.map(|window| window.min * per_point) {
+            /// How long a system may take to move a window. Until then it names the old place, and the bar is
+            /// where Echo has told it to be: otherwise the next change of its height would send it back there.
+            const PATIENCE: f64 = 0.5;
+            let is_there = bar.corner.is_none_or(|told| told.distance(seen) < 1.0);
+            if is_there || now - bar.moved > PATIENCE {
+                bar.corner = Some(seen);
+            }
+        }
+        let is_gone = match bar.home() {
+            Some(home) if bar.is_proving && now > bar.since => {
+                // A second is enough for the system to say where the window has ended up.
+                bar.is_proving = now - bar.since < 1.0;
+                bar::place(home / per_point, vec2(bar::WIDTH, bar.height), window.monitor_size).is_none()
+            }
+            _ => false,
+        };
+        if is_gone {
+            // The display it stood on is not there any more. The corner of the big window surely is.
+            (bar.is_proving, bar.lift, bar.corner, bar.moved) = (false, 0.0, bar.safe, now);
+            if let Some(safe) = bar.safe {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(safe / per_point));
+            }
+            self.settings.bar.place = None;
+            self.save_settings();
+        }
+        if warns {
+            self.expand_bar(true);
+        }
+    }
+
+    /// Asks the system to keep the window out of a shared screen, or not to. The bar and the big window have a
+    /// setting each, and the window is told only when the answer changes.
+    fn hide_from_sharing(&mut self, ctx: &Context) {
+        let wanted = if self.bar.is_some() { self.settings.bar.hide } else { self.settings.hide_window };
+        if wanted != self.is_hidden {
+            self.is_hidden = wanted;
+            ctx.send_viewport_cmd(ViewportCommand::ContentProtected(wanted));
         }
     }
 
@@ -1359,8 +1573,8 @@ impl EchoApp {
     /// Moves a call along as its devices open and its files close.
     fn follow_call(&mut self, ctx: &Context) {
         const SOON: Duration = Duration::from_millis(50);
-        if self.wants_mini && ctx.input(|input| input.viewport().fullscreen != Some(true)) {
-            self.set_mini(ctx, self.call.is_some());
+        if self.wants_bar && ctx.input(|input| input.viewport().fullscreen != Some(true)) {
+            self.set_bar(ctx, self.call.is_some());
         }
         let next = match self.call.take() {
             None => return,
@@ -1409,7 +1623,7 @@ impl EchoApp {
                 live.update(&recorder);
                 if let Some(talk) = &mut self.talk {
                     let is_visible = ctx.input(|input| input.viewport().visible().unwrap_or(true));
-                    let is_watched = is_visible && self.mini.is_none() && self.mode == Mode::Live;
+                    let is_watched = is_visible && self.bar.is_none() && self.mode == Mode::Live;
                     talk.update(live.elapsed, self.settings.ai.auto_hints, is_watched);
                     if !talk.is_connected() {
                         self.hotkey = None;
@@ -1587,6 +1801,9 @@ impl eframe::App for EchoApp {
         const PATIENCE: Duration = Duration::from_secs(1);
         /// For all files together. A PDF of a long call takes less than a second, a disk on a network a little more.
         const EXPORT_PATIENCE: Duration = Duration::from_secs(3);
+        if let Some(bar) = self.bar.take() {
+            self.remember_bar(&bar);
+        }
         // curl is stopped. What has arrived stays, and the next download goes on from there.
         self.download = None;
         for session in &self.sessions {

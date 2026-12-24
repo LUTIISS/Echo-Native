@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use echo_core::settings::{AiSettings, Models, Navigation, Settings, default_library_dir};
+use echo_core::settings::{AiSettings, BarSettings, Models, Navigation, Settings, default_library_dir};
 
 /// The file of a user who has changed everything, as version 0.2.0 writes it.
 const WRITTEN_BY_0_2_0: &str = r#"{
@@ -52,6 +52,9 @@ fn everything_changed() -> Settings {
         setup_done: false,
         // Nor could the navigation be moved. It is where the new window has it by itself.
         navigation: Navigation::Left,
+        // And it had no control bar: that one begins as a new computer has it, and the window is not hidden.
+        bar: BarSettings::default(),
+        hide_window: false,
         ai: AiSettings {
             service: Some("Ollama".into()),
             models: BTreeMap::from([
@@ -127,6 +130,9 @@ fn a_new_computer_starts_with_these() {
     assert!(settings.ui_language.is_none() && settings.language.is_none() && settings.dark.is_none());
     assert!(settings.microphone.is_none() && settings.call_app.is_none() && settings.call_folder.is_none());
     assert_eq!(settings.navigation, Navigation::Left);
+    // The bar of a call asks to be kept out of a shared screen, the window of Echo does not.
+    assert_eq!(settings.bar, BarSettings { place: None, expanded: false, hide: true });
+    assert!(!settings.hide_window);
     assert_eq!(settings.library_dir(), default_library_dir());
     assert!(default_library_dir().ends_with(PathBuf::from("Documents").join("EchoTranscripts")));
     assert!(!dir.path().join("Нет такой папки").exists(), "reading settings makes no files");
@@ -222,4 +228,51 @@ fn one_choice_that_cannot_be_read_does_not_cost_the_others() {
     let read = Settings::load(&path);
     assert_eq!(read.ai.address, None);
     assert_eq!((read.ai.service.as_deref(), read.library_dir), (Some("Ollama"), whole.library_dir));
+}
+
+/// The control bar of a call is found where it was left, and as it was left: open or closed, hidden from a shared
+/// screen or not. A file from before the bar, or one with a place that is no place, begins like a new computer.
+#[test]
+fn the_bar_of_a_call_is_kept_as_it_was_left_and_an_old_file_has_it_as_a_new_computer() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    assert!(!WRITTEN_BY_0_2_0.contains("bar") && !WRITTEN_BY_0_2_0.contains("hideWindow"), "the old file knows none");
+    fs::write(&file, WRITTEN_BY_0_2_0).unwrap();
+    let mut settings = Settings::load(&file);
+    assert_eq!((settings.bar.clone(), settings.hide_window), (BarSettings::default(), false));
+
+    settings.bar = BarSettings { place: Some([1180.5, 64.0]), expanded: true, hide: false };
+    settings.hide_window = true;
+    settings.save(&file).unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    // Under names that the next version can rely on.
+    assert_eq!(written["bar"], serde_json::json!({"place": [1180.5, 64.0], "expanded": true, "hide": false}));
+    assert_eq!(written["hideWindow"], true);
+    assert_eq!(Settings::load(&file), settings);
+
+    // One part of the bar that cannot be read falls back alone. The rest of the bar and of the file stays.
+    type Lost = Box<dyn Fn(&mut Settings)>;
+    let cases: [(&str, &str, Lost); 5] = [
+        ("[1180.5, 64.0]", "\"top right\"", Box::new(|settings| settings.bar.place = None)),
+        ("[1180.5, 64.0]", "[1180.5]", Box::new(|settings| settings.bar.place = None)),
+        ("[1180.5, 64.0]", "[null, null]", Box::new(|settings| settings.bar.place = None)),
+        ("\"expanded\": true", "\"expanded\": \"yes\"", Box::new(|settings| settings.bar.expanded = false)),
+        ("\"hide\": false", "\"hide\": 0", Box::new(|settings| settings.bar.hide = true)),
+    ];
+    let good = String::from_utf8(fs::read(&file).unwrap()).unwrap();
+    for (written, odd, expected) in cases {
+        let spaced = good.replace("[\n      1180.5,\n      64.0\n    ]", "[1180.5, 64.0]");
+        assert!(spaced.contains(written), "{written} in {spaced}");
+        fs::write(&file, spaced.replace(written, odd)).unwrap();
+        let mut wanted = settings.clone();
+        expected(&mut wanted);
+        assert_eq!(Settings::load(&file), wanted, "after {odd}");
+    }
+    // A bar that is something else altogether by now, and a switch that is no switch.
+    fs::write(&file, good.replace("\"hideWindow\": true", "\"hideWindow\": \"always\"")).unwrap();
+    assert_eq!(Settings::load(&file), Settings { hide_window: false, ..settings.clone() });
+    let without_bar = serde_json::json!({"dark": true, "bar": [1, 2], "useGpu": false});
+    fs::write(&file, without_bar.to_string()).unwrap();
+    let expected = Settings { dark: Some(true), use_gpu: false, ..Settings::default() };
+    assert_eq!(Settings::load(&file), expected);
 }

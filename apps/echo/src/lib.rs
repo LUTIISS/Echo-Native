@@ -3,6 +3,7 @@
 pub mod ai;
 mod ai_settings;
 pub mod app;
+pub mod bar;
 mod call_screen;
 mod chooser;
 mod drop_zone;

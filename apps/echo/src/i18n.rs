@@ -205,6 +205,10 @@ strings! {
     all_in_memory, connect_documents, choose_folder_first, folder_actions, back,
     // The row under the head of the hints: which model writes them, and what it knows besides the call.
     hints_model, models_loading, knows, knows_both, knows_only_call, calls_count, project_knowledge,
+    // The control bar of a call: its buttons, its handle, what it says before the first hint, and the switches
+    // that ask the system to keep it and the window of Echo out of a shared screen.
+    bar_expand, bar_collapse, bar_expand_news, bar_handle, bar_empty, bar_empty_key, hide_from_sharing,
+    bar_shown_anyway, screen_sharing, hide_bar, hide_window, both_shown_anyway, stop_call,
 }
 
 /// Spoken languages offered for transcription, by Whisper's codes.

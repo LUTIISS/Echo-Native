@@ -1,4 +1,4 @@
-//! A call as the window sees it: how it starts, what it warns about, how it ends, and what the small window does.
+//! A call as the window sees it: how it starts, what it warns about, and how it ends. Its control bar is in `bar.rs`.
 
 mod common;
 
@@ -10,14 +10,16 @@ use echo::EchoApp;
 use echo::app::{Action, Call, Mode, View};
 use echo::record::Live;
 use echo::settings_window::Section;
-use echo::talk::{self, Kind, Talk};
+use echo::talk::{self, Hint, Kind, Talk};
+use echo_ai::chat::Problem;
 use echo_capture::{Denied, TrackStatus};
 use echo_core::Recording;
 use echo_core::library::new_recording_dir;
 use echo_core::live::{self, Text};
 use echo_core::tools::Tools;
 use echo_core::{Segment, Speaker};
-use egui::{ViewportCommand, WindowLevel, vec2};
+use egui::ViewportCommand;
+use egui_kittest::kittest::Queryable as _;
 
 /// A call that has been asked for and whose devices are still being opened. The other end decides how it goes on.
 fn starting(screen: &mut Screen) -> mpsc::Sender<anyhow::Result<(Recording, echo_capture::Recorder)>> {
@@ -132,12 +134,16 @@ fn closing_the_window_never_ends_a_call_without_a_question() {
     screen.click_last("Отмена");
     assert!(screen.app().call.is_some());
 
-    // The same from the small window, where there is little room for a question.
+    // The control bar has no room for a question, so the big window comes back to ask it.
     screen.app().live = Some(talking(30));
-    screen.act(Action::SetMini(true));
+    screen.act(Action::SetBar(true));
+    assert!(screen.app().bar.is_some() && screen.size() == egui::vec2(324.0, 48.0));
     let commands = screen.close();
     assert!(commands.contains(&ViewportCommand::CancelClose), "{commands:?}");
+    assert!(screen.app().bar.is_none() && screen.size() == egui::vec2(1300.0, 750.0), "{:?}", screen.size());
     assert!(screen.has("Закрыть") && screen.shows("Идёт запись"));
+    screen.click_last("Отмена");
+    assert!(screen.app().call.is_some());
 }
 
 #[test]
@@ -174,92 +180,6 @@ fn a_silent_side_is_noticed_and_a_lost_track_at_once() {
     screen.settle();
     assert!(screen.shows("Одна из дорожек больше не записывается"));
     assert!(!screen.has("Открыть настройки системы"), "a permission is not what is missing");
-}
-
-fn level(commands: &[ViewportCommand]) -> Option<WindowLevel> {
-    commands.iter().rev().find_map(|command| match command {
-        ViewportCommand::WindowLevel(level) => Some(*level),
-        _ => None,
-    })
-}
-
-#[test]
-fn the_small_window_stays_above_the_call_and_gives_the_big_one_back() {
-    let mut screen = quiet();
-    let _sender = starting(&mut screen);
-    screen.app().live = Some(talking(30));
-    screen.set_window(|window| {
-        window.outer_rect = Some(egui::Rect::from_min_size(egui::pos2(100.0, 50.0), vec2(1300.0, 780.0)))
-    });
-
-    let commands = screen.commands_after(|screen| screen.app().act(Action::SetMini(true)));
-    assert_eq!(level(&commands), Some(WindowLevel::AlwaysOnTop), "{commands:?}");
-    assert!(commands.contains(&ViewportCommand::InnerSize(vec2(400.0, 620.0))));
-    assert!(
-        commands.contains(&ViewportCommand::OuterPosition(egui::pos2(1000.0, 50.0))),
-        "in its own corner: {commands:?}"
-    );
-    assert!(screen.app().mini.is_some());
-    // Asked twice, it stays as it is, and does not forget where the big window was.
-    let commands = screen.commands_after(|screen| screen.app().act(Action::SetMini(true)));
-    assert!(commands.is_empty(), "{commands:?}");
-
-    let commands = screen.commands_after(|screen| screen.app().act(Action::SetMini(false)));
-    assert_eq!(level(&commands), Some(WindowLevel::Normal));
-    assert!(commands.contains(&ViewportCommand::InnerSize(vec2(1300.0, 750.0))), "{commands:?}");
-    assert!(commands.contains(&ViewportCommand::OuterPosition(egui::pos2(100.0, 50.0))));
-    assert!(commands.contains(&ViewportCommand::MinInnerSize(echo::app::MIN_SIZE)));
-    assert!(screen.app().mini.is_none());
-
-    // The settings do not fit into the small window, so they bring the big one back.
-    screen.act(Action::SetMini(true));
-    screen.act(Action::OpenSettings(Some(Section::General)));
-    assert!(screen.app().mini.is_none() && screen.app().settings_section == Some(Section::General));
-}
-
-#[test]
-fn a_window_that_fills_the_screen_leaves_it_before_it_becomes_small() {
-    let mut screen = quiet();
-    let _sender = starting(&mut screen);
-    screen.app().live = Some(talking(30));
-
-    screen.set_window(|window| window.maximized = Some(true));
-    let commands = screen.commands_after(|screen| screen.app().act(Action::SetMini(true)));
-    assert!(commands.contains(&ViewportCommand::Maximized(false)), "{commands:?}");
-    let commands = screen.commands_after(|screen| screen.app().act(Action::SetMini(false)));
-    assert_eq!(commands.last(), Some(&ViewportCommand::Maximized(true)), "{commands:?}");
-    screen.set_window(|window| window.maximized = Some(false));
-
-    // macOS takes a moment to leave the full screen, and forgets everything else it is told in that time.
-    screen.set_window(|window| window.fullscreen = Some(true));
-    let commands = screen.commands_after(|screen| screen.app().act(Action::SetMini(true)));
-    assert_eq!(commands, [ViewportCommand::Fullscreen(false)]);
-    assert!(screen.app().mini.is_none(), "not yet");
-    screen.settle();
-    assert!(screen.app().mini.is_none(), "still on the full screen");
-    let commands = screen.commands_after(|screen| screen.set_window(|window| window.fullscreen = Some(false)));
-    assert_eq!(level(&commands), Some(WindowLevel::AlwaysOnTop), "{commands:?}");
-    assert!(screen.app().mini.is_some());
-}
-
-/// The key for hints is pressed while the browser is in front. The answer has to be seen there.
-#[test]
-fn a_hint_asked_for_from_another_program_comes_in_the_small_window() {
-    let mut screen = quiet();
-    let _sender = starting(&mut screen);
-    screen.app().live = Some(talking(30));
-    screen.set_window(|window| window.focused = Some(false));
-    let commands = screen.commands_after(|screen| screen.app().act(Action::HelpFromElsewhere));
-    assert!(commands.contains(&ViewportCommand::Minimized(false)), "{commands:?}");
-    assert_eq!(level(&commands), Some(WindowLevel::AlwaysOnTop));
-    assert!(screen.app().mini.is_some());
-
-    // With Echo in front nothing has to move.
-    let mut screen = quiet();
-    let _sender = starting(&mut screen);
-    screen.app().live = Some(talking(30));
-    let commands = screen.commands_after(|screen| screen.app().act(Action::HelpFromElsewhere));
-    assert!(commands.is_empty() && screen.app().mini.is_none(), "{commands:?}");
 }
 
 /// A call with text and a connected model, but without a recorder: the test says what is heard.
@@ -323,6 +243,77 @@ fn an_answer_can_be_stopped_and_the_next_question_is_still_answered() {
     screen.app().act(Action::StopHint);
     screen.settle();
     assert_eq!(hints(screen.app()).len(), 2);
+}
+
+/// What was asked and when is painted above every hint, and so is the reason why no hint comes. Whoever listens
+/// to the screen has to find them too.
+#[test]
+fn what_was_asked_when_and_why_no_hint_comes_can_be_heard() {
+    let mut screen = Screen::new(true);
+    connected(&mut screen);
+    let heard =
+        Hint::for_test(Kind::Heard("А сколько это будет стоить?".into()), 706.0, "От 120 тысяч.", talk::State::Done);
+    let asked = Hint::for_test(Kind::Now, 748.0, "Спросите про сроки.", talk::State::Done);
+    screen.app().mode = Mode::Live;
+    screen.app().live = Some(talking(754));
+    screen.app().talk = Some(Talk::for_test(Text { is_ready: true, ..Text::default() }, vec![heard, asked], None));
+    screen.settle();
+    // On the screen of the call: the question of the others, the button of the user, and the time of each.
+    for said in ["А сколько это будет стоить?", "11:46", "Что сказать сейчас", "12:28"]
+    {
+        assert!(screen.has(said), "{said}");
+    }
+    let (question, time, answer) = (
+        screen.harness.get_by_label("А сколько это будет стоить?").rect(),
+        screen.harness.get_by_label("11:46").rect(),
+        screen.harness.get_by_label("От 120 тысяч.").rect(),
+    );
+    assert!(question.right() <= time.left() && question.bottom() <= answer.top(), "where they are painted");
+    // The same in the control bar.
+    screen.act(Action::SetBar(true));
+    screen.act(Action::ExpandBar(true));
+    for said in ["А сколько это будет стоить?", "11:46", "Что сказать сейчас", "12:28"]
+    {
+        assert!(screen.has(said), "the bar: {said}");
+    }
+    screen.act(Action::SetBar(false));
+
+    // Nobody is signed in any more: the reason stands above the button that leads to the settings.
+    screen.app().talk.as_mut().unwrap().problem = Some(Problem::SignedOut);
+    screen.settle();
+    let why = screen.app().t().ai_signed_out.replace("{program}", "Claude Code");
+    assert!(screen.has(&why) && screen.has("Подключить"), "{why}");
+    // And nobody was ever connected.
+    screen.app().talk.as_mut().unwrap().problem = None;
+    screen.app().settings.ai.service = None;
+    screen.settle();
+    assert!(screen.has("Подключите нейросеть, и она будет подсказывать по ходу разговора."));
+}
+
+/// Cmd+Enter asks for a hint on the screen of a call. A window that lies above that screen keeps the keys: whoever
+/// writes about a project there must not set off a hint behind it.
+#[test]
+fn the_key_for_a_hint_asks_nothing_while_a_window_lies_above_the_call() {
+    let mut screen = with_hints();
+    screen.app().mode = Mode::Live;
+    screen.settle();
+    let press = |screen: &mut Screen| {
+        screen.harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+        screen.settle();
+    };
+    // The window of a project, and the settings.
+    for opens in [Action::OpenProject(common::id(901)), Action::OpenSettings(Some(Section::General))] {
+        screen.act(opens);
+        assert!(screen.app().project_window.is_some() || screen.app().settings_section.is_some());
+        press(&mut screen);
+        assert!(hints(screen.app()).is_empty(), "nothing was asked behind the window");
+        screen.app().project_window = None;
+        screen.act(Action::OpenSettings(None));
+    }
+    // With the call in front again, the key works.
+    press(&mut screen);
+    screen.wait("the answer", |app| hints(app).iter().any(|(_, state, _)| *state == talk::State::Done));
+    assert_eq!(hints(screen.app()), [(Kind::Now, talk::State::Done, ANSWER.to_owned())]);
 }
 
 /// The computer lost power in the middle of a call. The next start finds what is on disk, without being asked.

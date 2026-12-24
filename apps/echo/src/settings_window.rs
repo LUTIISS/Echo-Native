@@ -5,9 +5,10 @@ use egui::{Align2, Color32, Frame, Id, Modal, Rect, Stroke, StrokeKind, Ui, Vec2
 
 use crate::ai_settings;
 use crate::app::{Action, EchoApp, strip};
+use crate::bar::Hiding;
 use crate::i18n::{Language, SPOKEN};
 use crate::theme::{Weight, colors, font, icons, mono, radius};
-use crate::widgets::{self, Button, ButtonKind, clickable, icon_button, line, paint};
+use crate::widgets::{self, Button, ButtonKind, clickable, icon_button, line, paint, paragraph};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -94,10 +95,11 @@ fn window_content(app: &mut EchoApp, ui: &mut Ui, window: Rect, section: Section
     });
 }
 
-fn heading_row(ui: &mut Ui, text: &str) {
+/// Returns where the words stand.
+fn heading_row(ui: &mut Ui, text: &str) -> Rect {
     let row = strip(ui, 26.0);
     let text = line(ui, text, font(13.0, Weight::Semibold), colors(ui).foreground, row.width());
-    paint(ui.painter(), text, Align2::LEFT_CENTER, pos2(row.left() + 4.0, row.top() + 8.0));
+    paint(ui.painter(), text, Align2::LEFT_CENTER, pos2(row.left() + 4.0, row.top() + 8.0))
 }
 
 /// A card with one row per entry. `row` draws the right side of a row, and gets its place.
@@ -160,6 +162,36 @@ fn general(app: &mut EchoApp, ui: &mut Ui) {
             }
         }
     });
+    shared_screen(app, ui);
+}
+
+/// What Echo asks of the system while a screen is shared: to leave out the control bar of a call, and the window
+/// of Echo. Where the system does not do it, a note says what the others see.
+fn shared_screen(app: &mut EchoApp, ui: &mut Ui) {
+    let t = app.t();
+    ui.add_space(6.0);
+    // The name of the section is also in the list on the left. This one is nowhere else, so it is said.
+    let heading = heading_row(ui, &t.screen_sharing);
+    widgets::read_aloud(ui, heading, "shared screen", &t.screen_sharing);
+    card(ui, &[&t.hide_bar, &t.hide_window], |ui, index, place| {
+        let end = pos2(place.right(), place.center().y);
+        let (id, label, hidden) = match index {
+            0 => ("hide bar", &t.hide_bar, &mut app.settings.bar.hide),
+            _ => ("hide window", &t.hide_window, &mut app.settings.hide_window),
+        };
+        if let Some(on) = widgets::switch(ui, end, id, label, *hidden) {
+            *hidden = on;
+            app.act(Action::SaveSettings);
+        }
+    });
+    if app.hiding != Hiding::Kept {
+        let note = &t.both_shown_anyway;
+        let words =
+            paragraph(ui, note, font(12.0, Weight::Regular), colors(ui).secondary, ui.available_width() - 8.0, 17.0);
+        let row = strip(ui, words.size().y);
+        let place = paint(ui.painter(), words, Align2::LEFT_TOP, row.min + vec2(4.0, 0.0));
+        widgets::read_aloud(ui, place, "shown anyway", note);
+    }
 }
 
 fn storage(app: &mut EchoApp, ui: &mut Ui) {

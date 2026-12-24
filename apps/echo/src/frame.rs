@@ -4,13 +4,13 @@
 use echo_core::settings::Navigation;
 use egui::{Align2, Pos2, Rect, Response, Role, Sense, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2};
 
-use crate::app::{Action, EchoApp, Mode};
+use crate::app::{Action, EchoApp, Hinting, Mode};
 use crate::record::clock;
 use crate::settings_window::Section;
 use crate::talk::Kind;
 use crate::theme::{IconStyle, RECORDING, Weight, colors, font, frame as size, icons, mono, radius};
 use crate::widgets::{self, Button, ButtonKind, clickable, icon, icon_button, line, paint, pulse};
-use crate::{ai, chooser, sidebar};
+use crate::{chooser, sidebar};
 
 /// Draws the frame into `area` and returns the place that is left for the screen of the open mode.
 pub fn show(app: &mut EchoApp, ui: &mut Ui, area: Rect) -> Rect {
@@ -266,7 +266,7 @@ fn strip(app: &mut EchoApp, ui: &mut Ui) {
     let y = area.center().y;
 
     // Hints come only from a call that writes its text down and has a model to ask.
-    let hints = app.talk.as_ref().is_some_and(|talk| talk.problem.is_none()) && ai::service(&app.settings).is_some();
+    let hints = app.hinting() == Hinting::Ready;
     let buttons = widgets::inside(ui, area.shrink2(vec2(16.0, 0.0)), "buttons", |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -277,7 +277,7 @@ fn strip(app: &mut EchoApp, ui: &mut Ui) {
             let edge = Stroke::new(1.0, palette.border);
             ui.painter().rect(small, radius::MD, palette.surface_raised, edge, egui::StrokeKind::Inside);
             if icon_button(ui, small, icons::PICTURE_IN_PICTURE, 15.0, &t.on_top).clicked() {
-                app.act(Action::SetMini(true));
+                app.act(Action::SetBar(true));
             }
             if hints && Button::new(&t.hint_now, ButtonKind::Raised).small().icon(icons::SPARKLE).show(ui).clicked() {
                 // The answer is written on the screen of the call, so that is where the user is taken.

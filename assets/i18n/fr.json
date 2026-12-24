@@ -404,7 +404,7 @@
   "send": "Envoyer",
   "copyHint": "Copier",
   "stop": "Arrêter",
-  "onTop": "Petite fenêtre au premier plan",
+  "onTop": "Barre de contrôle au premier plan",
   "notOnTop": "Revenir à la fenêtre normale",
   "tabText": "Texte",
   "tabSummary": "Compte rendu",
@@ -493,5 +493,18 @@
   "knowsBoth": "connaît {documents} et {calls}",
   "knowsOnlyCall": "ne connaît que cet appel",
   "callsCount": "{n} {plural:appel|appels}",
-  "projectKnowledge": "Documents et mémoire du projet"
+  "projectKnowledge": "Documents et mémoire du projet",
+  "barExpand": "Déplier la barre",
+  "barCollapse": "Replier la barre",
+  "barExpandNews": "Déplier la barre : il y a une nouvelle suggestion",
+  "barHandle": "Glissez la barre. Un clic rouvre la fenêtre.",
+  "barEmpty": "Pas encore de suggestion. Cliquez sur « Aide-moi » ou écrivez une question.",
+  "barEmptyKey": "Pas encore de suggestion. Appuyez sur {key} ou écrivez une question.",
+  "hideFromSharing": "Masquer lors du partage d'écran",
+  "barShownAnyway": "Avec cette version de macOS, la barre reste visible quand vous partagez tout l'écran. Une fenêtre ou un onglet partagé ne la contient pas.",
+  "screenSharing": "Partage d'écran",
+  "hideBar": "Masquer la barre de contrôle",
+  "hideWindow": "Masquer la fenêtre d'Echo",
+  "bothShownAnyway": "Avec cette version de macOS, les deux restent visibles quand vous partagez tout l'écran. Une autre fenêtre ou un onglet partagé ne les contient pas.",
+  "stopCall": "Arrêter l'enregistrement"
 }

@@ -404,7 +404,7 @@
   "send": "Senden",
   "copyHint": "Kopieren",
   "stop": "Stoppen",
-  "onTop": "Kleines Fenster im Vordergrund",
+  "onTop": "Steuerleiste im Vordergrund",
   "notOnTop": "Zurück zum normalen Fenster",
   "tabText": "Text",
   "tabSummary": "Protokoll",
@@ -493,5 +493,18 @@
   "knowsBoth": "kennt {documents} und {calls}",
   "knowsOnlyCall": "kennt nur dieses Gespräch",
   "callsCount": "{n} {plural:Gespräch|Gespräche}",
-  "projectKnowledge": "Dokumente und Gedächtnis des Projekts"
+  "projectKnowledge": "Dokumente und Gedächtnis des Projekts",
+  "barExpand": "Leiste aufklappen",
+  "barCollapse": "Leiste einklappen",
+  "barExpandNews": "Leiste aufklappen: Es gibt einen neuen Hinweis",
+  "barHandle": "Leiste ziehen. Ein Klick holt das Fenster zurück.",
+  "barEmpty": "Noch keine Hinweise. „Hilf mir“ anklicken oder unten eine Frage stellen.",
+  "barEmptyKey": "Noch keine Hinweise. {key} drücken oder unten eine Frage stellen.",
+  "hideFromSharing": "Bei Bildschirmfreigabe verbergen",
+  "barShownAnyway": "In dieser macOS-Version ist die Leiste zu sehen, wenn Sie den ganzen Bildschirm teilen. In einem geteilten Fenster oder Tab erscheint sie nicht.",
+  "screenSharing": "Bildschirmfreigabe",
+  "hideBar": "Steuerleiste verbergen",
+  "hideWindow": "Echo-Fenster verbergen",
+  "bothShownAnyway": "In dieser macOS-Version sind beide zu sehen, wenn Sie den ganzen Bildschirm teilen. In einem anderen geteilten Fenster oder Tab erscheinen sie nicht.",
+  "stopCall": "Aufnahme stoppen"
 }

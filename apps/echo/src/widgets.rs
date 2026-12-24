@@ -156,6 +156,23 @@ pub fn chip_row(ui: &mut Ui, background: Color32, content: impl FnOnce(&mut Ui))
     }
 }
 
+/// What a pointer that rests on something is told, in a window as narrow as the control bar of a call. The words
+/// are as wide as the window lets them be, and go on in the next line: the hover text of egui is laid out for a
+/// wide window, and the edge of a narrow one would cut it. Whoever listens to the screen hears the words after the
+/// name, as with egui's own.
+pub fn hover_text(response: Response, text: &str) -> Response {
+    /// The frame around the words, and a little air to the edges of the window.
+    const AROUND: f32 = 24.0;
+    let ctx = &response.ctx;
+    let width = (ctx.content_rect().width() - AROUND).min(ctx.global_style().spacing.tooltip_width);
+    ctx.accesskit_node_builder(response.id, |node| node.set_description(text));
+    egui::Tooltip::for_enabled(&response).width(width).show(|ui| {
+        ui.set_max_width(width);
+        ui.add(egui::Label::new(text));
+    });
+    response
+}
+
 /// Gives a painted text a place in the tree that screen readers walk through. Painting alone is silent, and a
 /// warning that only eyes can find is no warning for everybody. Returns that place, for a tooltip.
 pub fn read_aloud(ui: &Ui, rect: Rect, id: impl egui::AsIdSalt, text: &str) -> Response {
@@ -180,6 +197,69 @@ pub fn row_icon_button(ui: &Ui, rect: Rect, row: &str, glyph: &str, size: f32, l
     let color = blend(palette.secondary, palette.foreground, state.hover);
     icon(ui.painter(), rect.center(), glyph, size * state.icon_scale(), IconStyle::Bold, color);
     response.on_hover_text(label)
+}
+
+/// A square button with a sign on a ground of its own: what the head of the control bar is made of.
+pub struct Tile<'a> {
+    /// Under this name it stays the same button, with the focus on it, when its label changes.
+    pub id: &'a str,
+    /// `Primary` and `Destructive` are filled, every other kind is a quiet tile.
+    pub kind: ButtonKind,
+    /// The sign. Without one it is the square that stops something.
+    pub glyph: Option<&'a str>,
+    pub label: &'a str,
+    /// What a pointer that rests on it is told.
+    pub hint: &'a str,
+    /// A dot in its corner: something has happened that the button leads to. It has a ring in the color of the
+    /// control bar around it.
+    pub has_news: bool,
+}
+
+impl Tile<'_> {
+    pub const SIZE: f32 = 32.0;
+
+    pub fn show(self, ui: &Ui, rect: Rect) -> Response {
+        let palette = colors(ui);
+        let response = ui.interact(rect, ui.scope_id().with(("tile", self.id)), Sense::click());
+        let response = response.on_hover_cursor(CursorIcon::PointingHand);
+        let state = feedback(ui, &response);
+        let (fill, edge, sign) = match self.kind {
+            ButtonKind::Primary => {
+                let fill = blend(palette.foreground, palette.canvas, state.hover * 0.12);
+                (fill, fill, palette.background)
+            }
+            ButtonKind::Destructive => {
+                let fill = blend(palette.destructive, Color32::WHITE, state.hover * 0.1);
+                (fill, fill, Color32::WHITE)
+            }
+            ButtonKind::Outline | ButtonKind::Quiet | ButtonKind::Raised => (
+                blend(palette.surface_raised, palette.highlight, state.hover * 0.6),
+                blend(palette.border, palette.border_strong, state.hover),
+                palette.foreground,
+            ),
+        };
+        let shrunk = rect.shrink2(rect.size() * 0.015 * state.press);
+        ui.painter().rect(shrunk, radius::LG, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
+        match self.glyph {
+            Some(glyph) => icon(ui.painter(), rect.center(), glyph, 16.0 * state.icon_scale(), IconStyle::Bold, sign),
+            None => {
+                let square = Rect::from_center_size(rect.center(), Vec2::splat(10.0 * state.icon_scale()));
+                ui.painter().rect_filled(square, 2.0, sign);
+            }
+        }
+        if self.has_news {
+            // On the corner, with a ring in the color of the bar, so that it is a dot and not a part of the tile.
+            let center = rect.right_top() + vec2(-3.0, 3.0);
+            ui.painter().circle_filled(center, 6.0, palette.chrome);
+            ui.painter().circle_filled(center, 4.0, palette.foreground);
+        }
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, self.label));
+        if response.has_focus() {
+            let ring = Stroke::new(2.0, palette.secondary);
+            ui.painter().rect_stroke(rect.expand(2.0), radius::XL, ring, StrokeKind::Middle);
+        }
+        hover_text(response, self.hint)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

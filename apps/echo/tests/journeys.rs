@@ -111,6 +111,54 @@ fn a_call_from_the_first_click_to_its_summary() {
     assert!(screen.app().call.is_none() && screen.app().talk.is_none() && screen.app().live.is_none());
 }
 
+/// The same call the way it is usually held: the browser is in front, and Echo is its control bar. The recorder,
+/// the text and the model go on behind it, and the bar is where the hint is asked for, read, and the call stopped.
+#[test]
+fn a_call_held_through_its_control_bar_from_the_first_click_to_the_library() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("whisper-live-says"), "Мы посмотрели ваше предложение.\nХорошо.\n").unwrap();
+    let mut screen = Screen::with_tools(true, tools(dir.path()));
+    connected(&mut screen);
+    screen.app().recorder = Recorder::start_made_up;
+    screen.begin_call();
+
+    // The window becomes the bar: its head, and nothing else.
+    screen.click("Пульт поверх остальных окон");
+    assert!(screen.app().bar.is_some() && screen.size() == egui::vec2(324.0, 48.0));
+    assert!(screen.has("Вернуть обычное окно") && screen.has("Подсказать") && screen.has("Остановить запись"));
+    // The recording goes on, and the head goes on showing it: both sides are heard, and the time runs.
+    screen.wait("both sides", |app| {
+        let live = app.live.as_ref().unwrap();
+        live.call.is_some_and(|track| track.heard) && live.microphone.is_some_and(|track| track.heard)
+    });
+    screen.wait("the text", |app| app.talk.as_ref().unwrap().text.phrases.len() >= 2);
+    // The time in the head is the time of the recorder: it has left its first second behind.
+    screen.wait_for("the time to run", |screen| screen.shows("Идёт запись, ") && !screen.has("Идёт запись, 00:00"));
+    assert!(screen.has("Развернуть пульт"), "nobody has asked anything, and nothing has opened");
+
+    // Its button asks, the bar opens, and the answer is written into it while the call goes on.
+    screen.click("Подсказать");
+    assert!(screen.has("Свернуть пульт") && screen.has("Что сказать сейчас"));
+    screen.wait_for("the answer", |screen| screen.shows("Всё решили"));
+    assert!(screen.size().y > 150.0 && screen.has("Скопировать"), "{:?}", screen.size());
+    assert!(matches!(screen.app().call, Some(Call::Running(..))), "and the call is still being recorded");
+
+    // The red button ends the call. The big window is back, and the call goes on to the library with its hint.
+    screen.click("Остановить запись");
+    assert!(screen.app().bar.is_none() && screen.size() == egui::vec2(1300.0, 750.0));
+    screen.wait("the entry", |app| matches!(app.view(), View::Entry(_)));
+    screen.wait("the exact text and the summary", |app| {
+        app.sessions.is_empty() && app.entries.first().is_some_and(|entry| entry.summary.is_some())
+    });
+    let call = newest(&mut screen);
+    assert!(call.is_meeting() && call.segments.len() == 2, "{:?}", call.segments);
+    assert_eq!(call.notes.len(), 1, "the hint that was asked for in the bar is kept with the call");
+    assert_eq!(call.notes[0].answer, ANSWER);
+    assert!(screen.app().call.is_none() && screen.app().talk.is_none() && screen.app().live.is_none());
+    // The next call begins with its bar as this one was left: open.
+    assert!(screen.app().settings.bar.expanded);
+}
+
 /// A project remembers its calls for the model of the next one. What the user has taken out of that memory never
 /// reaches a model. The stand-in for Claude Code says back what it was told, word for word.
 #[test]

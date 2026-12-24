@@ -404,7 +404,7 @@
   "send": "Send",
   "copyHint": "Copy",
   "stop": "Stop",
-  "onTop": "Small window on top",
+  "onTop": "Control bar on top",
   "notOnTop": "Back to the normal window",
   "tabText": "Text",
   "tabSummary": "Notes",
@@ -493,5 +493,18 @@
   "knowsBoth": "knows {documents} and {calls}",
   "knowsOnlyCall": "knows only this call",
   "callsCount": "{n} {plural:call|calls}",
-  "projectKnowledge": "Documents and memory of the project"
+  "projectKnowledge": "Documents and memory of the project",
+  "barExpand": "Expand the bar",
+  "barCollapse": "Collapse the bar",
+  "barExpandNews": "Expand the bar: there is a new hint",
+  "barHandle": "Drag the bar. Click to bring back the window.",
+  "barEmpty": "No hints yet. Press \"Help me\" above or type a question below.",
+  "barEmptyKey": "No hints yet. Press {key} or type a question below.",
+  "hideFromSharing": "Hide from screen sharing",
+  "barShownAnyway": "On this version of macOS the bar is visible when you share the whole screen. A shared window or tab does not include it.",
+  "screenSharing": "Screen sharing",
+  "hideBar": "Hide the control bar",
+  "hideWindow": "Hide the Echo window",
+  "bothShownAnyway": "On this version of macOS both are visible when you share the whole screen. Another shared window or tab does not include them.",
+  "stopCall": "Stop recording"
 }

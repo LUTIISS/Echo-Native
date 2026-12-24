@@ -159,6 +159,16 @@ fn parse_time(text: &str) -> Option<f64> {
 
 /// Shows a text, and returns what was clicked.
 pub fn show(ui: &mut Ui, text: &str, size: f32) -> Option<Click> {
+    show_spaced(ui, text, size, 1.5)
+}
+
+/// Like [`show`], on lines of a given height: where a mockup says how far apart they are.
+pub fn show_on_lines(ui: &mut Ui, text: &str, size: f32, line_height: f32) -> Option<Click> {
+    show_spaced(ui, text, size, line_height / size)
+}
+
+/// `spacing` is the height of a line, counted in sizes of its letters. A heading is larger, and so is its line.
+fn show_spaced(ui: &mut Ui, text: &str, size: f32, spacing: f32) -> Option<Click> {
     const GUTTER: f32 = 20.0;
     let palette = colors(ui);
     let mut clicked = None;
@@ -177,7 +187,8 @@ pub fn show(ui: &mut Ui, text: &str, size: f32) -> Option<Click> {
         let is_done = block.kind == Kind::Task(true);
         let color = if is_done { palette.secondary } else { palette.foreground };
         let width = ui.available_width() - indent;
-        let (job, times) = layout(ui, &spans(block.text), size, weight, color, width);
+        let look = Look { size, weight, color, line_height: (size * spacing).round() };
+        let (job, times) = layout(ui, &spans(block.text), &look, width);
         let galley = ui.painter().layout_job(job.clone());
         let row = strip(ui, galley.size().y);
         let place = row.with_min_x(row.left() + indent);
@@ -228,15 +239,17 @@ fn check_box(ui: &Ui, rect: Rect, block: &Block, done: bool) -> bool {
     response.clicked()
 }
 
-/// The laid out line, and which of its letters belong to a moment.
-fn layout(
-    ui: &Ui,
-    spans: &[Span],
+/// How the words of a block are set.
+struct Look {
     size: f32,
     weight: Weight,
     color: Color32,
-    width: f32,
-) -> (LayoutJob, Vec<(Range<usize>, f64)>) {
+    line_height: f32,
+}
+
+/// The laid out line, and which of its letters belong to a moment.
+fn layout(ui: &Ui, spans: &[Span], look: &Look, width: f32) -> (LayoutJob, Vec<(Range<usize>, f64)>) {
+    let Look { size, weight, color, line_height } = *look;
     let palette = colors(ui);
     let wrap = TextWrapping { max_width: width.max(1.0), ..TextWrapping::default() };
     let mut job = LayoutJob { wrap, ..LayoutJob::default() };
@@ -255,7 +268,7 @@ fn layout(
             background: if span.time.is_some() || span.code { palette.surface } else { Color32::TRANSPARENT },
             expand_bg: 2.0,
             italics: span.italic,
-            line_height: Some((size * 1.5).round()),
+            line_height: Some(line_height),
             valign: egui::Align::Center,
             ..TextFormat::default()
         };

@@ -46,12 +46,12 @@ fn main() -> eframe::Result {
     }
     echo::watchdog::start();
     let tools = Tools::find();
+    let hiding = echo::bar::Hiding::find();
     log::info!("Echo {} starts with {tools:?}", env!("CARGO_PKG_VERSION"));
     eframe::run_native(
         "Echo",
         options,
         Box::new(|cc| {
-            #[allow(unused_mut)]
             let mut app = match sandbox {
                 Some(dir) => {
                     let path = dir.join("settings.json");
@@ -60,6 +60,7 @@ fn main() -> eframe::Result {
                 }
                 None => EchoApp::new(&cc.egui_ctx, Some(data_dir().join("settings.json")), tools),
             };
+            app.hiding = hiding;
             #[cfg(target_os = "macos")]
             {
                 app.menu = Some(echo::menu::Menu::new(&cc.egui_ctx, app.language)?);

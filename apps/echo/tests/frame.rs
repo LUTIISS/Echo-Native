@@ -249,7 +249,7 @@ fn a_call_that_goes_on_is_shown_above_every_other_mode_and_leads_back_to_its_scr
             assert!(screen.said_of(STRIP).starts_with('0'), "the time: {}", screen.said_of(STRIP));
             let (strip, below) = (place(&screen, STRIP), place(&screen, inside));
             assert!(strip.bottom() <= below.top(), "{navigation:?}: the strip lies above {mode}");
-            let (stop, small) = (place(&screen, "Остановить"), place(&screen, "Мини-окно поверх остальных"));
+            let (stop, small) = (place(&screen, "Остановить"), place(&screen, "Пульт поверх остальных окон"));
             assert!(strip.right() < small.left() && small.right() < stop.left(), "{strip:?} {small:?} {stop:?}");
             assert!((stop.center().y - strip.center().y).abs() < 1.0 && stop.right() <= 1300.0 - 16.0);
             assert!(red(&mut screen, strip) > 20, "{navigation:?}: its dot");
@@ -260,17 +260,17 @@ fn a_call_that_goes_on_is_shown_above_every_other_mode_and_leads_back_to_its_scr
         assert_eq!(screen.app().view(), View::Live);
         assert!(!screen.has(STRIP) && screen.has("Остановить"));
 
-        // The small window, from any mode, as from the screen of the call.
+        // The control bar, from any mode, as from the screen of the call.
         screen.click("Записи");
         let commands =
-            screen.commands_after(|screen| screen.harness.get_by_label("Мини-окно поверх остальных").click());
+            screen.commands_after(|screen| screen.harness.get_by_label("Пульт поверх остальных окон").click());
         let level = commands.iter().rev().find_map(|command| match command {
             ViewportCommand::WindowLevel(level) => Some(*level),
             _ => None,
         });
         assert_eq!(level, Some(WindowLevel::AlwaysOnTop), "{commands:?}");
-        assert!(screen.app().mini.is_some());
-        screen.act(Action::SetMini(false));
+        assert!(screen.app().bar.is_some());
+        screen.act(Action::SetBar(false));
         assert_eq!(screen.app().view(), View::Records, "the big window is back where it was");
         // The made-up call is over, so that nothing goes on recording behind the next one.
         screen.act(Action::StopRecording);
@@ -327,7 +327,7 @@ fn a_hint_asked_for_from_the_strip_is_shown_on_the_screen_of_the_call() {
         connected(&mut screen);
         screen.act(Action::SaveSettings);
         assert!(screen.app().talk.as_ref().unwrap().is_connected());
-        let (hint, small) = (place(&screen, "Подсказать"), place(&screen, "Мини-окно поверх остальных"));
+        let (hint, small) = (place(&screen, "Подсказать"), place(&screen, "Пульт поверх остальных окон"));
         assert!(place(&screen, "Идёт созвон").right() < hint.left() && hint.right() < small.left());
 
         screen.click("Подсказать");

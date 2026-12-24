@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use common::{ANSWER, CHOOSER, Screen, call_text, connected, id, knowing, projects, sum_up, talking, tell_the_model};
 use echo::ai::State;
-use echo::app::{Access, Action, Before, MIN_SIZE, Mode, View};
+use echo::app::{Access, Action, MIN_SIZE, Mode, View};
 use echo::record::Live;
 use echo::settings_window::Section;
 use echo::study::{Answer, Study, Tab};
@@ -149,12 +149,151 @@ fn a_call_with_text_and_hints() {
         screen.app().live = Some(Live { call: Some(TrackStatus::default()), ..talking(754) });
         with_hints(&mut screen, text.clone(), hints(failed));
         screen.save(&format!("call-problem-{theme}"));
+    }
+}
 
-        with_hints(&mut screen, text.clone(), hints(talk::State::Writing));
-        screen.app().mini = Some(Before { size: echo::app::SIZE, position: None, maximized: false });
-        screen.harness.set_size(egui::vec2(400.0, 620.0));
+/// The control bar of a call in every state it has, closed and open, in both themes.
+#[test]
+fn the_control_bar_of_a_call() {
+    let answer = "Первая картинка грузится сразу, остальные по мере листания. Страница откроется даже быстрее, чем сейчас.\n\n\
+                  - Сейчас все фотографии грузятся сразу\n- Можно спросить, какая скорость для них приемлема";
+    let earlier = "Главное: цена и кнопка всегда на экране, даже когда человек листает отзывы.";
+    let heard = |question: &str| talk::Kind::Heard(question.into());
+    let hints = |state| {
+        vec![
+            Hint::for_test(heard("Что меняется для покупателя?"), 706.0, earlier, talk::State::Done),
+            Hint::for_test(heard("А это не замедлит загрузку страницы?"), 748.0, answer, state),
+        ]
+    };
+    let ok = TrackStatus { level: 0.4, heard: true, ..TrackStatus::default() };
+    let lost = TrackStatus { lost: true, ..ok };
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        // The picture of a bar, without the pointer that has just clicked something in it.
+        let shot = |screen: &mut Screen, name: &str| {
+            screen.harness.remove_cursor();
+            screen.settle();
+            screen.save_any(&format!("bar-{name}-{theme}"));
+        };
+        let mut screen = Screen::new(dark);
+        connected(&mut screen);
+        let text = call_text(&mut screen);
+        screen.app().mode = Mode::Live;
+        // In its second hour the time of a call is as wide as it gets.
+        screen.app().live = Some(talking(3_600 + 12 * 60 + 34));
+        with_hints(&mut screen, text.clone(), Vec::new());
+        screen.click("Пульт поверх остальных окон");
+        assert_eq!(screen.size(), egui::vec2(324.0, 48.0));
+        shot(&mut screen, "closed");
+        // What a pointer that rests on a part of it is told: the handle, and the button with the longest words.
+        for (part, name) in [("Вернуть обычное окно", "handle"), ("Подсказать", "hint")] {
+            screen.harness.get_by_label(part).hover();
+            screen.harness.run_steps(8);
+            screen.save_any(&format!("bar-closed-hover-{name}-{theme}"));
+            screen.harness.remove_cursor();
+            screen.settle();
+        }
+        // The ring of the keys, on the handle and on a button.
+        for (part, name) in [("Вернуть обычное окно", "handle"), ("Остановить запись", "stop")]
+        {
+            screen.harness.get_by_label(part).focus();
+            screen.settle();
+            screen.save_any(&format!("bar-closed-focus-{name}-{theme}"));
+        }
+        screen.press(egui::Key::Escape);
+
+        // Open, before the first hint.
+        screen.click("Развернуть пульт");
+        shot(&mut screen, "open-empty");
+        // With hints, one of them still being written.
+        screen.app().live = Some(talking(754));
+        screen.app().talk.as_mut().unwrap().hints = hints(talk::State::Writing);
+        shot(&mut screen, "open-hints");
+        // An answer that did not come says why.
+        let failed = talk::State::Failed(Problem::Said("You've hit your session limit, resets 6pm".into()));
+        screen.app().talk.as_mut().unwrap().hints = hints(failed);
+        shot(&mut screen, "open-failed");
+        // A question is being typed.
+        screen.app().talk.as_mut().unwrap().hints = hints(talk::State::Done);
+        screen.harness.get_by_role(egui::accesskit::Role::TextInput).focus();
         screen.settle();
-        screen.save_any(&format!("call-mini-{theme}"));
+        screen.type_text("Что они сказали о сроках?");
+        screen.save_any(&format!("bar-open-typing-{theme}"));
+        screen.app().talk.as_mut().unwrap().question.clear();
+        screen.press(egui::Key::Escape);
+
+        // Closed, and a hint has come by itself.
+        screen.click("Свернуть пульт");
+        screen.app().bar.as_mut().unwrap().has_news = true;
+        shot(&mut screen, "closed-news");
+        screen.app().bar.as_mut().unwrap().has_news = false;
+        screen.settle();
+
+        // A side of the call is lost: the bar opens by itself, and says so. Closed again, the sign stays.
+        screen.app().live = Some(Live { call: Some(ok), microphone: Some(lost), ..talking(754) });
+        screen.settle();
+        assert!(screen.has("Свернуть пульт"));
+        shot(&mut screen, "open-lost");
+        screen.click("Свернуть пульт");
+        shot(&mut screen, "closed-lost");
+        screen.app().live = Some(talking(754));
+        screen.settle();
+
+        // A system that shows the bar to the others whatever it is asked: the note under the switch.
+        screen.app().hiding = echo::bar::Hiding::NotFromWholeScreen;
+        screen.click("Развернуть пульт");
+        shot(&mut screen, "open-note");
+        // Everything at once is more than the highest bar holds, and the hints give way.
+        screen.app().live = Some(Live { call: Some(ok), microphone: Some(lost), ..talking(754) });
+        let many = (0..6).flat_map(|_| hints(talk::State::Done)).collect();
+        screen.app().talk.as_mut().unwrap().hints = many;
+        shot(&mut screen, "open-full");
+        assert_eq!(screen.size(), egui::vec2(324.0, 520.0));
+        screen.app().hiding = echo::bar::Hiding::Kept;
+        screen.app().live = Some(talking(754));
+
+        // Nobody can answer: why, and the way to the settings.
+        screen.app().talk.as_mut().unwrap().problem = Some(Problem::SignedOut);
+        shot(&mut screen, "open-problem");
+        // A call that nobody helps with: two buttons, and only the switch under the head.
+        screen.app().talk.as_mut().unwrap().problem = None;
+        screen.app().settings.ai.service = None;
+        shot(&mut screen, "open-plain");
+        screen.click("Свернуть пульт");
+        shot(&mut screen, "closed-plain");
+
+        // The settings: what Echo asks of the system while a screen is shared, with the note about a system that
+        // does not do it. Without the note they are among the pictures of every screen.
+        screen.act(Action::OpenSettings(Some(Section::General)));
+        assert!(screen.app().bar.is_none());
+        screen.app().hiding = echo::bar::Hiding::NotFromWholeScreen;
+        screen.settle();
+        screen.save(&format!("settings-shared-screen-note-{theme}"));
+    }
+}
+
+/// The open bar in every language, with everything it can say at once. The pictures are as big as the bar: the
+/// settings in every language are measured in `bar.rs`, not drawn.
+#[test]
+fn the_control_bar_in_every_language() {
+    for (language, code, _) in Language::ALL {
+        let mut screen = Screen::new(true);
+        screen.app().language = language;
+        let t = language.strings();
+        connected(&mut screen);
+        let text = call_text(&mut screen);
+        screen.app().mode = Mode::Live;
+        screen.app().live = Some(talking(754));
+        with_hints(&mut screen, text, Vec::new());
+        screen.app().hiding = echo::bar::Hiding::NotFromWholeScreen;
+        screen.click(&t.on_top);
+        screen.click(&t.bar_expand);
+        screen.harness.remove_cursor();
+        screen.settle();
+        screen.save_any(&format!("bar-open-{code}"));
+        // Nobody can answer.
+        screen.app().talk.as_mut().unwrap().problem = Some(Problem::SignedOut);
+        screen.settle();
+        screen.save_any(&format!("bar-open-problem-{code}"));
     }
 }
 
@@ -233,15 +372,6 @@ fn the_hints_name_the_model_that_writes_them_and_what_it_knows() {
         screen.click(MODEL);
         screen.save_any(&format!("hints-models-small-{theme}"));
         screen.press(egui::Key::Escape);
-        // The small window above the others, as it comes and at its narrowest.
-        screen.app().mini = Some(Before { size: echo::app::SIZE, position: None, maximized: false });
-        screen.harness.set_size(egui::vec2(400.0, 620.0));
-        screen.settle();
-        screen.save_any(&format!("hints-model-mini-{theme}"));
-        screen.harness.set_size(egui::vec2(330.0, 420.0));
-        screen.settle();
-        screen.save_any(&format!("hints-model-mini-narrow-{theme}"));
-        screen.app().mini = None;
         screen.harness.set_size(echo::app::SIZE);
         screen.settle();
 

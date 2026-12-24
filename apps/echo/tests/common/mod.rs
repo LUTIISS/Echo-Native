@@ -29,6 +29,21 @@ pub const ANSWER: &str = "## Кратко\nВсё решили. [00:01]\n- [ ] �
 pub struct Screen {
     pub harness: Harness<'static, EchoApp>,
     _library: Option<tempfile::TempDir>,
+    /// Which corner of a window stays where it is when the window is told another size. Windows keeps the upper
+    /// left one. What a Mac does is not written down anywhere, so a test can have it either way.
+    pub keeps: Corner,
+    /// How many pictures the system takes before a window is where it was told to go. None, as far as the
+    /// sources of the window library say.
+    pub lag: usize,
+    /// What the window was told and has not done yet, with the pictures that are left to wait.
+    waiting: Vec<(usize, egui::ViewportCommand)>,
+}
+
+/// A corner of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Corner {
+    UpperLeft,
+    LowerLeft,
 }
 
 /// Pretends that everything is installed. None of it can be started, so a job that is begun by mistake fails at
@@ -158,6 +173,11 @@ impl Screen {
             let mut app = EchoApp::with_settings(&cc.egui_ctx, settings, path, tools);
             app.today = Some("2026-12-22".parse().unwrap());
             app.user = "Sergey".into();
+            // The same on every computer that runs the tests: a system that keeps a window out of a shared
+            // screen when it is asked to. The tests of the other kind say so themselves.
+            app.hiding = echo::bar::Hiding::Kept;
+            // And one that counts its screens in points. What Windows does with pixels has tests of its own.
+            app.units = echo::bar::Units::Points;
             app.sources.frozen = true;
             app.sources.apps = [("Google Chrome", true), ("zoom.us", false), ("Telegram", false)]
                 .map(|(name, is_playing)| App {
@@ -171,7 +191,7 @@ impl Screen {
             app.save_dialog = Box::new(|_, _| None);
             app
         });
-        let mut screen = Self { harness, _library: library };
+        let mut screen = Self { harness, _library: library, keeps: Corner::UpperLeft, lag: 0, waiting: Vec::new() };
         screen.settle();
         screen
     }
@@ -182,13 +202,63 @@ impl Screen {
 
     /// Lets animations finish. Screens with a clock or a spinner never stop on their own.
     pub fn settle(&mut self) {
-        self.harness.run_steps(6);
+        self.steps(6);
         let start = std::time::Instant::now();
         while self.app().is_busy() {
             assert!(start.elapsed() < Duration::from_secs(20), "the library never finished");
             std::thread::sleep(Duration::from_millis(1));
         }
-        self.harness.run_steps(6);
+        self.steps(6);
+    }
+
+    /// One picture, and then the system does with the window what Echo has told it in that picture.
+    pub fn step(&mut self) {
+        let size = self.harness.input().screen_rect.map_or(self.size(), |window| window.size());
+        self.harness.step();
+        self.obey(size);
+    }
+
+    fn steps(&mut self, count: usize) {
+        for _ in 0..count {
+            self.step();
+        }
+    }
+
+    /// Plays the system: the window is as big as it is told, and one whose place a test has named goes where it
+    /// is told. `before` is how big the window was in the picture that has just been drawn. The harness makes the
+    /// window as big as it was told at once. A system that takes its time is played by taking that back.
+    fn obey(&mut self, before: egui::Vec2) {
+        let (lag, keeps) = (self.lag, self.keeps);
+        let told = self.commands();
+        if lag > 0 && told.iter().any(|command| matches!(command, egui::ViewportCommand::InnerSize(_))) {
+            self.harness.set_size(before);
+        }
+        self.waiting.extend(told.into_iter().map(|command| (lag, command)));
+        let (due, later): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.waiting).into_iter().partition(|(wait, _)| *wait == 0);
+        self.waiting = later.into_iter().map(|(wait, command)| (wait - 1, command)).collect();
+        for (_, command) in due {
+            match command {
+                egui::ViewportCommand::OuterPosition(corner) => {
+                    if let Some(window) = &mut self.window().outer_rect {
+                        *window = egui::Rect::from_min_size(corner, window.size());
+                    }
+                }
+                egui::ViewportCommand::InnerSize(size) => {
+                    if lag > 0 {
+                        self.harness.set_size(size);
+                    }
+                    if let Some(window) = &mut self.window().outer_rect {
+                        let corner = match keeps {
+                            Corner::UpperLeft => window.min,
+                            Corner::LowerLeft => egui::pos2(window.left(), window.bottom() - size.y),
+                        };
+                        *window = egui::Rect::from_min_size(corner, size);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn act(&mut self, action: Action) {
@@ -217,7 +287,7 @@ impl Screen {
         while !happened(self.app()) {
             assert!(start.elapsed() < Duration::from_secs(20), "still waiting: {what}");
             std::thread::sleep(Duration::from_millis(5));
-            self.harness.step();
+            self.step();
         }
         self.settle();
     }
@@ -228,7 +298,7 @@ impl Screen {
         while !shown(self) {
             assert!(start.elapsed() < Duration::from_secs(20), "still waiting: {what}");
             std::thread::sleep(Duration::from_millis(5));
-            self.harness.step();
+            self.step();
         }
         self.settle();
     }
@@ -374,7 +444,7 @@ impl Screen {
     /// Somebody closes the window, or the system asks it to close. Returns what the window answers.
     pub fn close(&mut self) -> Vec<egui::ViewportCommand> {
         self.window().events.push(egui::ViewportEvent::Close);
-        self.harness.step();
+        self.step();
         let commands = self.commands();
         self.settle();
         commands
@@ -383,16 +453,39 @@ impl Screen {
     /// Does something and returns what the window was told in the frame in which it happened.
     pub fn commands_after(&mut self, action: impl FnOnce(&mut Self)) -> Vec<egui::ViewportCommand> {
         action(self);
-        self.harness.step();
+        self.step();
         let commands = self.commands();
         self.settle();
         commands
     }
 
+    /// Does something and returns everything the window was told until the screen has come to rest: what is said
+    /// at once, and what follows when the next picture shows how much room is needed.
+    pub fn told_after(&mut self, action: impl FnOnce(&mut Self)) -> Vec<egui::ViewportCommand> {
+        action(self);
+        let mut told = Vec::new();
+        for _ in 0..12 {
+            self.step();
+            told.extend(self.commands());
+        }
+        self.settle();
+        told
+    }
+
+    /// How big the window is right now.
+    pub fn size(&self) -> egui::Vec2 {
+        self.harness.ctx.content_rect().size()
+    }
+
+    /// Where the upper left corner of the window is, for a window whose place a test has named.
+    pub fn corner(&mut self) -> egui::Pos2 {
+        self.window().outer_rect.expect("the test has said where the window is").min
+    }
+
     /// Does something and returns what it has put on the clipboard.
     pub fn copied_after(&mut self, action: impl FnOnce(&mut Self)) -> Option<String> {
         action(self);
-        self.harness.step();
+        self.step();
         let commands = &self.harness.output().platform_output.commands;
         let copied = commands.iter().find_map(|command| match command {
             egui::OutputCommand::CopyText(text) => Some(text.clone()),

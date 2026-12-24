@@ -119,10 +119,13 @@ fn the_hints_say_which_model_writes_them_and_what_it_knows() {
     assert_eq!(known(&mut screen), Some(Known { documents: 2, calls: 3 }), "what the model was really told");
     assert!(screen.has("Модель: Claude Opus"), "who writes the hints, as a screen reader says it");
     assert!(screen.has("знает 2 документа и 3 созвона"), "and the numbers of this call");
-    // The small window shows the same hints, so it says the same.
-    screen.act(Action::SetMini(true));
-    assert!(screen.has("Модель: Claude Opus") && screen.has("знает 2 документа и 3 созвона"));
-    screen.act(Action::SetMini(false));
+    // The control bar is for the hints themselves: it has no room for the row, and shows none of it.
+    screen.act(Action::SetBar(true));
+    screen.act(Action::ExpandBar(true));
+    assert!(screen.app().bar.is_some() && screen.has("Свернуть пульт"));
+    assert!(!screen.has("Модель: Claude Opus") && !screen.shows("знает"));
+    screen.act(Action::SetBar(false));
+    assert!(screen.has("Модель: Claude Opus") && screen.has("знает 2 документа и 3 созвона"), "and it is back");
 
     // A recording that is taken out of the memory is not told to the next call, and the row says so.
     screen.act(Action::Remember(id(6), false));
@@ -266,11 +269,11 @@ fn what_the_model_knows_leads_to_the_window_of_the_project_of_the_call() {
     assert_eq!(opened(&mut screen), Some(id(901)));
     screen.click("Готово");
 
-    // The window of a project has no room in the small window, so the big one comes back for it.
-    screen.act(Action::SetMini(true));
-    assert_eq!(role(&screen, words), Role::Link);
-    screen.click(words);
-    assert!(screen.app().mini.is_none());
+    // The window of a project has no room in the control bar, so the big window comes back for it.
+    screen.act(Action::SetBar(true));
+    assert!(screen.app().bar.is_some() && !screen.has(words));
+    screen.act(Action::OpenProject(id(901)));
+    assert!(screen.app().bar.is_none());
     assert_eq!(opened(&mut screen), Some(id(901)));
     screen.click("Готово");
 

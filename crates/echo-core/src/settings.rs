@@ -27,6 +27,10 @@ pub struct Settings {
     pub setup_done: bool,
     /// Where the modes of the window are chosen.
     pub navigation: Navigation,
+    /// The control bar of a call, as it was left.
+    pub bar: BarSettings,
+    /// The system is asked to keep the window of Echo out of a shared screen.
+    pub hide_window: bool,
     pub ai: AiSettings,
 }
 
@@ -39,6 +43,25 @@ pub enum Navigation {
     Left,
     /// A bar across the top.
     Top,
+}
+
+/// The control bar of a call: the narrow window that stays above all others while the browser is in front.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BarSettings {
+    /// Where its upper left corner was left, counted the way the system counts its screens: in points on a Mac,
+    /// in pixels on Windows. `None` until somebody has seen the bar.
+    pub place: Option<[f32; 2]>,
+    /// Left open, with the hints under its head.
+    pub expanded: bool,
+    /// The system is asked to keep the bar out of a shared screen.
+    pub hide: bool,
+}
+
+impl Default for BarSettings {
+    fn default() -> Self {
+        Self { place: None, expanded: false, hide: true }
+    }
 }
 
 /// Which language model helps, and with what. Keys are not here: the system keeps them with the passwords.
@@ -85,6 +108,8 @@ impl Default for Settings {
             live_text: true,
             setup_done: false,
             navigation: Navigation::default(),
+            bar: BarSettings::default(),
+            hide_window: false,
             ai: AiSettings::default(),
         }
     }
@@ -105,8 +130,12 @@ impl Settings {
     /// an empty one, and the user would take their recordings for lost.
     fn rescued(bytes: &[u8]) -> Self {
         let Ok(serde_json::Value::Object(mut written)) = serde_json::from_slice(bytes) else { return Self::default() };
+        // The parts that are settings of their own keep what can be read of them, too.
         if let Some(serde_json::Value::Object(ai)) = written.remove("ai") {
             written.insert("ai".into(), readable::<AiSettings>(ai).into());
+        }
+        if let Some(serde_json::Value::Object(bar)) = written.remove("bar") {
+            written.insert("bar".into(), readable::<BarSettings>(bar).into());
         }
         serde_json::from_value(readable::<Self>(written).into()).unwrap_or_default()
     }
