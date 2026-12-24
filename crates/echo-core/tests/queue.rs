@@ -9,7 +9,7 @@ use echo_core::queue::{Event, Job, Queue, Source};
 use echo_core::recording::{MIC, SYSTEM};
 use echo_core::tools::Tools;
 use echo_core::transcribe::{Cancel, Options};
-use echo_core::{Entry, Library, Note, Recording, Segment, Speaker};
+use echo_core::{Entry, Library, Note, Recording, Segment, Speaker, Summary};
 
 mod common;
 use common::raw_track;
@@ -143,11 +143,15 @@ fn is_the_end(event: &Event) -> bool {
     matches!(event, Event::Done(_) | Event::Failed(_) | Event::Cancelled)
 }
 
-/// Everything that is reported about one job, up to its end.
+/// Everything that is reported about one job, up to its end. Meanwhile a call that has just ended may be written down:
+/// that waits for nobody.
 fn until_the_end(queue: &Queue, id: &str) -> Vec<Event> {
     let mut events = Vec::new();
     loop {
         let (job, event) = queue.events.recv_timeout(PATIENCE).expect("the job comes to an end");
+        if job != id && matches!(event, Event::Written(_)) {
+            continue;
+        }
         assert_eq!(job, id, "jobs are worked on one after the other: {event:?}");
         let ended = is_the_end(&event);
         events.push(event);
@@ -442,9 +446,10 @@ fn a_call_is_written_down_from_both_sides() {
     // One file to listen to, both sides kept apart and small, and nothing raw.
     let mix = &desk.runs("ffmpeg")[0];
     assert!(
-        mix.last().unwrap().ends_with("Созвон с Мариной.m4a") && mix.iter().any(|a| a.starts_with("amix=inputs=2"))
+        mix.last().unwrap().ends_with("mix.part.m4a") && mix.iter().any(|a| a.starts_with("amix=inputs=2")),
+        "half a file is never found under the name of the whole one"
     );
-    assert!(has(&dir, &["Созвон с Мариной.m4a", "mic.m4a", "system.m4a"]));
+    assert!(has(&dir, &["Созвон с Мариной.m4a", "mic.m4a", "system.m4a"]) && !has(&dir, &["mix.part.m4a"]));
     assert!(!has(&dir, &["mic.wav"]) && !has(&dir, &["system.wav"]) && !has(&dir, &["recording.json"]));
     assert_eq!(desk.library.media_path(entry), Some(dir.join("Созвон с Мариной.m4a")));
     assert!(desk.unfinished().is_empty());
@@ -488,7 +493,97 @@ fn a_full_disk_does_not_cost_the_text_and_the_rest_is_done_later() {
     assert!(desk.unfinished().is_empty());
 }
 
-/// Without the file to listen to there is no entry yet, so that nobody takes half a call for a whole one.
+/// The text of a call is there when it ends. An hour of sound takes a quarter of a minute to put together, and a long
+/// file that was dropped before takes much more: nobody waits for either to read the call or to have it summed up.
+#[test]
+fn a_call_is_in_the_library_at_once_while_another_file_is_still_being_transcribed() {
+    let desk = Desk::new();
+    desk.put("whisper-waits");
+    let queue = Queue::new(|| {});
+    queue.add(desk.job("file", Source::File(desk.media("Лекция.mp3")), Options::default(), Cancel::default()));
+    wait_for("Whisper to begin", || desk.runs("whisper").len() == 1);
+    let call = desk.call("Созвон", &[MIC, SYSTEM]);
+    let dir = call.dir.clone();
+    queue.add(desk.job("call", Source::Call(call), Options::default(), Cancel::default()));
+
+    let written = loop {
+        match queue.events.recv_timeout(PATIENCE).unwrap() {
+            (id, Event::Written(entry)) => {
+                assert_eq!(id, "call");
+                break entry;
+            }
+            (_, event) => assert!(!is_the_end(&event), "{event:?}"),
+        }
+    };
+    assert_eq!(texts(&written), [(Some(Speaker::Others), 0.0, "Примерный текст")]);
+    assert_eq!(desk.library.entries(), [*written.clone()], "with its text, while the file is still being worked on");
+    assert!(desk.library.media_path(&written).is_none() && has(&dir, &["mic.wav", "system.wav"]), "the sound follows");
+
+    // Meanwhile it is summed up and gets a better name. Neither is lost when its turn comes.
+    let summary =
+        Summary { text: "Договорились".into(), model: "Claude".into(), created_at: "2026-12-22".into() };
+    desk.library.set_summary(&written.id, summary.clone()).unwrap();
+    desk.library.rename(&written.id, "Решили всё.m4a").unwrap();
+    desk.take("whisper-waits");
+    until_the_end(&queue, "file");
+    let events = until_the_end(&queue, "call");
+    let Some(Event::Saved(saved)) = events.iter().find(|event| matches!(event, Event::Saved(_))) else {
+        panic!("{events:?}")
+    };
+    let entry = done(&events);
+    for entry in [saved, entry] {
+        assert_eq!((entry.id.as_str(), entry.file_name.as_str()), (written.id.as_str(), "Решили всё.m4a"));
+        assert_eq!(entry.summary.as_ref(), Some(&summary));
+    }
+    assert_eq!(desk.library.entries().len(), 2, "the file and the call, once each");
+    assert!(desk.library.media_path(entry).is_some());
+}
+
+/// The sound of an hour takes a while to put together, and a summary may be ready before that.
+#[test]
+fn a_summary_that_is_ready_before_the_sound_is_still_there_when_the_sound_comes() {
+    let desk = Desk::new();
+    desk.put("ffmpeg-waits");
+    let queue = Queue::new(|| {});
+    queue.add(desk.job("call", Source::Call(desk.call("Созвон", &[SYSTEM])), Options::default(), Cancel::default()));
+    wait_for("ffmpeg to begin", || desk.runs("ffmpeg").len() == 1);
+    let call = desk.library.entries().remove(0);
+    let summary =
+        Summary { text: "Договорились".into(), model: "Claude".into(), created_at: "2026-12-22".into() };
+    desk.library.set_summary(&call.id, summary.clone()).unwrap();
+    desk.take("ffmpeg-waits");
+    let events = until_the_end(&queue, "call");
+    let saved = events.iter().find_map(|event| match event {
+        Event::Saved(entry) => Some(entry.summary.clone()),
+        _ => None,
+    });
+    assert_eq!(saved, Some(Some(summary.clone())), "whoever is told that the sound is there is told all of it");
+    assert_eq!(done(&events).summary, Some(summary));
+}
+
+#[test]
+fn a_call_that_is_deleted_while_it_waits_for_its_turn_does_not_come_back() {
+    let desk = Desk::new();
+    desk.put("whisper-waits");
+    let queue = Queue::new(|| {});
+    queue.add(desk.job("file", Source::File(desk.media("Лекция.mp3")), Options::default(), Cancel::default()));
+    wait_for("Whisper to begin", || desk.runs("whisper").len() == 1);
+    queue.add(desk.job("call", Source::Call(desk.call("Созвон", &[SYSTEM])), Options::default(), Cancel::default()));
+    wait_for("the call", || !desk.library.entries().is_empty());
+    let call = desk.library.entries()[0].id.clone();
+    desk.library.delete(&call).unwrap();
+    desk.take("whisper-waits");
+    until_the_end(&queue, "file");
+    let events = until_the_end(&queue, "call");
+    assert!(matches!(events.last(), Some(Event::Cancelled)), "{events:?}");
+    wait_for("the queue to rest", || !queue.is_busy());
+    drop(queue);
+    let left: Vec<String> = desk.library.entries().into_iter().map(|entry| entry.file_name).collect();
+    assert_eq!(left, ["Лекция.mp3"]);
+    assert!(desk.unfinished().is_empty());
+}
+
+/// Its text is in the library at once. What is missing is the sound, and everything that it is made of waits.
 #[test]
 fn a_call_that_cannot_be_mixed_is_finished_at_the_next_start() {
     let desk = Desk::new();
@@ -496,7 +591,9 @@ fn a_call_that_cannot_be_mixed_is_finished_at_the_next_start() {
     let dir = call.dir.clone();
     desk.put("no-space");
     assert!(failure(&desk.work(Source::Call(call))).contains("cannot mix the recording"));
-    assert!(desk.library.entries().is_empty());
+    let first = desk.library.entries();
+    assert_eq!((first.len(), texts(&first[0])), (1, vec![(Some(Speaker::Others), 0.0, "Примерный текст")]));
+    assert!(desk.library.media_path(&first[0]).is_none());
     assert!(has(&dir, &["mic.wav", "system.wav", "recording.json"]), "everything waits for the next try");
 
     assert!(desk.runs("whisper").is_empty());
@@ -504,6 +601,7 @@ fn a_call_that_cannot_be_mixed_is_finished_at_the_next_start() {
     desk.take("no-space");
     let entry = done(&desk.work(Source::Call(desk.found_at_the_next_start()))).clone();
     assert_eq!(texts(&entry).len(), 2, "both sides: {:?}", texts(&entry));
+    assert_eq!(entry.id, first[0].id, "the same call, and not a second one");
     assert_eq!(desk.library.entries(), [entry]);
     assert!(has(&dir, &["mic.m4a", "system.m4a", "Созвон.m4a"]) && desk.unfinished().is_empty());
 }
@@ -526,7 +624,7 @@ fn closing_echo_ends_the_program_that_mixes_a_call_and_the_next_start_finishes_i
     wait_for("the queue to rest", || !queue.is_busy());
     assert!(asked.elapsed() < Duration::from_secs(10), "ending took {:?}", asked.elapsed());
     assert_eq!(desk.runs("ffmpeg").len(), 1, "and nothing else was begun");
-    assert!(desk.library.entries().is_empty());
+    assert_eq!(desk.library.entries().len(), 1, "the call with its text, and nothing of the file");
     assert!(has(&dir, &["mic.wav", "system.wav", "recording.json"]), "everything waits for the next start");
     drop(queue);
 

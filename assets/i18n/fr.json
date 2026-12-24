@@ -376,7 +376,7 @@
   "aiEmpty": "Le modèle n'a pas répondu",
   "aiHintsModel": "Modèle pour les suggestions",
   "aiSummaryModel": "Modèle pour les comptes rendus",
-  "aiAutoHints": "Aider quand on pose une question",
+  "aiAutoHints": "Aider de lui-même pendant l'appel",
   "aiAutoSummary": "Rédiger un compte rendu après l'appel",
   "aiChooseModel": "Choisir...",
   "aiFindModel": "Chercher un modèle...",
@@ -392,12 +392,12 @@
   "liveFailed": "Le texte en direct s'est arrêté, mais l'enregistrement continue. {error}",
   "hints": "Suggestions",
   "hintNow": "Aide-moi",
-  "hintsEmpty": "Une suggestion apparaîtra quand les autres poseront une question. Ou cliquez sur « Aide-moi » à tout moment.",
+  "hintsEmpty": "Echo écoute. Une suggestion apparaît d'elle-même quand il y a quelque chose à dire. Aucun bouton à presser.",
   "hintsManual": "Cliquez sur « Aide-moi » et Echo proposera une réponse.",
   "hintsNoAi": "Connectez un service d'IA pour être aidé pendant l'appel.",
   "connectAi": "Connecter",
   "autoHints": "Automatique",
-  "autoHintsHint": "Aider dès que les autres posent une question",
+  "autoHintsHint": "Aider de lui-même quand il y a quelque chose à dire. Sinon, seulement avec le bouton",
   "whatToSay": "Que dire maintenant",
   "askInCall": "Une question sur l'appel...",
   "earlier": "Avant",
@@ -580,5 +580,8 @@
   "keyMicrophone": "Couper ou réactiver le micro pour tous",
   "keyBar": "Retirer la barre de l'écran ou la remettre",
   "keyTaken": "{key} est pris par une autre application et n'agit pas dans Echo.",
-  "unmuteNow": "Réactiver"
+  "unmuteNow": "Réactiver",
+  "barListening": "Echo écoute. Une suggestion apparaît d'elle-même.",
+  "hintsLooking": "Echo cherche quoi suggérer…",
+  "soundOnItsWay": "Le son de l'appel est en cours d'enregistrement. Le texte est déjà lisible."
 }

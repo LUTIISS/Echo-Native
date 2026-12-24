@@ -42,6 +42,9 @@ pub enum Event {
     },
     Language(String),
     Segments(Vec<Segment>),
+    /// A call is in the library, with the text that was written down on the way. This comes at once, whatever else is
+    /// being worked on, so the call can be read and summed up. Its sound follows.
+    Written(Box<Entry>),
     /// The sound of a call is safe in the library. The transcript is still being made.
     Saved(Box<Entry>),
     Done(Box<Entry>),
@@ -49,7 +52,8 @@ pub enum Event {
     Failed(String),
 }
 
-/// Runs jobs in the order they were added.
+/// Runs jobs in the order they were added. Only one thing does not wait for its turn: a call that has just ended is
+/// written into the library at once.
 pub struct Queue {
     jobs: Sender<Job>,
     pub events: Receiver<(String, Event)>,
@@ -59,17 +63,38 @@ pub struct Queue {
 
 impl Queue {
     /// `wake` is called after every event, for example to redraw the window.
-    pub fn new(wake: impl Fn() + Send + 'static) -> Self {
-        let (jobs, inbox) = mpsc::channel::<Job>();
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let (jobs, arrivals) = mpsc::channel::<Job>();
+        let (ready, inbox) = mpsc::channel::<(Job, bool)>();
         let (outbox, events) = mpsc::channel();
+        let wake = Arc::new(wake);
         let is_busy = Arc::new(AtomicBool::new(false));
         let busy = is_busy.clone();
         let ending = Cancel::default();
         let end = ending.clone();
         std::thread::Builder::new()
+            .name("arrivals".into())
+            .spawn({
+                let (outbox, wake) = (outbox.clone(), wake.clone());
+                move || {
+                    for job in arrivals {
+                        let written = write_down(&job);
+                        let is_written = written.is_some();
+                        if let Some(entry) = written {
+                            let _ = outbox.send((job.id.clone(), Event::Written(Box::new(entry))));
+                            wake();
+                        }
+                        if ready.send((job, is_written)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .expect("the system allows one more thread");
+        std::thread::Builder::new()
             .name("transcription".into())
             .spawn(move || {
-                for job in inbox {
+                for (job, is_written) in inbox {
                     if end.is_cancelled() {
                         break;
                     }
@@ -79,7 +104,7 @@ impl Queue {
                         wake();
                     };
                     send(Event::Started);
-                    send(match run(&job, &end, &send) {
+                    send(match run(&job, is_written, &end, &send) {
                         Ok(entry) => Event::Done(Box::new(entry)),
                         Err(error) if error.is::<Cancelled>() => Event::Cancelled,
                         Err(error) => {
@@ -112,7 +137,26 @@ impl Queue {
     }
 }
 
-fn run(job: &Job, ending: &Cancel, send: &dyn Fn(Event)) -> Result<Entry> {
+/// Puts a call that has just ended into the library. Its text is there, so nobody has to wait for its sound, or for
+/// the hour-long file that is being transcribed right now. `None` for everything else, and for a call that is in the
+/// library already: that one was left over from an earlier run and is finished in its turn.
+fn write_down(job: &Job) -> Option<Entry> {
+    let Source::Call(recording) = &job.source else { return None };
+    if job.library.entry_of(&recording.dir).is_some() {
+        return None;
+    }
+    let entry = recording.entry();
+    match job.library.add(&entry) {
+        Ok(()) => Some(entry),
+        Err(error) => {
+            // The library is asked once more when the turn of the call has come.
+            log::warn!("the call is not written down yet: {error:#}");
+            None
+        }
+    }
+}
+
+fn run(job: &Job, is_written: bool, ending: &Cancel, send: &dyn Fn(Event)) -> Result<Entry> {
     // Cancelled while it was still waiting. A call gets into the library all the same, only without its exact text.
     if job.cancel.is_cancelled() && !matches!(job.source, Source::Call(_)) {
         return Err(Cancelled.into());
@@ -120,7 +164,7 @@ fn run(job: &Job, ending: &Cancel, send: &dyn Fn(Event)) -> Result<Entry> {
     let scratch = Scratch::new()?;
     match &job.source {
         Source::File(path) => transcribe_file(job, path, &scratch, send),
-        Source::Call(recording) => transcribe_call(job, recording, &scratch, ending, send),
+        Source::Call(recording) => transcribe_call(job, recording, is_written, &scratch, ending, send),
         Source::Entry(entry) => transcribe_again(job, entry, &scratch, send),
     }
 }
@@ -161,20 +205,29 @@ fn transcribe_file(job: &Job, path: &Path, scratch: &Scratch, send: &dyn Fn(Even
 fn transcribe_call(
     job: &Job,
     recording: &Recording,
+    is_written: bool,
     scratch: &Scratch,
     ending: &Cancel,
     send: &dyn Fn(Event),
 ) -> Result<Entry> {
-    // After a crash or a second try the call may be in the library already, with changes the user has made since then.
+    // Written down a moment ago, or left over from a crash: with changes the user may have made since then.
     let known = job.library.entry_of(&recording.dir);
-    let is_done = known.as_ref().is_some_and(|entry| entry.transcription_duration.is_some());
-    let entry = known.unwrap_or_else(|| recording.entry());
+    if is_written && known.is_none() {
+        // Somebody has deleted the call while it waited for its turn. It stays deleted.
+        return Err(Cancelled.into());
+    }
+    let (is_new, is_done) =
+        (known.is_none(), known.as_ref().is_some_and(|entry| entry.transcription_duration.is_some()));
+    let mut entry = known.unwrap_or_else(|| recording.entry());
     if !is_done {
-        // The sound comes first: whatever happens to the transcript, the call itself is already in the library.
-        // Not to be stopped by the user, who may have given up on the text. Only by the end of Echo itself.
+        // The sound comes before the exact text: whatever happens to that, the call can be listened to. Not to be
+        // stopped by the user, who may have given up on the text. Only by the end of Echo itself.
         recording.mix(&job.tools, ending)?;
-        if !job.library.contains(&entry.id) {
+        if is_new {
             job.library.add(&entry)?;
+        } else {
+            // An hour of sound takes a while. In that time the call may have got its summary, or have been deleted.
+            entry = job.library.entry(&entry.id).map_err(|_| Cancelled)?;
         }
     }
     send(Event::Saved(Box::new(entry.clone())));

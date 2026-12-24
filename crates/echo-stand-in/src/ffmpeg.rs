@@ -5,7 +5,7 @@
 //! file is made: three loud seconds in the format Whisper wants when its name ends in `.wav`, a few letters for any
 //! other name. Files next to the program change that:
 //!
-//! - `full-disk`: a track cannot be packed (`*.part.m4a`), "No space left on device".
+//! - `full-disk`: a track cannot be packed (`mic.part.m4a`, `system.part.m4a`), "No space left on device".
 //! - `no-space`: nothing can be written at all, with the same words.
 //! - `no-picture`: a picture (`*.jpg`) cannot be made.
 //! - `quiet`: the WAV holds silence.
@@ -34,7 +34,8 @@ pub fn run(arguments: &[String]) -> i32 {
             return 1;
         }
     }
-    let no_room = has("no-space") || (has("full-disk") && output.ends_with(".part.m4a"));
+    let is_track = ["mic.part.m4a", "system.part.m4a"].iter().any(|track| output.ends_with(track));
+    let no_room = has("no-space") || (has("full-disk") && is_track);
     if no_room || (has("no-picture") && output.ends_with(".jpg")) {
         eprintln!("{output}: No space left on device");
         return 1;

@@ -99,8 +99,8 @@ fn a_call_from_the_first_click_to_its_summary() {
     assert!(exact.iter().any(|(speaker, _)| *speaker == Some(Speaker::Others)), "{exact:?}");
     assert_eq!(runs(dir.path(), "whisper"), 2, "once for each side");
     assert_eq!(call.summary.as_ref().map(|summary| summary.text.as_str()), Some(ANSWER));
-    assert_eq!(call.notes.len(), 1, "the hint is kept with the call");
-    assert_eq!(call.notes[0].question, "А за сколько дней вы сделаете прототип?");
+    // On a slow computer the call lasts longer, and more hints may have come by themselves.
+    assert_eq!(call.notes[0].question, "А за сколько дней вы сделаете прототип?", "the hint is kept with the call");
     assert!(call.audio_duration.is_some_and(|seconds| seconds > 2.0));
     assert!(screen.app().library.media_path(&call).is_some_and(|sound| sound.is_file()), "the sound is in the library");
     assert!(!folder.join("mic.wav").exists() && !folder.join("system.wav").exists(), "and the raw tracks are gone");
@@ -117,6 +117,8 @@ fn a_call_held_through_its_control_bar_from_the_first_click_to_the_library() {
     let mut screen = Screen::with_tools(true, tools(dir.path()));
     connected(&mut screen);
     screen.app().recorder = Recorder::start_made_up;
+    // This one is about the button. A hint that comes by itself would open the bar.
+    screen.app().settings.ai.auto_hints = false;
     screen.begin_call();
 
     // The window becomes the bar: its head, and nothing else.
@@ -166,6 +168,8 @@ fn a_call_in_a_project_tells_the_model_what_the_project_remembers() {
     let mut screen = Screen::with_tools(true, tools(dir.path()));
     connected(&mut screen);
     screen.app().recorder = Recorder::start_made_up;
+    // What the model is told is asked for here. A hint that comes by itself would answer with something else.
+    screen.app().settings.ai.auto_hints = false;
 
     // "Работа" is a project with one document. Two recordings lie in "Созвоны" inside it, and the interview joins
     // them in the project itself. The lecture is in "Учёба", which is no project.
@@ -254,6 +258,8 @@ fn a_call_in_a_folder_that_is_no_project_tells_the_model_about_the_earlier_calls
     let mut screen = Screen::with_tools(true, tools(dir.path()));
     connected(&mut screen);
     screen.app().recorder = Recorder::start_made_up;
+    // What the model is told is asked for here. A hint that comes by itself would answer with something else.
+    screen.app().settings.ai.auto_hints = false;
 
     // Nothing in the made-up library is a project. "Созвоны" holds two recordings, and the voice note joins them.
     // The lecture is in another folder, "Учёба", and the interview in none.

@@ -84,6 +84,25 @@ fn finds_the_passage_that_answers_the_question() {
     assert!(project.background(1_000_000).contains("30 000 рублей"), "everything, if there is room");
 }
 
+/// For the summary of a call: what helps to understand it, and not everything there is.
+#[test]
+fn a_digest_has_what_belongs_to_what_was_said_and_leaves_the_rest_of_the_project_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = "Прототип каталога: 12 рабочих дней, 180 000 рублей. Макеты готовит Марина в Figma.\n\n".repeat(3);
+    let recipes = "Тесто для ржаного хлеба замешивают вечером, утром ставят в печь.\n\n".repeat(400);
+    let (library, folder) = project(dir.path(), &[("Предложение.txt", &offer), ("Рецепты.txt", &recipes)]);
+    let project = Project::open(&library, &folder, |_, _| {}).unwrap();
+    let digest = project.digest("[00:14] Others: А сколько дней займёт прототип каталога и сколько это рублей?", 4_000);
+    assert!(digest.starts_with("# Project: "), "{digest}");
+    assert!(digest.contains("[Предложение.txt]") && digest.contains("12 рабочих дней"), "{digest}");
+    assert!(digest.contains("Names and terms") && digest.contains("Figma"), "{digest}");
+    assert!(!digest.contains("ржаного хлеба"), "nobody has spoken about bread");
+    assert!(project.background(200_000).len() > 5 * digest.len());
+    // Nothing that belongs to it: the project in a few words, and no announcement of nothing.
+    let nothing = project.digest("Алло, слышно?", 4_000);
+    assert!(nothing.starts_with("# Project: ") && !nothing.contains("From the documents"), "{nothing}");
+}
+
 #[test]
 fn only_changed_documents_are_read_again() {
     let dir = tempfile::tempdir().unwrap();

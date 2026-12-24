@@ -157,7 +157,8 @@ impl Recording {
         }
     }
 
-    /// Mixes both tracks into one file to listen to.
+    /// Mixes both tracks into one file to listen to. Until it is whole it has another name: the call is in the library
+    /// already, and somebody may want to listen to it.
     pub fn mix(&self, tools: &Tools, cancel: &Cancel) -> Result<()> {
         let tracks: Vec<PathBuf> = [MIC, SYSTEM].iter().filter_map(|name| self.track(name)).collect();
         let ffmpeg = tools.ffmpeg.as_deref().context("ffmpeg is not installed")?;
@@ -170,8 +171,10 @@ impl Recording {
             let mix = "amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95";
             run.args(["-filter_complex", mix]);
         }
-        run.args(["-ar", "48000", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"]).arg(self.mix_path());
-        run_to_end(run, cancel, |_| {}).context("cannot mix the recording")
+        let partial = self.dir.join("mix.part.m4a");
+        run.args(["-ar", "48000", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"]).arg(&partial);
+        run_to_end(run, cancel, |_| {}).context("cannot mix the recording")?;
+        std::fs::rename(&partial, self.mix_path()).context("cannot mix the recording")
     }
 
     /// Compresses the raw tracks. A raw track is removed only once its compressed copy is in place.

@@ -28,6 +28,25 @@ pub fn heard_question(question: &str) -> String {
     )
 }
 
+/// The others have stopped talking for a moment, and nobody has asked for anything.
+pub const LOOK: &str = "\
+I have not asked for anything. You follow the call for me and speak up when it helps. Look at what was said since \
+your last answer, and speak up if there is
+
+- a question or a request to me, also one without a question mark,
+- an objection, a doubt or a misunderstanding that I should answer,
+- a promise, a date or a price that I should pin down or not agree to at once,
+- something that contradicts the background or what was said earlier,
+- a fact or a number from the background that fits right now.
+
+Say only what is new, never a hint you have given before. If there is nothing of this, or people are greeting each \
+other, checking the sound, thinking aloud or ending a topic, reply with a single dash and nothing else: -";
+
+/// Goes before a request as long as nobody has been heard on the other side of the call.
+pub const ONE_MICROPHONE: &str = "\
+So far nobody is heard on the side of the others. Everybody talks into one microphone, so \"Me\" in the transcript \
+may be anybody in the room. A question there may be one that I have to answer.";
+
 /// The reply to a question that needs no hint.
 pub fn is_nothing(answer: &str) -> bool {
     matches!(answer.trim(), "-" | "–" | "—" | "")
@@ -56,7 +75,7 @@ Two to four sentences: what it was about and how it ended.
 - What was agreed, one point per line.
 
 ## Tasks
-- [ ] What has to be done, by whom, and by when. Name a person or a date only if it was said.
+- [ ] What has to be done, by whom, and by when. Name a person or a date only if it was said. Whatever somebody has promised or was asked to do is a task, also when it follows from a decision above.
 
 ## Open questions
 - What was left without an answer.

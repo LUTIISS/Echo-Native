@@ -67,21 +67,37 @@ pub struct Material {
     pub project: Option<Folder>,
 }
 
+/// How much of a project a model is told before it reads the recording.
+#[derive(Clone, Copy, PartialEq)]
+enum Telling {
+    /// Everything, as far as it fits: a question may be about any of it.
+    Whole,
+    /// What helps to understand what was said.
+    Digest,
+}
+
 impl Material {
-    fn role(self, connection: Connection, instructions: &'static str, effort: Effort) -> Role {
+    fn role(self, connection: Connection, instructions: &'static str, telling: Telling) -> Role {
+        /// For the passages of a digest.
+        const PASSAGES: usize = 8_000;
         let room = background_room(&connection);
         let background = Box::new(move || {
             let project = self.project.and_then(|folder| Project::open(&self.library, &folder, |_, _| {}).ok());
             let names = Some(SpeakerNames { me: "Me", others: "Others" });
+            let said = text::timestamped(&self.entry.segments, names);
+            let project = match (project, telling) {
+                (Some(project), Telling::Digest) => project.digest(&said, PASSAGES),
+                (project, _) => background(project.as_ref(), &[], room),
+            };
             format!(
-                "{}\n# Recording: {}, {}\n\n{}\n",
-                background(project.as_ref(), &[], room),
+                "{project}\n# Recording: {}, {}\n\n{said}\n",
                 self.entry.base_name(),
                 self.entry.created_at.get(..10).unwrap_or_default(),
-                text::timestamped(&self.entry.segments, names)
             )
         });
-        Role { connection, instructions, background, effort }
+        // Somebody waits for all of this. With more thinking a summary takes twice as long, its first word comes
+        // after seven seconds in the place of two, and it says the same.
+        Role { connection, instructions, background, effort: Effort::Low }
     }
 }
 
@@ -93,7 +109,7 @@ impl Study {
         author: String,
         wake: impl Fn() + Send + 'static,
     ) {
-        let mut assistant = Assistant::new(material.role(connection, prompts::SUMMARY, Effort::Medium), wake);
+        let mut assistant = Assistant::new(material.role(connection, prompts::SUMMARY, Telling::Digest), wake);
         let id = assistant.ask(String::new(), prompts::SUMMARIZE.to_owned());
         self.summary = Some(Answer { assistant: Some(assistant), id, author, ..Answer::default() });
     }
@@ -108,7 +124,7 @@ impl Study {
         if self.connection.as_ref() != Some(&connection) {
             (self.assistant, self.connection) = (None, Some(connection.clone()));
         }
-        let open = || Assistant::new(material.role(connection, prompts::ASK, Effort::Low), wake);
+        let open = || Assistant::new(material.role(connection, prompts::ASK, Telling::Whole), wake);
         let assistant = self.assistant.get_or_insert_with(open);
         let id = assistant.ask(String::new(), question.clone());
         self.asked = Some(Answer { id, question, ..Answer::default() });

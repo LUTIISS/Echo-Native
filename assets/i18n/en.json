@@ -376,7 +376,7 @@
   "aiEmpty": "The model gave no answer",
   "aiHintsModel": "Model for hints",
   "aiSummaryModel": "Model for notes",
-  "aiAutoHints": "Help when a question is asked",
+  "aiAutoHints": "Offer hints by itself during a call",
   "aiAutoSummary": "Write notes after a call",
   "aiChooseModel": "Choose...",
   "aiFindModel": "Find a model...",
@@ -392,12 +392,12 @@
   "liveFailed": "Live text has stopped, but the recording goes on. {error}",
   "hints": "Hints",
   "hintNow": "Help me",
-  "hintsEmpty": "A hint will appear when the others ask something. Or press \"Help me\" at any moment.",
+  "hintsEmpty": "Listening. A hint appears by itself when there is something to say. There is nothing to press.",
   "hintsManual": "Press \"Help me\", and Echo will suggest an answer.",
   "hintsNoAi": "Connect an AI service, and it will help you during the call.",
   "connectAi": "Connect",
   "autoHints": "Automatic",
-  "autoHintsHint": "Help as soon as the others ask something",
+  "autoHintsHint": "Offer hints by itself when there is something to say. Otherwise only at the press of the button",
   "whatToSay": "What to say now",
   "askInCall": "Ask about the call...",
   "earlier": "Earlier",
@@ -580,5 +580,8 @@
   "keyMicrophone": "Mute or unmute the microphone for all apps",
   "keyBar": "Take the bar off the screen or bring it back",
   "keyTaken": "{key} is held by another app and does nothing in Echo.",
-  "unmuteNow": "Unmute"
+  "unmuteNow": "Unmute",
+  "barListening": "Listening. A hint appears by itself.",
+  "hintsLooking": "Looking for something to say…",
+  "soundOnItsWay": "The sound of the call is still being saved. The text can be read already."
 }

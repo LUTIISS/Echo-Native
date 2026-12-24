@@ -602,6 +602,8 @@ fn bar_hints(app: &mut EchoApp, ui: &mut Ui, area: Rect, room: f32) -> f32 {
         talk.hints.iter().enumerate().rev().filter(|(_, hint)| hint.is_visible()).collect();
     if visible.is_empty() {
         let text = match app.key_name(hotkey::Key::Hint) {
+            _ if talk.is_looking() => t.hints_looking.clone(),
+            _ if app.settings.ai.auto_hints => t.bar_listening.clone(),
             Some(key) => fill(&t.bar_empty_key, &[("key", &key)]),
             None => t.bar_empty.clone(),
         };
@@ -1057,14 +1059,30 @@ fn hint_list(app: &mut EchoApp, ui: &mut Ui) {
         talk.hints.iter().enumerate().rev().filter(|(_, hint)| hint.is_visible()).collect();
     if visible.is_empty() {
         let area = ui.max_rect();
-        let text = if app.settings.ai.auto_hints { &t.hints_empty } else { &t.hints_manual };
+        let text = match (talk.is_looking(), app.settings.ai.auto_hints) {
+            (true, _) => &t.hints_looking,
+            (false, true) => &t.hints_empty,
+            (false, false) => &t.hints_manual,
+        };
         let width = (area.width() - 2.0 * PAD).min(300.0);
-        let text = widgets::centered(ui, text, font(14.0, Weight::Regular), palette.secondary, width, 21.0);
-        paint(ui.painter(), text, Align2::CENTER_CENTER, area.center());
+        let words = widgets::centered(ui, text, font(14.0, Weight::Regular), palette.secondary, width, 21.0);
+        let place = paint(ui.painter(), words, Align2::CENTER_CENTER, area.center());
+        widgets::read_aloud(ui, place, "no hints", text);
         return;
     }
+    let is_looking = talk.is_looking();
     let mut actions = Vec::new();
     ScrollArea::vertical().id_salt("hints").auto_shrink(false).show(ui, |ui| {
+        if is_looking {
+            // Mostly nothing comes of it. A quiet line says that somebody is at work, and the cards stay where they
+            // are read: it takes the place of the gap above them.
+            let row = strip(ui, 24.0);
+            widgets::waiting_dots(ui, pos2(row.left() + PAD + 3.0, row.center().y - 1.0));
+            let words = line(ui, &t.hints_looking, font(12.0, Weight::Regular), palette.secondary, row.width() - 60.0);
+            let place =
+                paint(ui.painter(), words, Align2::LEFT_CENTER, pos2(row.left() + PAD + 32.0, row.center().y - 2.0));
+            widgets::read_aloud(ui, place, "looking", &t.hints_looking);
+        }
         for (order, (index, hint)) in visible.into_iter().enumerate() {
             let is_newest = order == 0;
             if order == 1 {
@@ -1114,7 +1132,7 @@ fn hint_card(
     let palette = colors(ui);
     ui.set_width(ui.available_width());
     let asked = match &hint.kind {
-        Kind::Heard(question) | Kind::Aside(question) => question,
+        Kind::Heard(words) | Kind::Noticed(words) | Kind::Aside(words) => words,
         Kind::Now => &t.what_to_say,
     };
     let moment = text::timestamp(hint.at);

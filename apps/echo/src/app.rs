@@ -957,7 +957,10 @@ impl EchoApp {
                 self.stop_call();
             }
             Action::SetBar(on) => self.set_bar(ctx, on),
-            Action::ExpandBar(open) => self.expand_bar(open),
+            Action::ExpandBar(open) => {
+                self.settings.bar.stays_closed = !open;
+                self.expand_bar(open);
+            }
             Action::FitBar(height) => self.fit_bar(ctx, height),
             Action::MoveBar => {
                 if let Some(bar) = &mut self.bar {
@@ -1400,6 +1403,11 @@ impl EchoApp {
         }
     }
 
+    /// Whether the sound or the text of a recording is still being made.
+    pub fn is_in_work(&self, entry: &str) -> bool {
+        self.sessions.iter().any(|session| session.entry.as_deref() == Some(entry))
+    }
+
     fn receive_events(&mut self) {
         while let Ok((id, event)) = self.queue.events.try_recv() {
             self.on_event(&id, event);
@@ -1409,7 +1417,7 @@ impl EchoApp {
     pub fn on_event(&mut self, id: &str, event: Event) {
         let is_shown = self.shows_session(id);
         // Shown at once. Reading the library again brings everything else up to date.
-        if let Event::Saved(entry) | Event::Done(entry) = &event {
+        if let Event::Written(entry) | Event::Saved(entry) | Event::Done(entry) = &event {
             self.entries.retain(|known| known.id != entry.id);
             self.entries.insert(0, Arc::new(Entry::clone(entry)));
             self.store.reload();
@@ -1450,12 +1458,12 @@ impl EchoApp {
                 self.forget_watched(id);
                 self.store.reload();
             }
-            Event::Saved(entry) => {
+            Event::Written(entry) | Event::Saved(entry) => {
                 session.entry = Some(entry.id.clone());
                 if entry.segments.is_empty() {
                     return;
                 }
-                // The text was written down during the call. Nobody has to wait for the exact one.
+                // The text was written down during the call. Nobody has to wait for the exact one, or for the sound.
                 let has_summary = self.sum_up_by_itself(&entry) || entry.summary.is_some();
                 if is_shown {
                     self.show_view(View::Entry(entry.id));
@@ -1713,13 +1721,13 @@ impl EchoApp {
         let is_lost = tracks.is_some_and(|tracks| tracks.iter().flatten().any(|track| track.lost));
         let Some(bar) = &mut self.bar else { return };
 
-        // A hint that is asked for opens the bar. One more in a closed bar has come by itself, because the others
-        // have asked something. It lights a sign and opens nothing: whoever is talking decides when to read.
-        if hints > bar.hints && !is_open {
-            bar.has_news = true;
-        }
+        // One more hint in a closed bar has come by itself. Whoever is talking has no hand free for a button, so it
+        // opens the bar. A bar that the user has closed stays closed, and a sign says that there is something to read.
+        let has_come = hints > bar.hints && !is_open;
+        bar.has_news |= has_come;
         bar.hints = hints;
-        // The one thing that opens the bar unasked: a part of the call is not being recorded any more.
+        let opens = has_come && !self.settings.bar.stays_closed;
+        // A part of the call is not being recorded any more. That opens every bar.
         let warns = is_lost && !bar.has_warned;
         bar.has_warned = is_lost;
 
@@ -1742,10 +1750,12 @@ impl EchoApp {
         // that keeps the release to itself leaves the bar held until the next click, which costs nothing: a held
         // bar that stands where it was told to is treated like any other.
         bar.is_held &= ctx.input(|input| input.pointer.primary_down());
+        if opens || warns {
+            self.expand_bar(true);
+        }
         if warns {
             // Also when the bar was put away: a call that is not recorded any more is worth more than a screen
-            // that shows nothing of Echo.
-            self.expand_bar(true);
+            // that shows nothing of Echo. A hint is not.
             self.put_bar_away(ctx, false);
         }
     }

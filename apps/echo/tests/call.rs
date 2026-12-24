@@ -194,25 +194,50 @@ fn with_hints() -> Screen {
 }
 
 fn hear(app: &mut EchoApp, speaker: Speaker, words: &str, auto_hints: bool) {
-    let phrase =
-        Segment { id: words.into(), start_time: 755.0, end_time: 757.0, text: words.into(), speaker: Some(speaker) };
-    app.talk.as_mut().unwrap().hear(live::Event::Phrase(phrase), Duration::from_secs(757), auto_hints);
+    hear_at(app, 757.0, speaker, words, auto_hints);
+}
+
+/// Somebody has finished a phrase at this second of the call.
+fn hear_at(app: &mut EchoApp, second: f64, speaker: Speaker, words: &str, auto_hints: bool) {
+    let phrase = Segment {
+        id: format!("{second} {words}"),
+        start_time: second - 2.0,
+        end_time: second,
+        text: words.into(),
+        speaker: Some(speaker),
+    };
+    app.talk.as_mut().unwrap().hear(live::Event::Phrase(phrase), Duration::from_secs_f64(second), auto_hints);
 }
 
 /// Takes in what the model has said so far. In a real call the recorder keeps this going.
 fn hints(app: &mut EchoApp) -> Vec<(Kind, talk::State, String)> {
+    hints_at(app, 757.5)
+}
+
+/// The same at this second of the call, with the hints that come by themselves switched on.
+fn hints_at(app: &mut EchoApp, second: f64) -> Vec<(Kind, talk::State, String)> {
     let talk = app.talk.as_mut().unwrap();
-    talk.update(Duration::from_secs(760), true, true);
+    talk.update(Duration::from_secs_f64(second), true, true);
     talk.hints.iter().map(|hint| (hint.kind.clone(), hint.state.clone(), hint.answer.clone())).collect()
 }
 
+/// Waits until nothing is being written any more, at this second of the call, and returns the hints.
+fn settled_at(screen: &mut Screen, second: f64) -> Vec<(Kind, talk::State, String)> {
+    screen.wait("the model", |app| hints_at(app, second).iter().all(|(_, state, _)| *state != talk::State::Writing));
+    hints_at(screen.app(), second)
+}
+
+fn noticed(words: &str) -> Kind {
+    Kind::Noticed(words.into())
+}
+
 #[test]
-fn only_questions_of_the_others_bring_a_hint_by_themselves() {
+fn a_question_of_the_others_brings_a_hint_at_once_and_my_own_does_not() {
     let mut screen = with_hints();
-    hear(screen.app(), Speaker::Me, "А сколько это будет стоить?", true);
     hear(screen.app(), Speaker::Others, "Да? Правда?", true);
-    hear(screen.app(), Speaker::Others, "Мы посмотрели ваше предложение.", true);
-    hear(screen.app(), Speaker::Others, "А что с поддержкой после запуска?", false);
+    hear(screen.app(), Speaker::Me, "А сколько это будет стоить?", true);
+    hear(screen.app(), Speaker::Others, "Мы посмотрели предложение.", true);
+    hear(screen.app(), Speaker::Others, "А что с поддержкой?", false);
     assert!(hints(screen.app()).is_empty(), "my own questions, small talk, statements, and hints switched off");
 
     // Two questions in a row belong together: one answer for both, not two that overtake each other.
@@ -221,6 +246,161 @@ fn only_questions_of_the_others_bring_a_hint_by_themselves() {
     screen.wait("the answer", |app| hints(app).iter().any(|(_, state, _)| *state == talk::State::Done));
     let both = Kind::Heard("А сколько это будет стоить? И когда вы сможете начать?".into());
     assert_eq!(hints(screen.app()), [(both, talk::State::Done, ANSWER.to_owned())]);
+}
+
+/// Nobody presses a button in the middle of a call. The model follows it, and speaks up when there is something to say:
+/// most of what needs an answer is no question, and speech recognition loses question marks.
+#[test]
+fn a_hint_comes_by_itself_when_the_others_have_said_something_and_pause() {
+    const PRICE: &str = "Честно говоря, сто восемьдесят тысяч для прототипа это дороговато";
+    let mut screen = with_hints();
+    hear_at(screen.app(), 100.0, Speaker::Others, "Да, хорошо.", true);
+    assert!(hints_at(screen.app(), 110.0).is_empty(), "a few words are no reason to look");
+    hear_at(screen.app(), 120.0, Speaker::Others, PRICE, true);
+    assert!(hints_at(screen.app(), 120.5).is_empty(), "they may only be taking a breath");
+    let shown = settled_at(&mut screen, 122.0);
+    assert_eq!(shown, [(noticed(PRICE), talk::State::Done, ANSWER.to_owned())], "with the words that it is about");
+
+    // Every look is a question to the model. The next one waits for a while, however much is said.
+    hear_at(
+        screen.app(),
+        126.0,
+        Speaker::Others,
+        "Другие предлагали нам то же самое заметно дешевле, вот и думаем",
+        true,
+    );
+    assert_eq!(hints_at(screen.app(), 130.0).len(), 1, "a quarter of a minute has not passed");
+    assert_eq!(settled_at(&mut screen, 137.5).len(), 2);
+    // What was looked at once is not looked at again.
+    assert_eq!(settled_at(&mut screen, 300.0).len(), 2, "nobody has said anything since then");
+    // What I say myself is no reason to look, once the others have been heard.
+    hear_at(screen.app(), 310.0, Speaker::Me, "Давайте я тогда покажу, из чего складывается эта цена", true);
+    assert_eq!(settled_at(&mut screen, 330.0).len(), 2);
+
+    // Switched off, nothing comes unasked, and switched on again it goes on.
+    hear_at(screen.app(), 340.0, Speaker::Others, "Ладно, а поддержку мы тогда считаем включённой в эту цену", false);
+    let talk = screen.app().talk.as_mut().unwrap();
+    talk.update(Duration::from_secs(350), false, true);
+    assert_eq!(talk.hints.len(), 2);
+    assert_eq!(settled_at(&mut screen, 351.0).len(), 3);
+}
+
+/// What the model is asked, and that it may keep quiet: then nobody ever sees that it has looked.
+#[test]
+fn a_look_that_finds_nothing_to_say_leaves_no_trace_and_one_that_finds_something_knows_the_call() {
+    let mut screen = with_hints();
+    hear_at(screen.app(), 100.0, Speaker::Others, "stand-in, say nothing и ещё несколько слов для порядка", true);
+    assert!(hints_at(screen.app(), 102.0).iter().all(|(.., answer)| answer.is_empty()));
+    assert!(settled_at(&mut screen, 103.0).is_empty(), "no card, not even an empty one");
+
+    hear_at(screen.app(), 120.0, Speaker::Me, "Прототип займёт двенадцать дней", true);
+    hear_at(
+        screen.app(),
+        121.0,
+        Speaker::Others,
+        "stand-in, say it back, и тогда десятого января уже показываем",
+        true,
+    );
+    let told = settled_at(&mut screen, 123.0).pop().unwrap().2;
+    assert!(told.contains("Me: Прототип займёт двенадцать дней"), "it knows both sides: {told}");
+    assert!(told.contains("I have not asked for anything") && told.contains("a single dash"), "{told}");
+    assert!(!told.contains("one microphone"), "the others have been heard");
+}
+
+/// At a table there is one microphone and nobody on the other side, and so it is for somebody who tries Echo alone.
+#[test]
+fn with_nobody_on_the_other_side_the_microphone_is_what_the_hints_follow() {
+    let mut screen = with_hints();
+    hear_at(screen.app(), 8.0, Speaker::Me, "Коллеги, добрый день, а меня вообще хорошо слышно?", true);
+    assert!(hints_at(screen.app(), 12.0).is_empty(), "in a call the first words may well be one's own");
+    hear_at(screen.app(), 30.0, Speaker::Me, "stand-in, say it back, а сколько это будет стоить?", true);
+    let asked = settled_at(&mut screen, 31.0).pop().unwrap();
+    assert!(matches!(asked.0, Kind::Heard(_)), "a question is answered at once");
+    assert!(asked.2.contains("Everybody talks into one microphone"), "{}", asked.2);
+    hear_at(screen.app(), 60.0, Speaker::Me, "И всё-таки сто восемьдесят тысяч за прототип это дорого", true);
+    assert_eq!(settled_at(&mut screen, 62.0).len(), 2, "and a doubt is noticed");
+
+    // Somebody has been heard on the other side after all. From now on it is a call like any other.
+    hear_at(screen.app(), 80.0, Speaker::Others, "Добрый день.", true);
+    hear_at(screen.app(), 90.0, Speaker::Me, "А сколько это будет стоить, как вы сами думаете?", true);
+    assert_eq!(settled_at(&mut screen, 100.0).len(), 2);
+}
+
+#[test]
+fn a_question_takes_the_place_of_a_look_that_nobody_has_seen_and_waits_for_one_that_is_being_read() {
+    let mut screen = with_hints();
+    // The model looks, and has not said anything yet.
+    hear_at(screen.app(), 100.0, Speaker::Others, "stand-in, keep silent и ещё несколько слов для порядка", true);
+    assert_eq!(hints_at(screen.app(), 102.0).len(), 1);
+    assert!(screen.app().talk.as_ref().unwrap().is_looking());
+    const QUESTION: &str = "stand-in, in one piece, а когда вы сможете начать?";
+    hear_at(screen.app(), 103.0, Speaker::Others, QUESTION, true);
+    let shown = settled_at(&mut screen, 104.0);
+    let question = Kind::Heard(QUESTION.into());
+    assert_eq!(shown, [(question.clone(), talk::State::Done, "All of it".to_owned())]);
+
+    // This one has begun to speak and does not end. Somebody may be reading it, so it is not torn away.
+    hear_at(screen.app(), 130.0, Speaker::Others, "Another long story, и ещё несколько слов для порядка", true);
+    screen.wait("the first words", |app| hints_at(app, 132.0).last().is_some_and(|(.., answer)| answer == "Once"));
+    assert!(!screen.app().talk.as_ref().unwrap().is_looking(), "it is on the screen already");
+    hear_at(screen.app(), 133.0, Speaker::Others, QUESTION, true);
+    assert_eq!(hints_at(screen.app(), 134.0).last().unwrap().2, "Once");
+    screen.act(Action::StopHint);
+    let shown = settled_at(&mut screen, 135.0);
+    assert_eq!((shown.len(), &shown[2].0), (3, &question), "and the question had its turn afterwards");
+}
+
+/// A subscription that is used up says no to every look. One card says so, and it is not asked every moment.
+#[test]
+fn a_service_that_refuses_is_left_alone_for_a_while_and_says_so_once() {
+    const SAID: &str = "stand-in, used up и ещё несколько слов для порядка";
+    let mut screen = with_hints();
+    hear_at(screen.app(), 100.0, Speaker::Others, SAID, true);
+    let shown = settled_at(&mut screen, 102.0);
+    assert!(matches!(&shown[..], [(Kind::Noticed(_), talk::State::Failed(Problem::Said(_)), _)]), "{shown:?}");
+    hear_at(screen.app(), 125.0, Speaker::Others, SAID, true);
+    assert!(!hints_at(screen.app(), 130.0).iter().any(|(_, state, _)| *state == talk::State::Writing), "not yet");
+    hints_at(screen.app(), 180.0);
+    assert_eq!(settled_at(&mut screen, 181.0).len(), 1, "it was asked again, and there is still one card");
+}
+
+/// Somebody who waits for a hint has to see that Echo listens, and that there is nothing to press.
+#[test]
+fn an_empty_panel_says_that_echo_listens_and_when_it_thinks() {
+    const LISTENS: &str =
+        "Слушаю разговор. Подсказка появится сама, когда будет что сказать. Ничего нажимать не нужно.";
+    let mut screen = with_hints();
+    screen.app().mode = Mode::Live;
+    screen.settle();
+    assert!(screen.has(LISTENS));
+    screen.save("hints-listening-dark");
+    hear_at(screen.app(), 740.0, Speaker::Others, "stand-in, keep silent и ещё несколько слов для порядка", true);
+    hints_at(screen.app(), 750.0);
+    screen.settle();
+    assert!(screen.has("Думаю, что подсказать…") && !screen.has(LISTENS));
+    screen.act(Action::StopHint);
+    assert!(screen.has(LISTENS));
+
+    // Above a hint that is there the same words stand in a line of their own.
+    screen.act(Action::Help(Kind::Aside("stand-in, in one piece".into())));
+    screen
+        .wait("the answer", |app| hints_at(app, 757.0).last().is_some_and(|(_, state, _)| *state == talk::State::Done));
+    hear_at(screen.app(), 780.0, Speaker::Others, "stand-in, keep silent и ещё несколько слов для порядка", true);
+    hints_at(screen.app(), 790.0);
+    screen.settle();
+    assert!(screen.has("Думаю, что подсказать…") && screen.has("All of it"));
+    screen.save("hints-looking-dark");
+    // The control bar listens as well.
+    screen.act(Action::StopHint);
+    screen.app().talk = Some(Talk::for_test(Text { is_ready: true, ..Text::default() }, Vec::new(), None));
+    screen.act(Action::SaveSettings);
+    screen.act(Action::SetBar(true));
+    screen.act(Action::ExpandBar(true));
+    assert!(screen.has("Слушаю разговор. Подсказка появится сама."));
+    screen.save_any("bar-listening-dark");
+    screen.app().settings.ai.auto_hints = false;
+    screen.settle();
+    assert!(!screen.shows("появится сама") && screen.shows("Подсказок пока нет"), "switched off, it says how to ask");
 }
 
 #[test]

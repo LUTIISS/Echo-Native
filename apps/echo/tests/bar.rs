@@ -36,7 +36,8 @@ const CLOSE: &str = "Свернуть пульт";
 const NEWS: &str = "Развернуть пульт: есть новая подсказка";
 const STOP: &str = "Остановить запись";
 const HIDE: &str = "Скрывать от показа экрана";
-const NO_HINTS: &str = "Подсказок пока нет";
+/// What an open bar says before the first hint. They come by themselves, unless that is switched off.
+const NO_HINTS: &str = "Слушаю разговор. Подсказка появится сама.";
 const SHOWN_ANYWAY: &str = "В этой версии macOS пульт виден";
 const LOST: &str = "Одна из дорожек больше не записывается. Возможно, на диске кончилось место.";
 /// A closed bar, and how wide an open one is.
@@ -406,7 +407,48 @@ fn sign(screen: &mut Screen, button: &str) -> bool {
 }
 
 #[test]
-fn asking_for_a_hint_opens_the_bar_and_a_hint_that_comes_by_itself_only_lights_a_sign() {
+fn a_hint_that_comes_by_itself_opens_a_bar_that_nobody_has_closed_and_lights_a_sign_in_one_that_was() {
+    let home = tempfile::tempdir().unwrap();
+    let mut screen = used(home.path());
+    a_call_with_hints(&mut screen);
+    screen.click(BAR);
+    assert!(screen.has(OPEN) && screen.size() == CLOSED, "a bar begins closed");
+    // Nobody has a hand free for a button in the middle of a call: the hint is there to be read.
+    hear(screen.app(), Speaker::Others, "А сколько это будет стоить?");
+    screen.wait("the answer", |app| answered(app) == 1);
+    assert!(screen.has(CLOSE) && screen.has("А сколько это будет стоить?") && screen.shows("Всё решили"));
+    assert!(!screen.has(NEWS) && !sign(&mut screen, CLOSE), "a sign would only repeat it");
+
+    // Whoever closes the bar wants it closed. From now on a sign is all, also in the next call and after a restart.
+    screen.click(CLOSE);
+    hear(screen.app(), Speaker::Others, "И когда вы сможете начать?");
+    screen.wait("the answer", |app| answered(app) == 2);
+    assert!(screen.has(NEWS) && screen.size() == CLOSED);
+    drop(screen);
+    let mut screen = Screen::start(home.path());
+    a_call_with_hints(&mut screen);
+    screen.click(BAR);
+    hear(screen.app(), Speaker::Others, "А сколько это будет стоить?");
+    screen.wait("the answer", |app| answered(app) == 1);
+    assert!(screen.has(NEWS) && screen.size() == CLOSED);
+
+    // Opened by hand, it is one that opens for a hint again.
+    screen.click(NEWS);
+    assert!(!screen.app().settings.bar.stays_closed && screen.app().settings.bar.expanded);
+
+    // A bar that was put away before the screen is shared stays away: a hint is no reason to show it to everybody.
+    screen.app().settings.bar.expanded = false;
+    let told = screen.commands_after(|screen| screen.app().act(Action::ToggleBar));
+    assert!(told.iter().any(|command| matches!(command, ViewportCommand::Visible(false))), "{told:?}");
+    hear(screen.app(), Speaker::Others, "И когда вы сможете начать?");
+    screen.wait("the answer", |app| answered(app) == 2);
+    assert!(screen.app().bar.as_ref().is_some_and(|bar| bar.is_put_away), "the hint has come, and the bar has not");
+    screen.act(Action::ToggleBar);
+    assert!(screen.has(CLOSE) && screen.has("И когда вы сможете начать?"), "back on the screen, the hint is there");
+}
+
+#[test]
+fn asking_for_a_hint_opens_the_bar_and_in_one_closed_by_hand_a_hint_that_comes_by_itself_only_lights_a_sign() {
     let mut screen = Screen::new(true);
     a_call_with_hints(&mut screen);
     screen.click(BAR);
@@ -997,7 +1039,7 @@ fn the_next_bar_is_where_the_last_one_was_left_and_as_it_was_left_also_after_a_r
     screen.click(HIDE);
     assert_eq!(saved(home.path()).bar.hidden, Some(false), "and so is this");
     screen.click(HANDLE);
-    let left = BarSettings { place: Some([640.0, 300.0]), expanded: true, hidden: Some(false) };
+    let left = BarSettings { place: Some([640.0, 300.0]), expanded: true, stays_closed: false, hidden: Some(false) };
     assert_eq!(saved(home.path()).bar, left, "and where it stood, as soon as it is left");
     assert_eq!(screen.corner(), BIG.min, "the big window is where it was");
 
@@ -1017,7 +1059,7 @@ fn the_next_bar_is_where_the_last_one_was_left_and_as_it_was_left_also_after_a_r
 
     // Another day, another call.
     let mut screen = Screen::start(home.path());
-    let left = BarSettings { place: Some([20.0, 400.0]), expanded: true, hidden: Some(false) };
+    let left = BarSettings { place: Some([20.0, 400.0]), expanded: true, stays_closed: false, hidden: Some(false) };
     assert_eq!(screen.app().settings.bar, left);
     a_call(&mut screen, 30);
     on_a_display(&mut screen);
@@ -1035,7 +1077,7 @@ fn the_next_bar_is_where_the_last_one_was_left_and_as_it_was_left_also_after_a_r
     screen.settle();
     eframe::App::on_exit(screen.app());
     drop(screen);
-    let left = BarSettings { place: Some([900.0, 10.0]), expanded: false, hidden: Some(true) };
+    let left = BarSettings { place: Some([900.0, 10.0]), expanded: false, stays_closed: true, hidden: Some(true) };
     assert_eq!(saved(home.path()).bar, left);
 }
 
@@ -1295,7 +1337,7 @@ fn a_bar_that_is_moved_while_its_answer_is_being_written_stays_where_the_user_pu
     let begun = Hint::for_test(Kind::Now, 700.0, "Сроки зависят от текстов.", talk::State::Writing);
     a_call_that_has(&mut screen, vec![begun]);
     on_a_display(&mut screen);
-    screen.app().settings.bar = BarSettings { place: Some([640.0, 300.0]), expanded: true, hidden: None };
+    screen.app().settings.bar = BarSettings { place: Some([640.0, 300.0]), expanded: true, ..BarSettings::default() };
     screen.act(Action::SetBar(true));
     assert_eq!(screen.corner(), pos2(640.0, 300.0));
     let writes = |screen: &mut Screen| {
@@ -1390,7 +1432,7 @@ fn a_bar_whose_display_is_unplugged_while_it_is_open_stays_where_the_system_puts
     screen.on_displays(vec![first, Display { frame: wide, work: wide, scale: 1.0 }]);
     screen.set_window(|window| window.outer_rect = Some(BIG));
     // Left near the lower edge of the second display, open: it stands as much higher as its hints need.
-    screen.app().settings.bar = BarSettings { place: Some([2000.0, 1000.0]), expanded: true, hidden: None };
+    screen.app().settings.bar = BarSettings { place: Some([2000.0, 1000.0]), expanded: true, ..BarSettings::default() };
     screen.act(Action::SetBar(true));
     let size = screen.size();
     assert_eq!(screen.corner(), pos2(2000.0, 1080.0 - size.y));
@@ -1522,7 +1564,8 @@ fn a_system_that_is_slow_to_move_a_window_does_not_send_the_bar_back_to_where_th
         a_call_that_has(&mut screen, vec![hint(Kind::Now, 700.0, LONG)]);
         on_a_display(&mut screen);
         let left = pos2(640.0, 300.0);
-        screen.app().settings.bar = BarSettings { place: Some([left.x, left.y]), expanded: true, hidden: None };
+        screen.app().settings.bar =
+            BarSettings { place: Some([left.x, left.y]), expanded: true, ..BarSettings::default() };
         // An open bar: it is put where it was left, and a picture later it is made as high as its hints.
         let told = screen.told_after(|screen| screen.app().act(Action::SetBar(true)));
         assert_eq!(moves(&told), [left, left], "{lag}: {told:?}");
@@ -1714,7 +1757,15 @@ fn the_words_of_the_bar_fit_in_every_language() {
         let last =
             Rect::from_min_max(pos2(switch.left() - 4.0, words.top()), pos2(switch.left() + 4.0, words.bottom()));
         assert_eq!(seen.dots(last, ink), 0, "{code}: they do not reach the switch, and are not cut by it");
-        // Nothing that is said is cut at the sides, and the bar has grown for all of it.
+        // Before the first hint: it comes by itself, and that takes two quiet lines at most.
+        let listening = place(&screen, &t.bar_listening);
+        assert!(inner.contains_rect(listening) && listening.height() <= 36.0, "{code}: {listening:?}");
+        // Switched off, the words say how to ask. Nothing that is said is cut at the sides, and the bar has grown for
+        // all of it.
+        screen.app().settings.ai.auto_hints = false;
+        screen.settle();
+        let window = Rect::from_min_size(Pos2::ZERO, screen.size());
+        let inner = window.shrink2(vec2(13.0, 0.0));
         let key = if cfg!(target_os = "macos") { "Ctrl+Option+H" } else { "Ctrl+Alt+H" };
         let said = [t.bar_empty_key.replace("{key}", key), t.bar_shown_anyway.clone()];
         for text in &said {

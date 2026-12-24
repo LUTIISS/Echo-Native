@@ -131,6 +131,11 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui, id: &str) {
             if let (Some(player), Some(duration)) = (&mut app.transcript.player, entry.audio_duration) {
                 player.set_duration(duration);
             }
+            if app.transcript.player.is_none() {
+                // The text of a call is there before its sound. By now that may have come.
+                let Transcript { player, video, .. } = Transcript::open(app, &entry);
+                (app.transcript.player, app.transcript.video) = (player, video);
+            }
             app.transcript.entry = Some(entry.clone());
         } else {
             // A moment that was asked for belongs to the recording that is being opened.
@@ -232,6 +237,7 @@ fn text_side(app: &mut EchoApp, ui: &mut Ui, entry: &Entry) {
     }
     let problem = match &app.transcript {
         Transcript { problem: Some(error), .. } => Some(crate::i18n::fill(&app.t().audio_error, &[("error", error)])),
+        Transcript { player: None, .. } if app.is_in_work(&entry.id) => Some(app.t().sound_on_its_way.clone()),
         Transcript { player: None, .. } => Some(app.t().media_not_available.clone()),
         _ => None,
     };

@@ -5,7 +5,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use echo::study::{Finished, Material, Study};
-use echo::talk::{Kind, Setup, State, Talk};
+use echo::talk::{Hint, Kind, Setup, State, Talk};
 use echo_ai::{Service, chat::Connection};
 use echo_capture::{Heard, Side};
 use echo_core::live::Options;
@@ -68,7 +68,8 @@ fn from_the_first_word_to_the_summary() {
     let mut talk = Talk::start(&tools, setup, || {});
     let listener = talk.listener().unwrap();
     let start = Instant::now();
-    let mut first_words: Vec<f64> = Vec::new();
+    // When the first words of every hint could be read, by the moment of the call that it belongs to.
+    let mut first_words: Vec<(f64, f64)> = Vec::new();
     for piece in 0..LENGTH * 25 {
         for side in [Side::Microphone, Side::Call] {
             let track = &tracks[usize::from(side == Side::Call)];
@@ -78,8 +79,10 @@ fn from_the_first_word_to_the_summary() {
         let next = start + Duration::from_millis(40 * (piece as u64 + 1));
         while Instant::now() < next {
             talk.update(start.elapsed(), true, true);
-            if talk.hints.len() > first_words.len() && talk.hints.last().unwrap().is_visible() {
-                first_words.push(start.elapsed().as_secs_f64());
+            for hint in talk.hints.iter().filter(|hint| hint.is_visible()) {
+                if first_words.iter().all(|(at, _)| *at != hint.at) {
+                    first_words.push((hint.at, start.elapsed().as_secs_f64()));
+                }
             }
             std::thread::sleep(Duration::from_millis(4));
         }
@@ -95,15 +98,26 @@ fn from_the_first_word_to_the_summary() {
         .filter(|phrase| phrase.speaker == Some(Speaker::Others) && phrase.text.contains('?'))
         .map(|phrase| phrase.end_time)
         .collect();
-    for (hint, (asked, shown)) in talk.hints.iter().zip(questions.iter().zip(&first_words)) {
-        let Kind::Heard(question) = &hint.kind else { panic!("nobody pressed the button") };
-        println!("--- {question}\n    the first words came {:.1} s after the question\n{}", shown - asked, hint.answer);
+    // Nobody presses the button. The questions are answered at once, and the model may notice something besides.
+    let (answers, noticed): (Vec<&Hint>, Vec<&Hint>) =
+        talk.hints.iter().partition(|hint| matches!(hint.kind, Kind::Heard(_)));
+    for hint in noticed {
+        println!("--- noticed at {:.0} s: {:?}\n{}", hint.at, hint.kind, hint.answer);
+    }
+    for (hint, asked) in answers.iter().zip(&questions) {
+        let shown = first_words.iter().find(|(at, _)| *at == hint.at).unwrap().1;
+        println!(
+            "--- {:?}\n    the first words came {:.1} s after the question\n{}",
+            hint.kind,
+            shown - asked,
+            hint.answer
+        );
         assert_eq!(hint.state, State::Done);
         assert!(shown - asked < 4.0);
     }
-    assert_eq!(talk.hints.len(), 2);
-    assert!(talk.hints[0].answer.contains("12") || talk.hints[0].answer.contains("двенадцат"));
-    assert!(talk.hints[1].answer.contains("30"));
+    assert_eq!(answers.len(), 2);
+    assert!(answers[0].answer.contains("12") || answers[0].answer.contains("двенадцат"));
+    assert!(answers[1].answer.contains("30"));
 
     let (segments, notes) = talk.finish(Duration::from_secs(8));
     let recording = Recording {

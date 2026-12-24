@@ -2,7 +2,7 @@
 #![allow(dead_code, reason = "every test file uses its own part")]
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -21,14 +21,31 @@ use echo_core::live::Text;
 use echo_core::settings::{Navigation, Settings};
 use echo_core::tools::Tools;
 use echo_keys::screen::{Desktop, Display};
+use eframe::egui_wgpu::{RendererOptions, WgpuSetup, WgpuSetupExisting};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
+use egui_kittest::wgpu::{WgpuTestRenderer, create_render_state, default_wgpu_setup};
 
 /// What the closed project chooser is called, whatever it has chosen.
 pub const CHOOSER: &str = "Выбрать проект";
 
 /// What the stand-in for Claude Code answers to everything.
 pub const ANSWER: &str = "## Кратко\nВсё решили. [00:01]\n- [ ] Сделать макеты";
+
+/// What draws the pictures of a test. All tests of a file share one graphics device, which is never given back.
+///
+/// Each test used to make one of its own and to throw it away while others were drawing. On the Windows runner, where
+/// a program does the work of a graphics card, a test program once went down in the middle of that.
+fn renderer() -> WgpuTestRenderer {
+    static DEVICE: OnceLock<WgpuSetup> = OnceLock::new();
+    let device = DEVICE.get_or_init(|| {
+        let state = create_render_state(default_wgpu_setup(), RendererOptions::PREDICTABLE);
+        let instance = eframe::wgpu::Instance::default();
+        let (adapter, device, queue) = (state.adapter, state.device, state.queue);
+        WgpuSetup::Existing(WgpuSetupExisting { instance, adapter, device, queue })
+    });
+    WgpuTestRenderer::from_setup(device.clone())
+}
 
 pub struct Screen {
     pub harness: Harness<'static, EchoApp>,
@@ -392,7 +409,7 @@ impl Screen {
             builder = builder.allow_missing_glyphs();
         }
         let made_up_sound = sound.clone();
-        let harness = builder.with_step_dt(0.25).wgpu().build_eframe(move |cc| {
+        let harness = builder.with_step_dt(0.25).renderer(renderer()).build_eframe(move |cc| {
             let mut app = EchoApp::with_settings(&cc.egui_ctx, settings, path, tools);
             app.today = Some("2026-12-22".parse().unwrap());
             app.user = "Sergey".into();

@@ -228,6 +228,8 @@ strings! {
     overview_tasks_wait, overview_tasks_need_ai, overview_no_open_tasks, overview_all_done,
     overview_no_tasks_in_summaries, overview_empty_title, overview_empty_folder, overview_empty_hint,
     overview_record_call, overview_none_in_period, overview_none_hint, overview_show_all_time, overview_counting,
+    // Hints that come by themselves, and a call whose text is there before its sound.
+    bar_listening, hints_looking, sound_on_its_way,
 }
 
 /// Spoken languages offered for transcription, by Whisper's codes.

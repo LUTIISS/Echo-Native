@@ -132,6 +132,22 @@ impl Project {
         self.documents.iter().filter(|document| !document.text.is_empty())
     }
 
+    /// What helps to understand something that was said, in a few thousand bytes: what the project is about, its names
+    /// and terms as they are spelled, and the passages that have most to do with `text`. A summary is about the call.
+    /// With all documents before it a model reads eight times as much, and writes the same.
+    pub fn digest(&self, text: &str, room: usize) -> String {
+        let mut digest = self.introduction();
+        let names = self.names();
+        if !names.is_empty() {
+            digest += &format!("\n# Names and terms, as they are spelled\n{names}\n");
+        }
+        let passages = self.passages(text, room);
+        if !passages.is_empty() {
+            digest += &format!("\n# From the documents of the project\n{}\n", passages.join("\n"));
+        }
+        digest
+    }
+
     /// The passages that have most to do with `text`, the best first, in at most `room` bytes.
     pub fn passages(&self, text: &str, room: usize) -> Vec<String> {
         let mut left = room;

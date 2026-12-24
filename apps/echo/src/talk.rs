@@ -31,6 +31,12 @@ pub struct Talk {
     pub hints: Vec<Hint>,
     /// The others have asked this while the user's own question was being answered. It is next.
     waiting: Option<String>,
+    /// How many words were said since the model was asked last, by those it listens to.
+    unweighed: usize,
+    /// When one of them was heard last.
+    heard: Duration,
+    /// When the model may look at the call by itself again.
+    rests_until: Duration,
     /// What the assistant has not heard yet.
     untold: Vec<Segment>,
     opening: Option<Receiver<Arc<Project>>>,
@@ -61,10 +67,19 @@ pub struct Hint {
 pub enum Kind {
     /// The others have asked this.
     Heard(String),
+    /// Nobody has asked for anything. The model follows the call, and it has something to say about these words.
+    Noticed(String),
     /// The user pressed the button.
     Now,
     /// The user typed this.
     Aside(String),
+}
+
+impl Kind {
+    /// Nobody has wished for it, so the model may decide that there is nothing to say.
+    fn came_by_itself(&self) -> bool {
+        matches!(self, Self::Heard(_) | Self::Noticed(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,11 +90,9 @@ pub enum State {
 }
 
 impl Hint {
-    /// The model may decide that a question needs no help. Until it is clear, nothing is shown.
+    /// The model may decide that there is nothing to help with. Until it is clear, nothing is shown.
     pub fn is_visible(&self) -> bool {
-        !matches!(self.kind, Kind::Heard(_))
-            || matches!(self.state, State::Failed(_))
-            || !prompts::is_nothing(&self.answer)
+        !self.kind.came_by_itself() || matches!(self.state, State::Failed(_)) || !prompts::is_nothing(&self.answer)
     }
 
     fn has_text(&self) -> bool {
@@ -248,6 +261,45 @@ impl Talk {
         {
             self.ask(Kind::Heard(question), now);
         }
+        if auto_hints {
+            self.look(now);
+        }
+    }
+
+    /// Follows the call without being asked. When those it listens to have said something and pause, the model looks
+    /// whether there is anything worth saying. Often there is not, and then nothing appears.
+    fn look(&mut self, now: Duration) {
+        /// "Да, конечно, слышу вас" is no reason to look.
+        const WORDS: usize = 8;
+        /// They may only be taking a breath.
+        const PAUSE: Duration = Duration::from_millis(1500);
+        let is_quiet = now.saturating_sub(self.heard) >= PAUSE;
+        if self.unweighed < WORDS || !is_quiet || now < self.rests_until || self.is_writing() || !self.is_connected() {
+            return;
+        }
+        let is_listened_to = |phrase: &&Segment| self.listens_to(phrase.speaker, now);
+        let Some(words) = self.text.phrases.iter().rev().find(is_listened_to).map(|phrase| last_words(&phrase.text))
+        else {
+            return;
+        };
+        self.ask(Kind::Noticed(words), now);
+    }
+
+    /// Whose words may call for a hint: those of the others. As long as nobody has been heard on their side, everybody
+    /// talks into one microphone, at a table or alone while trying Echo out, and then the microphone is what counts.
+    fn listens_to(&self, speaker: Option<Speaker>, now: Duration) -> bool {
+        speaker == Some(Speaker::Others) || (speaker == Some(Speaker::Me) && self.has_one_microphone(now))
+    }
+
+    fn has_one_microphone(&self, now: Duration) -> bool {
+        /// In a call the first words may well be one's own.
+        const PATIENCE: Duration = Duration::from_secs(15);
+        now >= PATIENCE && !self.text.phrases.iter().any(|phrase| phrase.speaker == Some(Speaker::Others))
+    }
+
+    /// The model is looking whether there is something to say, and has not said anything yet.
+    pub fn is_looking(&self) -> bool {
+        self.hints.last().is_some_and(|hint| hint.state == State::Writing && !hint.is_visible())
     }
 
     fn is_writing(&self) -> bool {
@@ -260,8 +312,10 @@ impl Talk {
         match &event {
             live::Event::Phrase(phrase) => {
                 self.untold.push(phrase.clone());
-                if auto_hints && phrase.speaker == Some(Speaker::Others) {
-                    asked = question(&phrase.text);
+                if self.listens_to(phrase.speaker, now) {
+                    self.unweighed += phrase.text.split_whitespace().count();
+                    self.heard = now;
+                    asked = question(&phrase.text).filter(|_| auto_hints);
                 }
             }
             live::Event::Gone(id) => self.untold.retain(|phrase| phrase.id != *id),
@@ -278,6 +332,10 @@ impl Talk {
             Some(Hint { kind: Kind::Heard(first), state: State::Writing, .. }) => {
                 self.ask(Kind::Heard(together(Some(first))), now);
             }
+            // Nobody has wished for that one, and nobody has seen a word of it.
+            Some(hint @ Hint { kind: Kind::Noticed(_), state: State::Writing, .. }) if !hint.is_visible() => {
+                self.ask(Kind::Heard(question), now);
+            }
             // What the user has asked for comes first.
             Some(Hint { state: State::Writing, .. }) => self.waiting = Some(together(self.waiting.as_ref())),
             _ => self.ask(Kind::Heard(question), now),
@@ -285,16 +343,24 @@ impl Talk {
     }
 
     pub fn ask(&mut self, kind: Kind, now: Duration) {
+        /// Between an answer and the next look. A look is a question to the model like any other, and it costs the
+        /// same.
+        const REST: Duration = Duration::from_secs(15);
         if self.assistant.is_none() {
             return;
         }
+        (self.unweighed, self.rests_until) = (0, now + REST);
         self.untold.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
         let mut news = text::timestamped(&self.untold, NAMES) + "\n";
-        let task = match &kind {
+        let mut task = match &kind {
             Kind::Heard(question) => prompts::heard_question(question),
+            Kind::Noticed(_) => prompts::LOOK.to_owned(),
             Kind::Now => prompts::HINT.to_owned(),
             Kind::Aside(question) => prompts::aside(question),
         };
+        if kind.came_by_itself() && self.has_one_microphone(now) {
+            task = format!("{}\n\n{task}", prompts::ONE_MICROPHONE);
+        }
         let knows_all = |project: &&Arc<Project>| self.knows_project.load(Ordering::Relaxed) && project.fits(self.room);
         if let Some(project) = self.project.as_ref().filter(|project| !knows_all(project)) {
             // The documents are too long to be known by heart, so what may matter now comes along.
@@ -312,7 +378,9 @@ impl Talk {
         self.untold.clear();
         self.stop();
         // Asked once more, so the card that says why it did not work has done its duty.
-        self.hints.retain(|hint| hint.kind != kind || !matches!(hint.state, State::Failed(_)) || hint.has_text());
+        let is_asked_again =
+            |hint: &Hint| hint.kind == kind || matches!((&hint.kind, &kind), (Kind::Noticed(_), Kind::Noticed(_)));
+        self.hints.retain(|hint| !is_asked_again(hint) || !matches!(hint.state, State::Failed(_)) || hint.has_text());
         let Some(assistant) = &mut self.assistant else { return };
         let id = assistant.ask(news, task);
         self.problem = None;
@@ -345,13 +413,17 @@ impl Talk {
             Event::Text(_, text) if hint.state == State::Writing => hint.answer += &text,
             Event::Done(_) => {
                 hint.state = if hint.has_text() { State::Done } else { State::Failed(Problem::Empty) };
-                if matches!(hint.kind, Kind::Heard(_)) && prompts::is_nothing(&hint.answer) {
+                if hint.kind.came_by_itself() && prompts::is_nothing(&hint.answer) {
                     self.hints.remove(index);
                 }
             }
             Event::Failed(_, problem) => {
                 if matches!(problem, Problem::SignedOut | Problem::NotInstalled | Problem::NoKey) {
                     self.problem = Some(problem.clone());
+                }
+                if matches!(hint.kind, Kind::Noticed(_)) {
+                    // A subscription that is used up stays so for a while. One card says it, not one every moment.
+                    self.rests_until += Duration::from_secs(60);
                 }
                 hint.state = State::Failed(problem);
             }
@@ -365,7 +437,7 @@ impl Talk {
             live.finish(&mut self.text, patience);
         }
         let title = |kind: Kind| match kind {
-            Kind::Heard(question) | Kind::Aside(question) => question,
+            Kind::Heard(words) | Kind::Noticed(words) | Kind::Aside(words) => words,
             Kind::Now => String::new(),
         };
         let is_kept = |hint: &Hint| hint.is_visible() && hint.has_text();
@@ -453,6 +525,22 @@ pub fn known(project: Option<&Project>, earlier: &[Earlier], room: usize) -> Kno
     Known { documents, calls }
 }
 
+/// What stands above a hint that nobody has asked for: the end of what was said, short enough to be taken in at a
+/// glance.
+fn last_words(phrase: &str) -> String {
+    const LONGEST: usize = 140;
+    let phrase = phrase.trim();
+    if phrase.chars().count() <= LONGEST {
+        return phrase.to_owned();
+    }
+    let from = phrase.char_indices().rev().nth(LONGEST - 1).map_or(0, |(at, _)| at);
+    let end = &phrase[from..];
+    // From the beginning of a sentence where there is one, or else of a word.
+    let start = end.find(['.', '!', '?', '…']).filter(|at| *at + 40 < end.len()).or_else(|| end.find(' '));
+    let words = start.map_or(end, |at| end[at..].trim_start_matches(|c: char| !c.is_alphanumeric()));
+    format!("…{words}")
+}
+
 /// The sentences of a phrase that ask something. Short ones, such as "Yes?" or "Really?", need no help.
 fn question(phrase: &str) -> Option<String> {
     let mut questions = Vec::new();
@@ -495,6 +583,22 @@ mod tests {
         {
             assert_eq!(question(whole).as_deref(), Some(whole));
         }
+    }
+
+    #[test]
+    fn what_stands_above_a_hint_is_short_and_ends_with_what_was_said_last() {
+        assert_eq!(last_words(" Это дороговато. "), "Это дороговато.");
+        let long = "Мы посмотрели предложение и обсудили его внутри, у нас было три встречи с разными отделами. Но честно \
+                    говоря, сто восемьдесят тысяч для прототипа это дороговато, другие предлагали заметно дешевле.";
+        assert_eq!(
+            last_words(long),
+            "…Но честно говоря, сто восемьдесят тысяч для прототипа это дороговато, другие предлагали заметно дешевле."
+        );
+        // One sentence without an end: from the beginning of a word.
+        let endless = "и потом мы ещё раз всё посчитаем ".repeat(12);
+        let shown = last_words(&endless);
+        assert!(shown.starts_with('…') && shown.chars().count() <= 141, "{shown}");
+        assert!(endless.contains(&format!(" {}", shown.trim_start_matches('…'))), "{shown}");
     }
 
     #[test]

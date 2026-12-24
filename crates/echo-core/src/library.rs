@@ -107,11 +107,6 @@ impl Library {
         read_json(&self.entry_path(id)).map(whole)
     }
 
-    /// Also `true` for a damaged entry, which must not be written over.
-    pub(crate) fn contains(&self, id: &str) -> bool {
-        self.entry_path(id).exists()
-    }
-
     /// The entry of the call that was recorded into this folder.
     pub fn entry_of(&self, recording: &Path) -> Option<Entry> {
         self.entries().into_iter().find(|entry| self.recording_dir(entry).as_deref() == Some(recording))

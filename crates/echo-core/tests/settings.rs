@@ -134,7 +134,7 @@ fn a_new_computer_starts_with_these() {
     assert_eq!(settings.navigation, Navigation::Left);
     // Nobody has said whether the bar of a call is to be kept out of a shared screen, so the window decides by
     // what the system does. The window of Echo is not kept out.
-    assert_eq!(settings.bar, BarSettings { place: None, expanded: false, hidden: None });
+    assert_eq!(settings.bar, BarSettings { place: None, expanded: false, stays_closed: false, hidden: None });
     assert!(!settings.hide_window);
     assert!(settings.global_keys, "the keys work until somebody switches them off");
     assert_eq!(settings.library_dir(), default_library_dir());
@@ -245,22 +245,24 @@ fn the_bar_of_a_call_is_kept_as_it_was_left_and_an_old_file_has_it_as_a_new_comp
     let mut settings = Settings::load(&file);
     assert_eq!((settings.bar.clone(), settings.hide_window), (BarSettings::default(), false));
 
-    settings.bar = BarSettings { place: Some([1180.5, 64.0]), expanded: true, hidden: Some(false) };
+    settings.bar = BarSettings { place: Some([1180.5, 64.0]), expanded: true, stays_closed: true, hidden: Some(false) };
     settings.hide_window = true;
     settings.save(&file).unwrap();
     let written: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     // Under names that the next version can rely on.
-    assert_eq!(written["bar"], serde_json::json!({"place": [1180.5, 64.0], "expanded": true, "hidden": false}));
+    let names = serde_json::json!({"place": [1180.5, 64.0], "expanded": true, "staysClosed": true, "hidden": false});
+    assert_eq!(written["bar"], names);
     assert_eq!(written["hideWindow"], true);
     assert_eq!(Settings::load(&file), settings);
 
     // One part of the bar that cannot be read falls back alone. The rest of the bar and of the file stays.
     type Lost = Box<dyn Fn(&mut Settings)>;
-    let cases: [(&str, &str, Lost); 5] = [
+    let cases: [(&str, &str, Lost); 6] = [
         ("[1180.5, 64.0]", "\"top right\"", Box::new(|settings| settings.bar.place = None)),
         ("[1180.5, 64.0]", "[1180.5]", Box::new(|settings| settings.bar.place = None)),
         ("[1180.5, 64.0]", "[null, null]", Box::new(|settings| settings.bar.place = None)),
         ("\"expanded\": true", "\"expanded\": \"yes\"", Box::new(|settings| settings.bar.expanded = false)),
+        ("\"staysClosed\": true", "\"staysClosed\": 1", Box::new(|settings| settings.bar.stays_closed = false)),
         ("\"hidden\": false", "\"hidden\": 0", Box::new(|settings| settings.bar.hidden = None)),
     ];
     let good = String::from_utf8(fs::read(&file).unwrap()).unwrap();
@@ -319,7 +321,7 @@ fn what_the_user_says_about_hiding_the_bar_is_kept_and_what_an_older_version_wro
     ] {
         fs::write(&file, written).unwrap();
         let settings = Settings::load(&file);
-        let bar = BarSettings { place: Some([10.0, 20.0]), expanded: true, hidden: said };
+        let bar = BarSettings { place: Some([10.0, 20.0]), expanded: true, stays_closed: false, hidden: said };
         assert_eq!(settings.bar, bar, "{written}");
         // Saved again, the old name is gone, and what was said is still said.
         settings.save(&file).unwrap();

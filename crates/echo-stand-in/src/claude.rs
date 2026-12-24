@@ -181,9 +181,10 @@ fn the_real_way() {
     say(r#"{"type":"result","subtype":"success","is_error":false,"result":"Hello","duration_ms":12}"#);
 }
 
-/// What a message asks this program to do: the words after `stand-in, `.
+/// What a message asks this program to do: the words after `stand-in, `. A question that was stopped before it was sent
+/// comes along with the next one, so the last wish is what counts.
 pub fn wish(line: &str) -> &str {
-    let Some((_, rest)) = line.split_once("stand-in, ") else { return "" };
+    let Some((_, rest)) = line.rsplit_once("stand-in, ") else { return "" };
     let end = rest.find(|letter: char| !(letter.is_ascii_lowercase() || letter == ' ')).unwrap_or(rest.len());
     rest[..end].trim_end()
 }

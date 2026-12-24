@@ -376,7 +376,7 @@
   "aiEmpty": "Das Modell hat nicht geantwortet",
   "aiHintsModel": "Modell für Hinweise",
   "aiSummaryModel": "Modell für Protokolle",
-  "aiAutoHints": "Bei Fragen helfen",
+  "aiAutoHints": "Im Gespräch von selbst helfen",
   "aiAutoSummary": "Nach dem Gespräch protokollieren",
   "aiChooseModel": "Auswählen...",
   "aiFindModel": "Modell suchen...",
@@ -392,12 +392,12 @@
   "liveFailed": "Der Live-Text wurde beendet, die Aufnahme läuft weiter. {error}",
   "hints": "Hinweise",
   "hintNow": "Hilf mir",
-  "hintsEmpty": "Ein Hinweis erscheint, wenn die anderen etwas fragen. Oder klicken Sie jederzeit auf „Hilf mir“.",
+  "hintsEmpty": "Echo hört zu. Ein Hinweis erscheint von selbst, wenn es etwas zu sagen gibt. Sie müssen nichts drücken.",
   "hintsManual": "Klicken Sie auf „Hilf mir“, und Echo schlägt eine Antwort vor.",
   "hintsNoAi": "Verbinden Sie einen KI-Dienst, und er hilft Ihnen im Gespräch.",
   "connectAi": "Verbinden",
   "autoHints": "Automatisch",
-  "autoHintsHint": "Helfen, sobald die anderen etwas fragen",
+  "autoHintsHint": "Von selbst helfen, wenn es etwas zu sagen gibt. Sonst nur auf Knopfdruck",
   "whatToSay": "Was jetzt sagen",
   "askInCall": "Zum Gespräch fragen...",
   "earlier": "Früher",
@@ -580,5 +580,8 @@
   "keyMicrophone": "Mikrofon für alle aus- oder einschalten",
   "keyBar": "Leiste vom Bildschirm nehmen oder zurückholen",
   "keyTaken": "{key} ist von einem anderen Programm belegt und wirkt in Echo nicht.",
-  "unmuteNow": "Einschalten"
+  "unmuteNow": "Einschalten",
+  "barListening": "Echo hört zu. Ein Hinweis erscheint von selbst.",
+  "hintsLooking": "Suche nach einem Hinweis…",
+  "soundOnItsWay": "Der Ton des Gesprächs wird noch gespeichert. Der Text ist schon lesbar."
 }

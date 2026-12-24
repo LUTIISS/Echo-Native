@@ -56,6 +56,9 @@ pub struct BarSettings {
     pub place: Option<[f32; 2]>,
     /// Left open, with the hints under its head.
     pub expanded: bool,
+    /// Closed by hand. Then a hint that comes by itself lights a sign and opens nothing, until the user opens the bar
+    /// again. As long as nobody has closed it, such a hint opens it.
+    pub stays_closed: bool,
     /// What the user has said about keeping the bar out of a shared screen. `None` until somebody touches the
     /// switch. Until then the system is asked where it keeps a window out, and is not asked where it shows the
     /// window anyway.
