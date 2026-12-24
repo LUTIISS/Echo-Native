@@ -86,6 +86,9 @@ fn settings_that_cannot_be_read_do_not_keep_echo_from_opening() {
 fn a_key_never_reaches_the_settings_file() {
     let home = home();
     let mut screen = Screen::start(home.path());
+    // Opening the section checks the connection. For a service with a key that means the password store of this
+    // computer and the service itself, and a test asks neither.
+    screen.app().ai.lister = |_| Ok(Vec::new());
     screen.app().settings.ai.service = Some("anthropic".into());
     screen.app().ai.key = "sk-ant-very-secret".into();
     screen.act(Action::SaveSettings);
