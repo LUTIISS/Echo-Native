@@ -2,6 +2,7 @@
 #![allow(dead_code, reason = "every test file uses its own part")]
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use echo::EchoApp;
@@ -445,7 +446,24 @@ impl Screen {
 
     /// What is on the screen right now, to look at its colors.
     pub fn picture(&mut self) -> Picture {
-        Picture(self.harness.render().unwrap())
+        Picture(self.render())
+    }
+
+    /// Draws the screen, one picture at a time for all the tests of a file. A build machine draws in software on two
+    /// slow cores. With several tests drawing side by side, one picture took longer there than the ten seconds that
+    /// the renderer waits, and the test failed although nothing was wrong with the screen.
+    fn render(&mut self) -> image::RgbaImage {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut tries = 0;
+        loop {
+            match self.harness.render() {
+                Ok(picture) => return picture,
+                // The work that was too slow is done by the next try. Anything else is a real failure.
+                Err(error) if tries < 2 && error.contains("timed out") => tries += 1,
+                Err(error) => panic!("the screen cannot be drawn: {error}"),
+            }
+        }
     }
 
     pub fn save(&mut self, name: &str) {
@@ -455,7 +473,7 @@ impl Screen {
 
     /// Also for windows of another size.
     pub fn save_any(&mut self, name: &str) -> image::RgbaImage {
-        let picture = self.harness.render().unwrap();
+        let picture = self.render();
         if let Some(dir) = std::env::var_os("ECHO_SCREENS").map(PathBuf::from) {
             std::fs::create_dir_all(&dir).unwrap();
             picture.save(dir.join(format!("{name}.png"))).unwrap();
