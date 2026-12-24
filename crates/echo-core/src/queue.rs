@@ -189,6 +189,7 @@ fn transcribe_file(job: &Job, path: &Path, scratch: &Scratch, send: &dyn Fn(Even
         kind: None,
         summary: None,
         notes: Vec::new(),
+        analysis: None,
         in_project_memory: true,
         note_authors: std::collections::BTreeMap::new(),
         extra: serde_json::Map::new(),

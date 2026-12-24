@@ -25,6 +25,8 @@ pub enum Tab {
     Text,
     Summary,
     Questions,
+    /// How the call went: see `analysis.rs`.
+    Analysis,
 }
 
 /// The work on one recording. It goes on when another one is opened.
@@ -38,6 +40,8 @@ pub struct Study {
     pub asked: Option<Answer>,
     /// Typed, but not sent yet.
     pub question: String,
+    /// A model is looking for the moments that say how the recording went: see `analysis.rs`.
+    pub analysis: Option<crate::analysis::Reading>,
 }
 
 /// An answer on its way.
@@ -59,6 +63,7 @@ pub struct Answer {
 pub enum Finished {
     Summary(Summary),
     Note(Note),
+    Analysis(echo_core::analysis::Analysis),
 }
 
 /// Everything a model needs to know about a recording.
@@ -70,7 +75,7 @@ pub struct Material {
 
 /// How much of a project a model is told before it reads the recording.
 #[derive(Clone, Copy, PartialEq)]
-enum Telling {
+pub(crate) enum Telling {
     /// Everything, as far as it fits: a question may be about any of it.
     Whole,
     /// What helps to understand what was said.
@@ -78,7 +83,7 @@ enum Telling {
 }
 
 impl Material {
-    fn role(self, connection: Connection, instructions: &'static str, telling: Telling) -> Role {
+    pub(crate) fn role(self, connection: Connection, instructions: &'static str, telling: Telling) -> Role {
         /// For the passages of a digest.
         const PASSAGES: usize = 8_000;
         let room = background_room(&connection);
@@ -144,7 +149,9 @@ impl Study {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.is_answering() || self.summary.as_ref().is_some_and(|summary| summary.problem.is_none())
+        self.is_answering()
+            || self.summary.as_ref().is_some_and(|summary| summary.problem.is_none())
+            || self.analysis.as_ref().is_some_and(crate::analysis::Reading::is_busy)
     }
 
     pub fn is_answering(&self) -> bool {
@@ -180,6 +187,11 @@ impl Study {
                     self.asked = None;
                 }
             }
+        }
+        // The moments of an analysis, see `analysis.rs`.
+        if let Some(analysis) = self.analysis.as_mut().and_then(crate::analysis::Reading::update) {
+            finished.push(Finished::Analysis(analysis));
+            self.analysis = None;
         }
         finished
     }

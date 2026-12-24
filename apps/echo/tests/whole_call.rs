@@ -1,9 +1,11 @@
 //! A call from the first word to the summary, with everything real except the people: the Mac speaks both sides, Whisper
-//! writes it down, and Claude helps. `cargo test -p echo --test whole_call -- --ignored --nocapture`
+//! writes it down, and Claude helps, sums it up and points at the moments that say how it went.
+//! `cargo test -p echo --test whole_call -- --ignored --nocapture`
 
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use echo::analysis::Reading;
 use echo::study::{Finished, Material, Study};
 use echo::talk::{Hint, Kind, Setup, State, Talk};
 use echo_ai::{Service, chat::Connection};
@@ -131,10 +133,14 @@ fn from_the_first_word_to_the_summary() {
     let start = Instant::now();
     let material = || Material { entry: entry.clone(), library: library.clone(), project: project.clone() };
     study.summarize(material(), connection.clone(), "Claude".into(), || {});
+    // And how the call went: the moments that the model points at, each with words that were said.
+    study.analysis = Some(Reading::start(material(), connection.clone(), "Claude".into(), || {}));
     study.ask("Что я обещал и к какому сроку?".into(), material(), connection, "Claude".into(), || {});
     let mut finished = 0;
-    while finished < 2 {
+    while finished < 3 {
         assert!(start.elapsed() < Duration::from_secs(90));
+        // An answer that could not be had or could not be read ends nothing: it would be waited for in vain.
+        assert_eq!(study.analysis.as_ref().and_then(|reading| reading.problem.clone()), None);
         for done in study.update() {
             finished += 1;
             match done {
@@ -144,6 +150,17 @@ fn from_the_first_word_to_the_summary() {
                 }
                 Finished::Note(note) => {
                     println!("=== answer after {:.1} s\n{}", start.elapsed().as_secs_f64(), note.answer);
+                }
+                Finished::Analysis(analysis) => {
+                    let (after, thrown_away) = (start.elapsed().as_secs_f64(), analysis.unfound);
+                    println!("=== analysis after {after:.1} s, {thrown_away} thrown away");
+                    for moment in &analysis.moments {
+                        let (at, who) = (echo_core::text::timestamp(moment.at), moment.who);
+                        println!("{at} {who:?} {:?} {} «{}»: {}", moment.kind, moment.weight, moment.quote, moment.why);
+                    }
+                    // Whatever is here was said: these are words of the transcript, at the time of their line.
+                    let said = |at: f64| entry.segments.iter().any(|line| line.start_time == at);
+                    assert!(analysis.moments.iter().all(|moment| said(moment.at)));
                 }
             }
         }

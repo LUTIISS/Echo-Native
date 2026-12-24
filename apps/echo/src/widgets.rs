@@ -156,6 +156,27 @@ pub fn chip_row(ui: &mut Ui, background: Color32, content: impl FnOnce(&mut Ui))
     }
 }
 
+/// One of a row of choices, as round as it is high: the days above the list of recordings, the kinds of moments in
+/// the analysis of a call. The chosen one is filled with the color of text. `ground` is what the others are filled
+/// with: a step away from what the row lies on.
+pub fn pill(ui: &mut Ui, id: impl egui::AsIdSalt, label: &str, is_chosen: bool, ground: Color32) -> Response {
+    let palette = colors(ui);
+    let weight = if is_chosen { Weight::Semibold } else { Weight::Regular };
+    let color = if is_chosen { palette.background } else { palette.secondary };
+    let text = line(ui, label, font(12.0, weight), color, 240.0);
+    let (chip, _) = ui.allocate_exact_size(vec2(text.size().x + 20.0, 22.0), Sense::hover());
+    let response = clickable(ui, chip, id, label);
+    if is_chosen {
+        // The fill is only painted. Whoever listens to the screen hears which one is chosen.
+        ui.ctx().accesskit_node_builder(response.id, |node| node.set_selected(true));
+    }
+    let hover = feedback(ui, &response).hover;
+    let fill = if is_chosen { palette.foreground } else { blend(ground, palette.highlight, hover) };
+    ui.painter().rect_filled(chip, 11.0, fill);
+    paint(ui.painter(), text, Align2::CENTER_CENTER, chip.center());
+    response
+}
+
 /// What a pointer that rests on something is told, in a window as narrow as the control bar of a call. The words
 /// are as wide as the window lets them be, and go on in the next line: the hover text of egui is laid out for a
 /// wide window, and the edge of a narrow one would cut it. Whoever listens to the screen hears the words after the

@@ -694,7 +694,8 @@ fn the_search_field_never_lies_on_the_tabs_however_little_room_there_is() {
         screen.harness.set_size(MIN_SIZE);
         screen.act(Action::Show(View::Entry(id(1))));
         let t = language.strings();
-        let (tabs, field) = (place(&screen, &t.tab_questions), place(&screen, &t.find_in_recording));
+        // The last of the parts is the analysis of the call.
+        let (tabs, field) = (place(&screen, &t.tab_analysis), place(&screen, &t.find_in_recording));
         assert!(
             tabs.right() + 8.0 <= field.left(),
             "{code}: the tabs end at {} and the field begins at {}",
@@ -706,28 +707,39 @@ fn the_search_field_never_lies_on_the_tabs_however_little_room_there_is() {
         assert!(field.right() <= MIN_SIZE.x - 8.0, "{code}: inside the window");
     }
 
-    // A video leaves the text half of the room, and a large one much less.
+    // A video leaves the text less of the room, and a large one much less. In a window a little wider than the
+    // smallest the field still stands next to the four tabs, only narrower.
     let mut screen = Screen::new(true);
     let film = screen.app().library.media_dir().join(format!("{}.mov", id(5)));
     std::fs::write(film, "").unwrap();
     screen.act(Action::OpenLibrary);
-    screen.harness.set_size(MIN_SIZE);
+    screen.harness.set_size(egui::vec2(MIN_SIZE.x + 150.0, MIN_SIZE.y));
     screen.act(Action::Show(View::Entry(id(5))));
     let picture = |screen: &Screen| {
         let places = screen.harness.get_all_by_label("Слушать").map(|node| node.rect());
         places.max_by(|one, other| one.area().total_cmp(&other.area())).unwrap()
     };
-    let (tabs, field) = (place(&screen, "Вопросы"), place(&screen, FIELD));
+    let (tabs, field) = (place(&screen, "Разбор"), place(&screen, FIELD));
     assert!(tabs.right() + 8.0 <= field.left() && (tabs.center().y - field.center().y).abs() < 1.0);
     assert!((220.0..300.0).contains(&field.width()), "next to the tabs, but narrower: {}", field.width());
     assert!(field.right() <= picture(&screen).left());
 
-    screen.click("Увеличить видео");
-    let (tabs, field) = (place(&screen, "Вопросы"), place(&screen, FIELD));
-    assert!(field.top() >= tabs.bottom(), "no room next to the tabs: the field has a row of its own under them");
-    assert!(!field.intersects(tabs) && !field.intersects(place(&screen, "Текст")));
-    assert!(field.width() >= 220.0 && field.right() <= picture(&screen).left(), "{field:?}");
+    // In the smallest window there is no room next to the tabs: the field has a row of its own under them, beside
+    // a small video and beside a large one.
+    screen.harness.set_size(MIN_SIZE);
+    screen.settle();
+    for larger in [false, true] {
+        if larger {
+            screen.click("Увеличить видео");
+        }
+        let (tabs, field) = (place(&screen, "Разбор"), place(&screen, FIELD));
+        assert!(field.top() >= tabs.bottom(), "{larger}: {field:?} {tabs:?}");
+        assert!(!field.intersects(tabs) && !field.intersects(place(&screen, "Текст")));
+        assert!(field.width() >= 220.0 && field.right() <= picture(&screen).left(), "{larger}: {field:?}");
+        assert!(tabs.right() <= picture(&screen).left(), "{larger}: the four tabs have room beside the video");
+    }
     // And there it works as anywhere.
+    let field = place(&screen, FIELD);
     screen.find("перв");
     assert!(screen.has("1 из 4"));
     let counter = place(&screen, "1 из 4");

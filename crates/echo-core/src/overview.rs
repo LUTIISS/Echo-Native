@@ -11,6 +11,7 @@ use jiff::ToSpan as _;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
+use crate::analysis;
 use crate::model::{Entry, Folder, Metadata, Segment, Speaker};
 
 /// How far back the numbers look.
@@ -128,6 +129,22 @@ pub struct Task {
     pub is_done: bool,
 }
 
+/// A call of the period that a model has looked at, and how tense it was.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rated {
+    /// The recording, by its id.
+    pub entry: String,
+    /// Its name without the ending of the file.
+    pub name: String,
+    /// The day on which it was made, where the user is.
+    pub day: Option<Date>,
+    /// Which bar of the chart is its day or its month, counted from the oldest. `None` where the chart has no place
+    /// for it: a call without a date, or one from before the months that are shown.
+    pub bar: Option<usize>,
+    /// From 0 to 100, as [`analysis::score_of`] adds it up.
+    pub score: i32,
+}
+
 /// The answer to a [`Question`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Numbers {
@@ -154,6 +171,8 @@ pub struct Numbers {
     /// The tasks of those summaries by recording, the newest first, ticked ones among them. They are no matter of
     /// the period: what is still to do stays to do, however long ago it was said.
     pub tasks: Vec<Tasks>,
+    /// The calls of the period that were analysed, the oldest first. A file has no call to be tense in.
+    pub rated: Vec<Rated>,
 }
 
 impl Numbers {
@@ -165,6 +184,22 @@ impl Numbers {
     /// From how many recordings they come.
     pub fn recordings_with_open_tasks(&self) -> usize {
         self.tasks.iter().filter(|of| of.tasks.iter().any(|task| !task.is_done)).count()
+    }
+
+    /// How tense the analysed calls of the period were on average, as a whole number. `None` without any.
+    pub fn average_tension(&self) -> Option<i32> {
+        let sum: i32 = self.rated.iter().map(|call| call.score).sum();
+        (!self.rated.is_empty()).then(|| (f64::from(sum) / self.rated.len() as f64).round() as i32)
+    }
+
+    /// The most tense of them, the most tense first, and of two that were as tense the newer one. Calls that were
+    /// calm are not among them: nothing about them is tense.
+    pub fn most_tense(&self, most: usize) -> Vec<&Rated> {
+        let is_calm = |call: &&Rated| call.score <= analysis::Level::CALM_UP_TO;
+        let mut calls: Vec<(usize, &Rated)> =
+            self.rated.iter().enumerate().filter(|(_, call)| !is_calm(call)).collect();
+        calls.sort_by(|(one, a), (other, b)| b.score.cmp(&a.score).then(other.cmp(one)));
+        calls.into_iter().take(most).map(|(_, call)| call).collect()
     }
 }
 
@@ -189,6 +224,8 @@ pub fn count<'a>(entries: impl IntoIterator<Item = &'a Entry>, meta: &Metadata, 
     let mut by_month: BTreeMap<i32, (usize, Time)> = BTreeMap::new();
     let mut places: HashMap<Option<&str>, Place> = HashMap::new();
     let mut tasks = Vec::new();
+    // With the month of each call, for the chart of all time, whose first month is known at the end.
+    let mut rated: Vec<(&str, Option<i32>, Rated)> = Vec::new();
 
     for entry in entries.into_iter().filter(|entry| is_asked_about(entry)) {
         numbers.in_scope += 1;
@@ -235,6 +272,12 @@ pub fn count<'a>(entries: impl IntoIterator<Item = &'a Entry>, meta: &Metadata, 
             // All time counts a recording without a date, and the chart has no place for it.
             _ => {}
         }
+        if let Some(score) = analysis::score_of(entry).filter(|_| entry.is_meeting()) {
+            let bar = days.zip(ago).map(|(days, ago)| (days - 1 - ago) as usize);
+            let call =
+                Rated { entry: entry.id.clone(), name: entry.base_name().to_owned(), day, bar, score: score.total };
+            rated.push((entry.created_at.as_str(), day.map(month), call));
+        }
         if scope.is_none() {
             let folder = place(meta, entry.folder_id.as_deref());
             let found = places.entry(folder.map(|folder| folder.id.as_str())).or_insert_with(|| Place {
@@ -255,6 +298,9 @@ pub fn count<'a>(entries: impl IntoIterator<Item = &'a Entry>, meta: &Metadata, 
         let first = by_month.keys().next().copied().unwrap_or(last).min(last);
         let from = first.max(last - (MONTHS - 1));
         numbers.is_cut = first < from;
+        for (_, month, call) in &mut rated {
+            call.bar = month.and_then(|month| usize::try_from(month - from).ok());
+        }
         bars = (from..=last)
             .map(|index| {
                 let (recordings, time) = by_month.get(&index).copied().unwrap_or_default();
@@ -274,6 +320,9 @@ pub fn count<'a>(entries: impl IntoIterator<Item = &'a Entry>, meta: &Metadata, 
     // The newest first, as the library lists them: by the moment as it is written down.
     tasks.sort_by(|(one, a), (other, b)| other.cmp(one).then_with(|| a.entry.cmp(&b.entry)));
     numbers.tasks = tasks.into_iter().map(|(_, of)| of).collect();
+    // The oldest first, as the chart reads from left to right.
+    rated.sort_by(|(one, _, a), (other, _, b)| one.cmp(other).then_with(|| a.entry.cmp(&b.entry)));
+    numbers.rated = rated.into_iter().map(|(.., call)| call).collect();
     numbers
 }
 
@@ -426,6 +475,77 @@ mod tests {
 
     fn counted(entries: &[Entry], question: &Question) -> Numbers {
         count(entries, &Metadata::default(), question)
+    }
+
+    /// The same recording after a model has looked at it and found so many strong moments of tension in what the
+    /// others say.
+    fn analysed(entry: Entry, tense: usize) -> Entry {
+        use crate::analysis::{Analysis, Kind, Moment};
+        let moment = Moment {
+            at: 10.0,
+            who: Some(Speaker::Others),
+            kind: Kind::Tension,
+            weight: 3,
+            quote: "мы уйдём к другим".into(),
+            why: "ультиматум".into(),
+        };
+        let said = (0..tense).map(|number| Segment {
+            id: format!("tense {number}"),
+            start_time: 200.0 + 100.0 * number as f64,
+            end_time: 205.0 + 100.0 * number as f64,
+            text: "Если так, мы уйдём к другим.".into(),
+            speaker: Some(Speaker::Others),
+        });
+        let moments = (0..tense).map(|number| Moment { at: 200.0 + 100.0 * number as f64, ..moment.clone() }).collect();
+        let analysis = Analysis { moments, model: "Claude".into(), created_at: String::new(), unfound: 0 };
+        let segments = entry.segments.iter().cloned().chain(said).collect();
+        Entry { segments, analysis: Some(analysis), ..entry }
+    }
+
+    #[test]
+    fn the_analysed_calls_of_a_period_are_rated_by_their_day_and_the_most_tense_are_named() {
+        const HALF_AN_HOUR: f64 = 1800.0;
+        let entries = [
+            analysed(call("calm", 0, HALF_AN_HOUR, 40.0), 0),
+            analysed(call("tense", 2, HALF_AN_HOUR, 40.0), 2),
+            analysed(call("working", 2, HALF_AN_HOUR, 40.0), 1),
+            analysed(call("very tense", 5, HALF_AN_HOUR, 40.0), 3),
+            analysed(call("as tense, and older", 6, HALF_AN_HOUR, 40.0), 2),
+            // Nobody has looked at this call, this one is too old for a week, and a file is no call.
+            call("not analysed", 1, HALF_AN_HOUR, 40.0),
+            analysed(call("long ago", 40, HALF_AN_HOUR, 40.0), 3),
+            analysed(file("a file", 1, HALF_AN_HOUR), 3),
+        ];
+        let week = counted(&entries, &ask(None, Period::Week));
+        let seen: Vec<(&str, Option<usize>, i32)> =
+            week.rated.iter().map(|call| (call.name.as_str(), call.bar, call.score)).collect();
+        // The oldest first, each with the bar of its day: today is the seventh. Nine points for every step of weight.
+        assert_eq!(
+            seen,
+            [
+                ("as tense, and older", Some(0), 54),
+                ("very tense", Some(1), 81),
+                ("tense", Some(4), 54),
+                ("working", Some(4), 27),
+                ("calm", Some(6), 0)
+            ]
+        );
+        assert_eq!(week.rated[2].day, Some(TODAY.saturating_sub(2.days())));
+        assert_eq!(week.average_tension(), Some(43), "216 by 5");
+        let named: Vec<&str> = week.most_tense(3).into_iter().map(|call| call.name.as_str()).collect();
+        assert_eq!(named, ["very tense", "tense", "as tense, and older"], "the newer of two that are as tense");
+        assert_eq!(week.most_tense(9).len(), 4, "a calm call is not among the tense ones");
+        // The number is the one that the recording itself shows.
+        assert_eq!(analysis::score_of(&entries[3]).map(|score| score.total), Some(81));
+
+        // All time has a bar for every month, and the call of forty days ago stands in the one before this.
+        let all = counted(&entries, &ask(None, Period::All));
+        let bars: Vec<Option<usize>> = all.rated.iter().map(|call| call.bar).collect();
+        assert_eq!(bars, [Some(0), Some(1), Some(1), Some(1), Some(1), Some(1)]);
+        assert_eq!(all.average_tension(), Some(50), "297 by 6 are 49 and a half");
+        // Nothing analysed, nothing to say.
+        let none = counted(&entries[5..6], &ask(None, Period::Week));
+        assert_eq!((none.rated.len(), none.average_tension(), none.most_tense(3).len()), (0, None, 0));
     }
 
     /// The recordings in each bar, from the oldest bar to the newest.

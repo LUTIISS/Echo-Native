@@ -152,6 +152,7 @@ impl Recording {
             kind: Some(EntryKind::Meeting),
             summary: None,
             notes: self.notes.clone(),
+            analysis: None,
             in_project_memory: true,
             note_authors: std::collections::BTreeMap::new(),
             extra: serde_json::Map::new(),

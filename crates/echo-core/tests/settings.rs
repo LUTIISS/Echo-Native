@@ -74,6 +74,8 @@ fn everything_changed() -> Settings {
             address: Some("http://localhost:11434/v1".into()),
             auto_hints: false,
             auto_summary: false,
+            // Version 0.2.0 knew nothing of the analysis of a call. Whoever comes from there has it switched on.
+            auto_analysis: true,
         },
     }
 }
@@ -155,12 +157,33 @@ fn the_model_for_answers_is_kept_and_a_file_without_one_is_written_as_before() {
     assert!(holds(&written, &before), "{written:#}");
 }
 
+/// Whether a call is analysed by itself is a switch of its own. A file from before knows nothing of it and has it on,
+/// and a "no" is kept.
+#[test]
+fn the_switch_for_the_analysis_of_a_call_is_kept_and_an_old_file_has_it_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    assert!(!WRITTEN_BY_0_2_0.contains("autoAnalysis"), "the old file knows nothing of it");
+    fs::write(&file, WRITTEN_BY_0_2_0).unwrap();
+    let mut settings = Settings::load(&file);
+    assert!(settings.ai.auto_analysis && !settings.ai.auto_summary, "on, whatever the switch for summaries says");
+    settings.ai.auto_analysis = false;
+    settings.save(&file).unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(written["ai"]["autoAnalysis"], false, "under a name that the next version can rely on");
+    assert_eq!(Settings::load(&file), settings);
+    // Everything that 0.2.0 has written is still there for it.
+    let before: serde_json::Value = serde_json::from_str(WRITTEN_BY_0_2_0).unwrap();
+    assert!(holds(&written, &before), "{written:#}");
+}
+
 #[test]
 fn a_new_computer_starts_with_these() {
     let dir = tempfile::tempdir().unwrap();
     let settings = Settings::load(&dir.path().join("Нет такой папки").join("settings.json"));
     assert_eq!(settings, Settings::default());
     assert!(settings.use_gpu && settings.live_text && settings.ai.auto_hints && settings.ai.auto_summary);
+    assert!(settings.ai.auto_analysis, "a call is analysed after it, unless somebody says no");
     assert!(settings.ai.service.is_none(), "nothing is sent anywhere until the user chooses a service");
     assert!(settings.ui_language.is_none() && settings.language.is_none() && settings.dark.is_none());
     assert!(settings.microphone.is_none() && settings.call_app.is_none() && settings.call_folder.is_none());

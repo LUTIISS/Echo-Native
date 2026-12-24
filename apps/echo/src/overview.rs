@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
+use echo_core::analysis::Level;
 use echo_core::model::Metadata;
-use echo_core::overview::{Bar, MONTHS, Numbers, Period, Place, Question, Task, Tasks, Time, When, task_at};
+use echo_core::overview::{Bar, MONTHS, Numbers, Period, Place, Question, Rated, Task, Tasks, Time, When, task_at};
 use echo_core::{Entry, Summary};
 use egui::{Align2, CornerRadius, Frame, Galley, Margin, Rect, ScrollArea, Stroke, Ui, pos2, vec2};
 use jiff::civil::Date;
@@ -241,7 +242,15 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui) {
                 match asked.period.days().filter(|_| numbers.recordings == 0) {
                     Some(days) => nothing_in_period(app, ui, days),
                     None => {
-                        chart(app, ui, &numbers, asked.period);
+                        // How tense the calls were, once a model has looked at one of them. Its lines are named in
+                        // the margin of the chart, where no dot can lie on a name: so that margin makes room.
+                        let levels = (!numbers.rated.is_empty()).then(|| level_names(app, ui));
+                        let least = levels.iter().flatten().map(|name| name.size().x).fold(0.0, f32::max);
+                        let plot = chart(app, ui, &numbers, asked.period, least);
+                        if let Some(levels) = levels {
+                            ui.add_space(BETWEEN);
+                            tension(app, ui, &numbers, plot, levels);
+                        }
                         // A library without a folder has nothing to tell apart.
                         if numbers.places.iter().any(|place| place.folder.is_some()) {
                             ui.add_space(BETWEEN);
@@ -768,8 +777,10 @@ fn axis_names(t: &Strings, bars: &[Bar], every: usize) -> Vec<Option<String>> {
 }
 
 /// One bar for every day of the period, or for every month of all time. A bar is as high as the time that was
-/// recorded then, and from the line upwards it says who was heard: me, the others, and what has no sides.
-fn chart(app: &EchoApp, ui: &mut Ui, numbers: &Numbers, period: Period) {
+/// recorded then, and from the line upwards it says who was heard: me, the others, and what has no sides. Returns
+/// where the bars stand, for whatever is drawn under them day by day. `least` is how wide the names in the margin
+/// may be at least: what is drawn under the chart names its own lines there.
+fn chart(app: &EchoApp, ui: &mut Ui, numbers: &Numbers, period: Period, least: f32) -> Rect {
     let t = app.t();
     let palette = colors(ui);
     let title = if period == Period::All { &t.overview_by_months } else { &t.overview_by_days };
@@ -787,7 +798,7 @@ fn chart(app: &EchoApp, ui: &mut Ui, numbers: &Numbers, period: Period) {
         })
         .collect();
     // The lines are named at their left end, in a margin that is as wide as the longest of the names.
-    let margin = marks.iter().map(|(_, name)| name.size().x).fold(0.0, f32::max) + 10.0;
+    let margin = marks.iter().map(|(_, name)| name.size().x).fold(least, f32::max) + 10.0;
     let plot = Rect::from_min_max(place.min + vec2(margin, 8.0), pos2(place.right(), place.top() + 8.0 + PLOT));
     for (seconds, name) in marks {
         let y = (plot.bottom() - plot.height() * (seconds / scale.top()) as f32).round();
@@ -849,6 +860,121 @@ fn chart(app: &EchoApp, ui: &mut Ui, numbers: &Numbers, period: Period) {
         // The first and the last name stay inside the chart, also where their bars stand at its edges.
         let x = (plot.left() + slot * (index as f32 + 0.5)).clamp(place.left() + half, place.right() - half);
         paint(ui.painter(), name, Align2::CENTER_CENTER, pos2(x, plot.bottom() + 13.0));
+    }
+    plot
+}
+
+// How tense the calls were
+
+/// How high the dots of the calls can stand.
+const TENSION_PLOT: f32 = 84.0;
+/// A call among the most tense ones.
+const TENSE_ROW: f32 = 32.0;
+
+/// A call in one sentence, for a pointer that rests on it and for whoever listens: "Созвон о сроках, 22.12.2026:
+/// 71 из 100, напряжённо".
+fn rated_words(language: Language, call: &Rated) -> String {
+    let t = language.strings();
+    let day = call.day.map(|day| language.date(day));
+    let name = [Some(call.name.clone()), day].into_iter().flatten().collect::<Vec<_>>().join(", ");
+    let score = fill(&t.analysis_out_of, &[("n", &call.score.to_string())]);
+    let level = match Level::of(call.score) {
+        Level::Calm => &t.analysis_calm,
+        Level::Working => &t.analysis_working,
+        Level::Tense => &t.analysis_tense,
+    };
+    fill(&t.named_value, &[("name", &name), ("value", &format!("{score}, {}", level.to_lowercase()))])
+}
+
+/// The words for a call that was calm, one with disagreements and a tense one, as they stand in the margin.
+fn level_names(app: &EchoApp, ui: &Ui) -> [Arc<Galley>; 3] {
+    let t = app.t();
+    let secondary = colors(ui).secondary;
+    [&t.analysis_calm, &t.analysis_working, &t.analysis_tense]
+        .map(|word| line(ui, word, font(11.0, Weight::Regular), secondary, 160.0))
+}
+
+/// The calls of the period that a model has looked at: a dot for each of them over its day, as high as the call was
+/// tense, their average, and the most tense of them by name. A dot and a name open the recording at its analysis.
+/// `plot` is where the bars of the chart stand: the dots stand over the same days. `levels` are the names of the
+/// three parts of the scale, see [`level_names`].
+fn tension(app: &mut EchoApp, ui: &mut Ui, numbers: &Numbers, plot: Rect, levels: [Arc<Galley>; 3]) {
+    let t = app.t();
+    let palette = colors(ui);
+    let counted = |text: &str, n: usize| fill(text, &[("n", &n.to_string())]);
+    let average = numbers.average_tension().unwrap_or_default().max(0) as usize;
+    let calls = counted(&t.overview_tension_calls, numbers.rated.len());
+    let note = format!("{} · {calls}", counted(&t.overview_tension_average, average));
+    section(ui, &t.analysis_score, Some(&note));
+
+    let place = strip(ui, 8.0 + TENSION_PLOT + 8.0);
+    let area =
+        Rect::from_min_max(pos2(plot.left(), place.top() + 8.0), pos2(plot.right(), place.top() + 8.0 + TENSION_PLOT));
+    let y = |score: i32| (area.bottom() - area.height() * score.clamp(0, 100) as f32 / 100.0).round();
+    // Where a call stops being calm, and where it begins to be tense: a line for each, and in the margin the word
+    // for what lies above it, next to the middle of that part.
+    let bounds = [0, Level::CALM_UP_TO + 1, Level::WORKING_UP_TO + 1, 100];
+    let words = [&t.analysis_calm, &t.analysis_working, &t.analysis_tense];
+    for (index, (name, word)) in levels.into_iter().zip(words).enumerate() {
+        let (from, to) = (bounds[index], bounds[index + 1]);
+        let tone = if from == 0 { palette.border_strong } else { palette.border };
+        ui.painter().hline(area.x_range(), y(from) - 0.5, Stroke::new(1.0, tone));
+        let middle = pos2(area.left() - 10.0, (y(from) + y(to)) / 2.0);
+        let place = paint(ui.painter(), name, Align2::RIGHT_CENTER, middle);
+        widgets::read_aloud(ui, place, ("level", index), word);
+    }
+    let slot = area.width() / numbers.bars.len().max(1) as f32;
+    // The calls of one day stand side by side, and keep to the place of their day.
+    let on_day = |bar: usize| numbers.rated.iter().filter(move |call| call.bar == Some(bar));
+    let mut opened = None;
+    for call in &numbers.rated {
+        let Some(bar) = call.bar else { continue };
+        let (all, index) = (on_day(bar).count(), on_day(bar).position(|other| other.entry == call.entry).unwrap_or(0));
+        let aside = (index as f32 - (all as f32 - 1.0) / 2.0) * (slot / all as f32).min(9.0);
+        let center = pos2(area.left() + slot * (bar as f32 + 0.5) + aside, y(call.score));
+        let said = rated_words(app.language, call);
+        let response = clickable(ui, Rect::from_center_size(center, vec2(18.0, 18.0)), ("rated", &call.entry), &said);
+        let grown = widgets::feedback(ui, &response).hover;
+        let tone = if call.score > Level::WORKING_UP_TO { palette.destructive_text } else { palette.foreground };
+        // A ring of the ground around every dot, so that two that touch are still two.
+        ui.painter().circle_filled(center, 5.5 + grown, palette.canvas);
+        ui.painter().circle_filled(center, 4.0 + grown, tone);
+        if response.clicked() {
+            opened = Some(call.entry.clone());
+        }
+        response.on_hover_text(format!("{said}\n{}", t.overview_open_analysis));
+    }
+
+    let most = numbers.most_tense(3);
+    if !most.is_empty() {
+        let row = strip(ui, 26.0);
+        let title = line(ui, &t.overview_most_tense, font(12.0, Weight::Medium), palette.secondary, row.width());
+        let title = paint(ui.painter(), title, Align2::LEFT_CENTER, pos2(row.left(), row.center().y + 2.0));
+        widgets::read_aloud(ui, title, "most tense", &t.overview_most_tense);
+    }
+    for call in most {
+        let row = strip(ui, TENSE_ROW);
+        let said = rated_words(app.language, call);
+        let response = clickable(ui, row, ("tense", &call.entry), &said);
+        let hover = widgets::feedback(ui, &response).hover;
+        ui.painter().rect_filled(row, radius::MD, palette.highlight.gamma_multiply(0.6 * hover));
+        let y = row.center().y;
+        let score = line(ui, &call.score.to_string(), mono(13.0, Weight::Semibold), palette.foreground, 60.0);
+        let score = paint(ui.painter(), score, Align2::RIGHT_CENTER, pos2(row.right() - 8.0, y));
+        let day = call.day.map(|day| app.language.date(day)).unwrap_or_default();
+        let day = line(ui, &day, font(12.0, Weight::Regular), palette.secondary, 120.0);
+        let day = paint(ui.painter(), day, Align2::RIGHT_CENTER, pos2(score.left() - 16.0, y));
+        let name =
+            line(ui, &call.name, font(13.5, Weight::Semibold), palette.foreground, day.left() - 16.0 - row.left());
+        paint(ui.painter(), name, Align2::LEFT_CENTER, pos2(row.left() + 8.0, y));
+        if response.clicked() {
+            opened = Some(call.entry.clone());
+        }
+        response.on_hover_text(&t.overview_open_analysis);
+    }
+    if let Some(entry) = opened {
+        app.tab = Tab::Analysis;
+        app.act(Action::Show(View::Entry(entry)));
     }
 }
 

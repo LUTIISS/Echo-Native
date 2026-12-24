@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use echo_core::analysis::{Analysis, Kind, Moment};
 use echo_core::library::{Library, clean_name, new_recording_dir, write_atomic};
 use echo_core::model::EntryKind;
 use echo_core::recording::Claim;
@@ -1006,6 +1007,17 @@ fn an_older_version_and_the_electron_app_read_what_this_one_writes_and_give_the_
         summed_up(&library, id);
     }
     library.set_in_project_memory("out", false).unwrap();
+    let moment = Moment {
+        at: 0.0,
+        who: Some(Speaker::Others),
+        kind: Kind::Tension,
+        weight: 2,
+        quote: "это дорого".into(),
+        why: "сомнение в цене".into(),
+    };
+    let analysis =
+        Analysis { moments: vec![moment], model: "Claude".into(), created_at: "2026-12-22".into(), unfound: 0 };
+    library.set_analysis("out", analysis.clone()).unwrap();
     let file = |id: &str| library.root().join(".echo").join(format!("{id}.json"));
     let bytes = |id: &str| fs::read(file(id)).unwrap();
     let value = |id: &str| -> serde_json::Value { serde_json::from_slice(&bytes(id)).unwrap() };
@@ -1016,16 +1028,18 @@ fn an_older_version_and_the_electron_app_read_what_this_one_writes_and_give_the_
     assert!(says_the_same(&serde_json::to_value(&known).unwrap(), &value("in")));
 
     // One that is out is read as well, with every field in its place. The "no" is a field the older code does not
-    // know, and it writes such fields back as they are.
+    // know, and so is what a model has found in the call. It writes such fields back as they are.
     let mut older: EntryBeforeTheMemory = serde_json::from_slice(&bytes("out")).unwrap();
     assert_eq!((older.id.as_str(), older.file_name.as_str(), older.segments.len()), ("out", "out.m4a", 1));
     assert_eq!(older.summary.as_ref().map(|summary| summary.model.as_str()), Some("Claude"));
     assert_eq!(older.extra.get("inProjectMemory"), Some(&false.into()));
+    assert!(older.extra.contains_key("analysis"));
     older.tag_ids.push("tagged by 0.2.1".into());
     older.file_name = "Переименовано в 0.2.1.m4a".into();
     fs::write(file("out"), serde_json::to_vec_pretty(&older).unwrap()).unwrap();
     let back = library.entry("out").unwrap();
     assert!(!back.in_project_memory, "still out");
+    assert_eq!(back.analysis, Some(analysis), "and still analysed");
     assert_eq!(
         (back.file_name.as_str(), &back.tag_ids[..]),
         ("Переименовано в 0.2.1.m4a", &["tagged by 0.2.1".to_owned()][..])

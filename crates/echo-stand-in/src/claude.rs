@@ -23,13 +23,22 @@
 //! Files next to the program: `claude-answer`, see above. With `signed-out` nobody is signed in. With `old-version`
 //! the program does not know `auth status` yet.
 //!
+//! A message that asks for the moments of a call (`Point at the moments of this call`) is answered from a file of
+//! its own, `moments of <name>.txt`, where the name is that of the recording as the message has it after
+//! `# Recording: `. Every line of the file is a line of the answer, sent in two pieces. A line that names a moment
+//! with `"at": "12:34"` is only sent if the message has a line of that moment, `[12:34]`: a model that is given a
+//! part of a recording points at nothing outside it. `(wait)` waits a third of a second, `(stay)` leaves the answer
+//! unfinished, `(refuse)` ends it the way a used-up subscription does, and `(silent)` ends it without a word. Without
+//! the file the answer is a dash, and so is an answer that has no line for this message: nothing to point at. What the program was started with and told is written down for the test, a line of JSON for
+//! every time it was asked, in `asked about <name>.txt`: its `arguments`, its `instructions` and the `message`.
+//!
 //! The helpers at the end are shared with the stand-ins of Codex and Antigravity.
 
 use std::io::Write as _;
 use std::net::TcpStream;
 use std::time::Duration;
 
-use crate::{after, has, json, lines, read, say};
+use crate::{after, has, json, lines, note, read, say};
 
 const SIGNED_OUT: &str = r#"{"type":"result","is_error":true,"result":"Not logged in · Please run /login"}"#;
 const DONE: &str = r#"{"type":"result","is_error":false,"result":"turn"}"#;
@@ -130,6 +139,16 @@ pub fn run(arguments: &[String]) -> i32 {
                 held = hold(&line);
                 answer(if held.is_some() { "holding" } else { "nobody there" });
             }
+            _ if line.contains("Point at the moments of this call") => {
+                match point_at(&text(&line, "content").unwrap_or_default(), arguments) {
+                    Pointed::Ended => say(DONE),
+                    Pointed::Unfinished => is_writing = true,
+                    Pointed::Refused => {
+                        say(r#"{"type":"result","is_error":true,"result":"You have hit your limit"}"#);
+                    }
+                    Pointed::Silent => say(r#"{"type":"result","is_error":false,"result":""}"#),
+                }
+            }
             _ if line.contains("long story") => {
                 piece("Once");
                 is_writing = true;
@@ -157,6 +176,53 @@ pub fn run(arguments: &[String]) -> i32 {
     }
     drop(held);
     0
+}
+
+/// How an answer about the moments of a call has ended.
+enum Pointed {
+    Ended,
+    Unfinished,
+    Refused,
+    Silent,
+}
+
+/// Answers a message that asks for the moments of a call, see the top of this file.
+fn point_at(message: &str, arguments: &[String]) -> Pointed {
+    let head = message.split("# Recording: ").nth(1).and_then(|rest| rest.lines().next()).unwrap_or_default();
+    // The name, and after its last comma the day.
+    let name = head.rsplit_once(", ").map_or(head, |(name, _)| name);
+    let instructions = after(arguments, "--system-prompt-file").and_then(|file| std::fs::read_to_string(file).ok());
+    let asked = [
+        ("arguments", arguments.join(" ")),
+        ("instructions", instructions.unwrap_or_default()),
+        ("message", message.to_owned()),
+    ];
+    let asked = asked.map(|(key, value)| format!(r#""{key}": "{}""#, json(&value)));
+    note(&format!("asked about {name}.txt"), &format!("{{{}}}", asked.join(", ")));
+    let answer = read(&format!("moments of {name}.txt")).unwrap_or_default();
+    let mut has_pointed = false;
+    for line in answer.lines() {
+        match line.trim() {
+            "(wait)" => std::thread::sleep(Duration::from_millis(330)),
+            "(stay)" => return Pointed::Unfinished,
+            "(refuse)" => return Pointed::Refused,
+            "(silent)" => return Pointed::Silent,
+            _ => {
+                let at = line.split_once("\"at\": \"").and_then(|(_, rest)| rest.split_once('"')).map(|(at, _)| at);
+                if at.is_none_or(|at| message.contains(&format!("[{at}]"))) {
+                    let (first, second) = line.split_at(line.floor_char_boundary(line.len() / 2));
+                    piece(first);
+                    piece(&format!("{second}\n"));
+                    has_pointed = true;
+                }
+            }
+        }
+    }
+    // A model that finds nothing in what it was given says so.
+    if !has_pointed {
+        piece("-");
+    }
+    Pointed::Ended
 }
 
 /// `claude auth status --json`.

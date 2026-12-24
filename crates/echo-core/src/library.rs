@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 
+use crate::analysis::Analysis;
 use crate::chat::Conversation;
 use crate::model::{Entry, Folder, Metadata, Note, Summary, Tag, new_id, now_iso};
 use crate::text;
@@ -221,6 +222,10 @@ impl Library {
         let entry = self.update(id, |entry| entry.summary = Some(summary))?;
         self.write_copies(&entry)?;
         Ok(entry)
+    }
+
+    pub fn set_analysis(&self, id: &str, analysis: Analysis) -> Result<Entry> {
+        self.update(id, |entry| entry.analysis = Some(analysis))
     }
 
     pub fn add_note(&self, id: &str, note: Note) -> Result<Entry> {

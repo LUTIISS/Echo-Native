@@ -338,22 +338,8 @@ fn filters(app: &mut EchoApp, ui: &mut Ui) {
                 (DateFilter::Week, &t.filter7d),
                 (DateFilter::Month, &t.filter30d),
             ] {
-                let active = app.sidebar.filter == filter;
-                let weight = if active { Weight::Semibold } else { Weight::Regular };
-                let color = if active { palette.background } else { palette.secondary };
-                let label_galley = line(ui, label, font(12.0, weight), color, 200.0);
-                let size = vec2(label_galley.size().x + 20.0, 22.0);
-                let (chip, _) = ui.allocate_exact_size(size, Sense::hover());
-                let response = clickable(ui, chip, ("filter", label), label);
-                let hover = widgets::feedback(ui, &response).hover;
-                let fill = if active {
-                    palette.foreground
-                } else {
-                    widgets::blend(palette.surface_raised, palette.highlight, hover)
-                };
-                ui.painter().rect_filled(chip, 11.0, fill);
-                paint(ui.painter(), label_galley, Align2::CENTER_CENTER, chip.center());
-                if response.clicked() {
+                let is_chosen = app.sidebar.filter == filter;
+                if widgets::pill(ui, ("filter", label), label, is_chosen, palette.surface_raised).clicked() {
                     app.sidebar.filter = filter;
                 }
             }

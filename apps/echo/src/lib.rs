@@ -2,6 +2,7 @@
 
 pub mod ai;
 mod ai_settings;
+pub mod analysis;
 pub mod app;
 pub mod bar;
 mod call_screen;

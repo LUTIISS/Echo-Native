@@ -269,6 +269,8 @@ pub enum Action {
     /// Opens a recording at the line that is said at this second. Nothing is played.
     OpenAt(String, f64),
     Summarize(String),
+    /// Has a model look for the moments that say how a recording went.
+    Analyze(String),
     SaveSummary(String, Summary),
     AskAbout(String, String),
     DeleteNote(String, Note),
@@ -398,6 +400,8 @@ pub struct EchoApp {
     pub overview: Overview,
     /// The conversations of "Чат", by the folder that each is about.
     pub chat: Chat,
+    /// What the tab "Разбор" of a recording remembers.
+    pub analysis: crate::analysis::Shown,
     pub transcript: Transcript,
     pub settings_section: Option<Section>,
     /// Counted in the background once the settings are open.
@@ -490,6 +494,7 @@ impl EchoApp {
             chooser: Chooser::default(),
             overview: Overview::default(),
             chat: Chat::default(),
+            analysis: crate::analysis::Shown::default(),
             transcript: Transcript::default(),
             settings_section: None,
             library_size: None,
@@ -1047,6 +1052,7 @@ impl EchoApp {
                 self.transcript.go_to(seconds);
             }
             Action::Summarize(id) => self.summarize(ctx, &id),
+            Action::Analyze(id) => self.analyze(ctx, &id),
             Action::SaveSummary(id, summary) => self.save_summary(&id, summary),
             Action::AskAbout(id, question) => self.ask_about(ctx, &id, question),
             Action::DeleteNote(id, note) => {
@@ -1500,6 +1506,14 @@ impl EchoApp {
                 self.studies.get_mut(&entry.id).into_iter().for_each(Study::forget);
                 if entry.is_meeting() {
                     self.sum_up_by_itself(&entry);
+                }
+                // A look at the text that this one has replaced proves nothing: whoever asked for it gets a new one.
+                // And a call is looked at without being asked. Quotes are looked for in the text that stays.
+                let reading = self.studies.get_mut(&entry.id).and_then(|study| study.analysis.take());
+                if reading.is_some_and(|reading| reading.is_busy()) {
+                    self.act(Action::Analyze(entry.id.clone()));
+                } else if entry.is_meeting() {
+                    self.analyze_by_itself(&entry);
                 }
                 self.forget_watched(id);
                 // Whoever was watching the work sees what it has made, among the recordings.
@@ -2124,6 +2138,10 @@ impl EchoApp {
                     self.change_entry(&id, |entry| entry.notes.push(note.clone()));
                     self.store.change(move |library| library.add_note(&id, note).map(drop));
                 }
+                Finished::Analysis(analysis) => {
+                    self.change_entry(&id, |entry| entry.analysis = Some(analysis.clone()));
+                    self.store.change(move |library| library.set_analysis(&id, analysis).map(drop));
+                }
             }
         }
         // A conversation costs memory, and nobody asks about a recording that is not open.
@@ -2191,6 +2209,27 @@ impl EchoApp {
         let study = self.studies.entry(id.to_owned()).or_default();
         if study.summary.as_ref().is_none_or(|answer| answer.problem.is_some()) {
             study.summarize(material, connection, author, waker(ctx));
+        }
+    }
+
+    /// A call is analysed without being asked once its exact text is there: when nobody has looked at it yet, and
+    /// when the text was written down anew and has lost words that a moment rests on.
+    fn analyze_by_itself(&mut self, entry: &Entry) {
+        let wanted = self.settings.ai.auto_analysis && ai::service(&self.settings).is_some();
+        let is_due = entry.analysis.as_ref().is_none_or(|analysis| analysis.checked(&entry.segments).lost > 0);
+        if wanted && is_due && !entry.segments.is_empty() {
+            self.act(Action::Analyze(entry.id.clone()));
+        }
+    }
+
+    /// The model of the summaries reads the recording once more, for the moments that say how it went.
+    fn analyze(&mut self, ctx: &Context, id: &str) {
+        let connection = ai::connection(&self.settings, Purpose::Summary);
+        let (Some(material), Some(connection)) = (self.material(id), connection) else { return };
+        let author = ai::author(&self.settings, Purpose::Summary, &self.ai.state);
+        let study = self.studies.entry(id.to_owned()).or_default();
+        if study.analysis.as_ref().is_none_or(|reading| !reading.is_busy()) {
+            study.analysis = Some(crate::analysis::Reading::start(material, connection, author, waker(ctx)));
         }
     }
 

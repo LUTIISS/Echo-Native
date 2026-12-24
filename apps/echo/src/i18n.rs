@@ -247,6 +247,18 @@ strings! {
     dictation_was_kept, dictation_clear, dictation_clear_title, dictation_clear_text, dictation_gesture,
     dictation_twice, dictation_hold, key_right, key_globe, dictation_paste, dictation_strip, dictation_like_calls,
     key_dictation,
+    // The analysis of a call: the tab of a recording with its states, the switch, and the card of the overview.
+    tab_analysis, analysis_score, analysis_calm, analysis_working, analysis_tense, analysis_estimate, analysis_out_of,
+    analysis_made_of, analysis_part_tension, analysis_part_objections, analysis_part_interruptions,
+    analysis_part_relief, analysis_agreements, analysis_total, analysis_nothing_added, analysis_timeline,
+    analysis_moments, analysis_kind_tension, analysis_kind_objection, analysis_kind_relief, analysis_kind_agreement,
+    analysis_weight_slight, analysis_weight_clear, analysis_weight_strong, analysis_no_moments,
+    analysis_no_moments_hint, analysis_unfound, analysis_lost, analysis_again, analysis_start, analysis_none,
+    analysis_none_hint, analysis_needs_ai, analysis_waits_for_text, analysis_after_text, analysis_reading,
+    analysis_score_waits, analysis_unreadable, analysis_how, analysis_i_cut, analysis_they_cut, analysis_monologue,
+    analysis_monologue_at, analysis_pace, analysis_pace_unknown, analysis_pause, analysis_pause_note,
+    analysis_pause_unknown, analysis_one_side, analysis_file, analysis_play_from, analysis_show_in_text,
+    ai_auto_analysis, overview_tension_average, overview_tension_calls, overview_most_tense, overview_open_analysis,
 }
 
 /// Spoken languages offered for transcription, by Whisper's codes.

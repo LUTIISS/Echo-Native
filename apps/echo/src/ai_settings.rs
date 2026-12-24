@@ -125,12 +125,20 @@ fn status(app: &mut EchoApp, ui: &mut Ui, service: Service) {
 /// What the model is used for.
 fn help(app: &mut EchoApp, ui: &mut Ui, models: &[Model]) {
     let t = app.t();
-    let labels = [&t.ai_hints_model, &t.ai_summary_model, &t.ai_answers_model, &t.ai_auto_hints, &t.ai_auto_summary];
+    let labels = [
+        &t.ai_hints_model,
+        &t.ai_summary_model,
+        &t.ai_answers_model,
+        &t.ai_auto_hints,
+        &t.ai_auto_summary,
+        &t.ai_auto_analysis,
+    ];
     card(ui, &labels.map(String::as_str), |ui, index, place| {
         let end = pos2(place.right(), place.center().y);
         let toggle = match index {
             3 => &mut app.settings.ai.auto_hints,
             4 => &mut app.settings.ai.auto_summary,
+            5 => &mut app.settings.ai.auto_analysis,
             _ => {
                 let purpose = [Purpose::Hints, Purpose::Summary, Purpose::Answers][index];
                 let current = ai::model(&app.settings, purpose);

@@ -12,7 +12,6 @@ use egui::{
 };
 
 use crate::app::{Access, Action, EchoApp, Status, strip};
-use crate::drop_zone;
 use crate::export::Format;
 use crate::find::{self, Find};
 use crate::i18n::fill;
@@ -23,6 +22,7 @@ use crate::study::{self, Tab};
 use crate::theme::{IconStyle, Weight, colors, font, icons, mono, radius};
 use crate::video::Video;
 use crate::widgets::{self, Button, ButtonKind, MenuItem, Switch, clickable, icon, icon_button, line, paint};
+use crate::{analysis, drop_zone};
 
 #[derive(Default)]
 pub struct Transcript {
@@ -86,6 +86,11 @@ impl Transcript {
     /// is played before somebody asks for it.
     pub fn go_to(&mut self, seconds: f64) {
         self.wanted = Some(seconds);
+    }
+
+    /// Where the sound of the open recording stands, in seconds. `None` where there is no sound to play.
+    pub(crate) fn position(&self) -> Option<f64> {
+        self.player.as_ref().map(Player::position)
     }
 
     /// The recording leaves the screen and stays open. Nothing may go on playing where no button can stop it.
@@ -252,6 +257,7 @@ fn text_side(app: &mut EchoApp, ui: &mut Ui, entry: &Entry) {
         Tab::Text => segments(app, ui, area, &entry.segments),
         Tab::Summary => widgets::inside(ui, area, ("summary", &entry.id), |ui| study::summary(app, ui, entry)),
         Tab::Questions => widgets::inside(ui, area, ("questions", &entry.id), |ui| study::questions(app, ui, entry)),
+        Tab::Analysis => widgets::inside(ui, area, ("analysis", &entry.id), |ui| analysis::show(app, ui, entry)),
     }
     if has_player {
         controls(app, ui, entry, tab);
@@ -266,6 +272,7 @@ fn tab_row(app: &mut EchoApp, ui: &mut Ui, entry: &Entry, tab: Tab) {
         (Tab::Text, t.tab_text.as_str(), 0),
         (Tab::Summary, &t.tab_summary, 0),
         (Tab::Questions, &t.tab_questions, entry.notes.len()),
+        (Tab::Analysis, &t.tab_analysis, 0),
     ];
     let (chosen, taken) = widgets::tabs(ui, pos2(row.left() + PAD, row.top() + 16.0), tab, &tabs);
     if let Some(chosen) = chosen {
@@ -708,6 +715,9 @@ fn bottom_bar(app: &mut EchoApp, ui: &mut Ui, entry: &Entry, tab: Tab) {
     let area = row.shrink2(vec2(PAD, 0.0));
     if tab == Tab::Questions {
         return study::ask_field(app, ui, area, entry);
+    }
+    if tab == Tab::Analysis {
+        return analysis::bottom(app, ui, area, entry);
     }
     let summary = entry.summary.as_ref().filter(|_| tab == Tab::Summary);
     if entry.segments.is_empty() || (tab == Tab::Summary && summary.is_none()) {

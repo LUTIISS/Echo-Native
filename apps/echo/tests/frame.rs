@@ -918,8 +918,14 @@ fn in_the_smallest_window_nothing_lies_on_anything_else_in_any_language() {
             let tools = [t.hide_sidebar.as_str(), &t.open_library, &t.light_mode, &t.settings];
             let strip = format!("{} · Редизайн карточки товара для интернет-магазина", t.call_running);
             let call = [strip.as_str(), &t.hint_now, &t.on_top, &t.stop];
-            let recording =
-                [t.tab_text.as_str(), &t.tab_summary, &t.tab_questions, &t.project_memory, &t.find_in_recording];
+            let recording = [
+                t.tab_text.as_str(),
+                &t.tab_summary,
+                &t.tab_questions,
+                &t.tab_analysis,
+                &t.project_memory,
+                &t.find_in_recording,
+            ];
             let list = [&t.choose_project, t.sort_by.as_str(), "Созвон по редизайну.m4a", "Планёрка.wav"];
             let mut all = parts(&screen, &[&modes[..], &tools[..], &call[..], &recording[..], &list[..]].concat());
             all.push(("the search of the list".into(), search_of_the_list(&screen)));

@@ -1516,3 +1516,148 @@ fn the_chat_in_every_language() {
         }
     }
 }
+
+#[path = "common/talks.rs"]
+mod talks;
+
+/// Puts made-up calls into the library behind the back of the window, each with an empty file where its sound would
+/// be, so that the player is there. Nothing is ever played.
+fn add_calls(screen: &mut Screen, calls: Vec<echo_core::Entry>) {
+    let library = screen.app().library.clone();
+    for call in &calls {
+        library.add(call).unwrap();
+        let ending = call.file_extension.as_deref().unwrap_or("m4a");
+        std::fs::write(library.media_dir().join(format!("{}.{ending}", call.id)), "").unwrap();
+    }
+    screen.act(Action::OpenLibrary);
+    screen.wait("the library", |app| app.access == Access::Open);
+}
+
+/// "Разбор" in both themes: a call that was tense, with one kind of moments chosen and with the sound standing in
+/// its middle, a calm one, one without a single moment, one that is being analysed, one with a single side, one
+/// that nobody has looked at, the same without a model, the smallest window, and the narrow page beside a video.
+#[test]
+fn the_analysis_in_both_themes() {
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let mut screen = Screen::new(dark);
+        connected(&mut screen);
+        let day = "2026-12-22T10:00:00.000Z";
+        let reading = talks::tense(305, "Созвон в разборе", day);
+        talks::the_model_finds(
+            "Созвон в разборе",
+            &format!("{}\n(stay)", talks::answer(&reading, &talks::TENSE_MOMENTS[..4])),
+        );
+        add_calls(
+            &mut screen,
+            vec![
+                talks::analysed(talks::tense(301, "Созвон о сроках", day), &talks::TENSE_MOMENTS),
+                talks::analysed(talks::calm(302, "Сверка каталога", day), &talks::CALM_MOMENTS),
+                talks::analysed(talks::calm(303, "Короткая сверка", day), &[]),
+                talks::one_sided(304, "Заметки вслух", day),
+                reading,
+                talks::tense(306, "Созвон без разбора", day),
+                talks::analysed(talks::tense(307, "Созвон о правках", day), &talks::TENSE_MOMENTS[..6]),
+                echo_core::Entry {
+                    file_name: "Созвон с видео.mov".into(),
+                    file_extension: Some("mov".into()),
+                    ..talks::analysed(talks::tense(308, "Созвон с видео", day), &talks::TENSE_MOMENTS)
+                },
+            ],
+        );
+        screen.app().tab = Tab::Analysis;
+        screen.act(Action::Show(View::Entry(id(301))));
+        screen.save(&format!("analysis-tense-{theme}"));
+        assert!(screen.shows("Напряжённо") && screen.shows("Из чего сложилось"));
+        // Only the moments of tension, and the sound stands where one of them is.
+        screen.click("Напряжение 5");
+        screen.app().transcript.play_made_up(228.0);
+        screen.settle();
+        screen.save(&format!("analysis-tense-filtered-{theme}"));
+        screen.harness.set_size(MIN_SIZE);
+        screen.settle();
+        screen.save_any(&format!("analysis-small-{theme}"));
+        // The whole page at once, in a window that is high enough for it.
+        screen.click("Все 11");
+        screen.harness.set_size(egui::vec2(1300.0, 2100.0));
+        screen.settle();
+        screen.save_any(&format!("analysis-whole-{theme}"));
+        screen.harness.set_size(egui::vec2(1300.0, 750.0));
+
+        screen.act(Action::Show(View::Entry(id(302))));
+        screen.save(&format!("analysis-calm-{theme}"));
+        screen.act(Action::Show(View::Entry(id(303))));
+        assert!(screen.shows("Напряжённых мест нет"));
+        screen.save(&format!("analysis-no-moments-{theme}"));
+        screen.act(Action::Show(View::Entry(id(304))));
+        screen.save(&format!("analysis-one-side-{theme}"));
+        // People who want different things and work on it: the middle of the scale.
+        screen.act(Action::Show(View::Entry(id(307))));
+        assert!(screen.shows("Разногласия"));
+        screen.save(&format!("analysis-working-{theme}"));
+        // A file has no sides: one lane, and no tiles.
+        screen.act(Action::Show(View::Entry(id(2))));
+        screen.save(&format!("analysis-file-{theme}"));
+        // Beside a large video the page is at its narrowest: the cards under each other, the tiles two in a row.
+        screen.harness.set_size(egui::vec2(MIN_SIZE.x, 1500.0));
+        screen.act(Action::Show(View::Entry(id(308))));
+        screen.click("Увеличить видео");
+        screen.save_any(&format!("analysis-beside-video-{theme}"));
+        screen.harness.set_size(egui::vec2(1300.0, 750.0));
+        screen.settle();
+
+        // A model is looking at this one: four moments are there, and the answer goes on.
+        screen.act(Action::Show(View::Entry(id(305))));
+        screen.act(Action::Analyze(id(305)));
+        screen.wait("four moments", |app| {
+            app.studies
+                .get(&id(305))
+                .and_then(|study| study.analysis.as_ref())
+                .is_some_and(|reading| reading.moments.len() == 4)
+        });
+        screen.save(&format!("analysis-reading-{theme}"));
+
+        screen.act(Action::Show(View::Entry(id(306))));
+        screen.save(&format!("analysis-none-{theme}"));
+        screen.app().settings.ai.service = None;
+        screen.settle();
+        screen.save(&format!("analysis-no-model-{theme}"));
+    }
+}
+
+/// The overview of a season of work in which a model has looked at five calls: the card under the chart says how
+/// tense they were, day by day, on average, and which were the most tense.
+#[test]
+fn the_overview_says_how_tense_the_calls_were_in_both_themes() {
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let mut screen = Screen::new(dark);
+        connected(&mut screen);
+        screen.app().overview.zone = Some(season::moscow());
+        season::season(&mut screen);
+        let at = |day: u32| format!("2026-12-{day:02}T10:00:00.000Z");
+        add_calls(
+            &mut screen,
+            vec![
+                talks::analysed(talks::tense(301, "Созвон о сроках", &at(21)), &talks::TENSE_MOMENTS),
+                talks::analysed(talks::calm(302, "Сверка каталога", &at(22)), &talks::CALM_MOMENTS),
+                talks::analysed(talks::tense(303, "Созвон о правках", &at(15)), &talks::TENSE_MOMENTS[..6]),
+                talks::analysed(talks::calm(304, "Короткая сверка", &at(9)), &[]),
+                talks::analysed(talks::tense(305, "Созвон с заказчиком", &at(3)), &talks::TENSE_MOMENTS[4..9]),
+                // Three on the first of the thirty days: side by side, next to the names of the scale.
+                talks::analysed(
+                    talks::tense(306, "Первый созвон", "2026-11-23T10:00:00.000Z"),
+                    &talks::TENSE_MOMENTS[..6],
+                ),
+                talks::analysed(talks::calm(307, "Второй созвон", "2026-11-23T12:00:00.000Z"), &talks::CALM_MOMENTS),
+                talks::analysed(
+                    talks::tense(308, "Третий созвон", "2026-11-23T14:00:00.000Z"),
+                    &talks::TENSE_MOMENTS[..3],
+                ),
+            ],
+        );
+        screen.harness.set_size(egui::vec2(1300.0, 1150.0));
+        screen.act(Action::Switch(Mode::Overview));
+        season::counted(&mut screen);
+        assert!(screen.shows("Самые напряжённые"));
+        screen.save_any(&format!("overview-tension-{theme}"));
+    }
+}

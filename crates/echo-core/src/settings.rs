@@ -110,6 +110,8 @@ pub struct AiSettings {
     pub auto_hints: bool,
     /// A finished call is summed up without being asked.
     pub auto_summary: bool,
+    /// And a model looks for the moments that say how it went, once its exact text is there.
+    pub auto_analysis: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -126,7 +128,14 @@ pub struct Models {
 
 impl Default for AiSettings {
     fn default() -> Self {
-        Self { service: None, models: BTreeMap::new(), address: None, auto_hints: true, auto_summary: true }
+        Self {
+            service: None,
+            models: BTreeMap::new(),
+            address: None,
+            auto_hints: true,
+            auto_summary: true,
+            auto_analysis: true,
+        }
     }
 }
 

@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::analysis::Analysis;
+
 /// Who is talking in a recorded call. Files dropped into Echo have no speakers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -62,6 +64,9 @@ pub struct Entry {
     /// Questions and answers, in the order in which they were asked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Note>,
+    /// The moments that say how it went. Only there once a model has looked for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<Analysis>,
     /// Whether the models may be told about this recording in later calls of the project it lies in, or of its
     /// folder where there is no project. Only a "no" is written down. So a recording that nobody has taken out of
     /// the memory is stored the way it was before anybody could, and the Electron app and older versions of this one
@@ -344,6 +349,7 @@ mod tests {
             kind: None,
             summary: None,
             notes: Vec::new(),
+            analysis: None,
             in_project_memory: true,
             note_authors: BTreeMap::new(),
             extra: Map::new(),
