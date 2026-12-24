@@ -3,7 +3,7 @@
 //! the 22nd of December 2026.
 #![allow(dead_code, reason = "every test file uses its own part")]
 
-use echo::app::{Access, Action};
+use echo::app::{Access, Action, View};
 use echo_core::model::EntryKind;
 use echo_core::{Entry, Segment, Speaker, Summary};
 use jiff::tz::TimeZone;
@@ -24,16 +24,21 @@ pub fn overview(screen: &mut Screen) {
 }
 
 /// Waits until the numbers on the screen are those of the library as it is now. A library that was changed behind
-/// the back of the window is read again on another thread first, and until then there is nothing to count.
+/// the back of the window is read again on another thread first, and counted on another one after that. Until
+/// both are done the overview shows no numbers and no switch for the period, and a slow computer takes its time.
 pub fn counted(screen: &mut Screen) {
     screen.settle();
-    screen.wait("the numbers of the overview", |app| app.access == Access::Open && !app.overview.is_counting());
+    screen.wait("the numbers of the overview", |app| app.access == Access::Open && app.overview.has_counted());
 }
 
-/// Has the window read the library again, and waits until it has: only then are its screens back.
+/// Has the window read the library again, and waits until its screens are back: the library is open, and if the
+/// overview is what is looked at, its numbers are counted.
 fn read_again(screen: &mut Screen) {
     screen.act(Action::OpenLibrary);
     screen.wait("the library", |app| app.access == Access::Open);
+    if screen.app().view() == View::Overview {
+        counted(screen);
+    }
 }
 
 fn line(number: u32, speaker: Option<Speaker>, from: f64, seconds: f64, text: &str) -> Segment {

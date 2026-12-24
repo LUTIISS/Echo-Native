@@ -136,6 +136,13 @@ impl Overview {
         self.asked.as_ref().is_some_and(|(_, is_answered)| !is_answered)
     }
 
+    /// The numbers on the screen are those of the library as it is now: there are some, and no newer ones are on
+    /// their way. A library that was just opened has none until the overview has been looked at and has counted.
+    #[doc(hidden)]
+    pub fn has_counted(&self) -> bool {
+        self.counted.is_some() && !self.is_counting()
+    }
+
     /// The mode is left. What was ticked is settled, and nothing of the library is held on to: the numbers stay,
     /// to be shown at once on the way back, while they are counted anew.
     pub(crate) fn leave(&mut self) {

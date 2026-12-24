@@ -286,6 +286,25 @@ fn names_are_made_fit_for_a_mac_and_for_windows() {
     assert_eq!(text_files(library.root()), ["talk_transcript.txt"]);
 }
 
+/// A recording has the name of the file it was made from, and a Mac allows names that Windows takes for no file.
+/// A library with such a recording may be opened on Windows, from a shared folder for one.
+#[test]
+fn a_recording_whose_name_windows_takes_for_no_file_is_stored_with_its_text_all_the_same() {
+    let (_dir, library) = library();
+    let entry = add(&library, "a", "Пекарня: старт? <1>.m4a");
+    assert_eq!(text_files(library.root()).len(), 1, "its text lies beside it");
+    assert_eq!(library.entry("a").unwrap().file_name, entry.file_name, "and its name is what it was");
+    // Everything that writes the copies again goes on working, and they still go where the recording goes.
+    summed_up(&library, "a");
+    assert_eq!(text_files(library.root()).len(), 2);
+    let work = library.create_folder("Дела", None).unwrap();
+    library.move_to_folder("a", Some(&work.id)).unwrap();
+    assert!(text_files(library.root()).is_empty());
+    assert_eq!(text_files(&library.root().join("Дела")).len(), 2);
+    library.delete("a").unwrap();
+    assert!(text_files(&library.root().join("Дела")).is_empty(), "and they go with it");
+}
+
 #[test]
 fn a_folder_can_be_given_any_name() {
     let (_dir, library) = library();

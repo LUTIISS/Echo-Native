@@ -172,8 +172,7 @@ impl Library {
     fn copies(&self, entry: &Entry, meta: &Metadata) -> [PathBuf; 2] {
         let dir =
             entry.folder_id.as_deref().and_then(|id| self.folder_dir(id, meta)).unwrap_or_else(|| self.root.clone());
-        // With its ending the name of a copy has to fit into the 255 letters that a folder allows.
-        let name = shorten(entry.base_name(), 240);
+        let name = copy_name(entry.base_name());
         ["transcript.txt", "summary.md"].map(|kind| dir.join(format!("{name}_{kind}")))
     }
 
@@ -439,6 +438,18 @@ fn whole(mut entry: Entry) -> Entry {
         entry.file_name = crate::text::composed(&entry.file_name);
     }
     entry
+}
+
+/// What the names of the readable copies of a recording begin with.
+///
+/// A recording keeps the name of the file it was made from. A Mac allows signs in such a name that Windows takes
+/// for no file, and a library from a Mac may be opened on Windows, from a shared folder for one. There those signs
+/// are left out, as `rename` leaves them out on every system. A Mac goes on writing the names it has always
+/// written, so no copy of an older version is left lying around under another name.
+fn copy_name(base: &str) -> String {
+    let name = if cfg!(windows) { clean_name(base) } else { base.to_owned() };
+    // With its ending the name of a copy has to fit into the 255 letters that a folder allows.
+    shorten(&name, 240).to_owned()
 }
 
 /// Removes characters that Windows does not allow in file names, and dots and spaces around the name.
