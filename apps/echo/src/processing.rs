@@ -1,11 +1,12 @@
-//! What is being transcribed: progress on the left, the text as it appears on the right.
+//! A file that is being transcribed: progress on the left, the text as it appears on the right.
 
 use echo_core::text;
 use egui::{Align2, Color32, Mesh, Rect, ScrollArea, Shape, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::app::{Action, Dialog, EchoApp, Session, Status};
 use crate::drop_zone;
-use crate::theme::{IconStyle, Weight, colors, font, icons, mono, radius};
+use crate::i18n::Language;
+use crate::theme::{IconStyle, RECORDING, Weight, colors, font, icons, mono, radius};
 use crate::widgets::{self, Button, ButtonKind, icon, paint, paragraph};
 
 const PANEL: f32 = 280.0;
@@ -63,14 +64,7 @@ fn progress(app: &EchoApp, ui: &mut Ui, panel: Rect, session: &Session) -> Optio
         let known = session.fraction > 0.0;
         let bar = Rect::from_min_size(pos2(x - width / 2.0, y), vec2(width, 4.0));
         widgets::progress(ui, bar, known.then_some(session.fraction));
-        let label = match session.eta.filter(|eta| *eta > 0) {
-            _ if !known => t.preparing.clone(),
-            Some(eta) => {
-                format!("{:.0}% — ~{} {}", session.fraction * 100.0, text::duration(eta as f64), t.remaining)
-            }
-            None => format!("{:.0}%", session.fraction * 100.0),
-        };
-        let label = widgets::line(ui, &label, small.clone(), palette.secondary, width);
+        let label = widgets::line(ui, &how_far(session, app.language), small.clone(), palette.secondary, width);
         paint(ui.painter(), label, Align2::CENTER_CENTER, pos2(x, y + 18.0));
     }
     y += 26.0;
@@ -84,6 +78,16 @@ fn progress(app: &EchoApp, ui: &mut Ui, panel: Rect, session: &Session) -> Optio
     let cancel = Rect::from_center_size(pos2(x, y + 15.0), vec2(86.0, 30.0));
     let clicked = Button::new(&t.cancel, ButtonKind::Quiet).show_in(ui, cancel).clicked();
     clicked.then(|| Action::Ask(Dialog::CancelSession(session.id.clone())))
+}
+
+/// How far the work on a file has come, in the words of the language: "42% — ~1 мин 35 с осталось".
+pub fn how_far(session: &Session, language: Language) -> String {
+    let t = language.strings();
+    match session.eta.filter(|eta| *eta > 0) {
+        _ if session.fraction <= 0.0 => t.preparing.clone(),
+        Some(eta) => format!("{:.0}% — ~{} {}", session.fraction * 100.0, language.length(eta as f64), t.remaining),
+        None => format!("{:.0}%", session.fraction * 100.0),
+    }
 }
 
 /// From one color at the top to another at the bottom.
@@ -143,7 +147,7 @@ fn failed(app: &EchoApp, ui: &mut Ui, area: Rect, session: &Session, message: &s
     let mut y = area.center().y - (54.0 + 34.0 + hint.size().y + 18.0 + height + 16.0 + 36.0) / 2.0;
 
     let warning = pos2(x, y + 20.0);
-    icon(ui.painter(), warning, icons::WARNING_CIRCLE, 40.0, IconStyle::Light, crate::sidebar::RECORDING);
+    icon(ui.painter(), warning, icons::WARNING_CIRCLE, 40.0, IconStyle::Light, RECORDING);
     y += 54.0;
     let name = widgets::line(ui, &session.name, font(20.0, Weight::Semibold), palette.foreground, area.width() - 64.0);
     paint(ui.painter(), name, Align2::CENTER_TOP, pos2(x, y));
@@ -181,4 +185,36 @@ fn failed(app: &EchoApp, ui: &mut Ui, area: Rect, session: &Session, message: &s
         });
     });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use echo_core::queue::Source;
+    use echo_core::transcribe::Cancel;
+
+    use super::*;
+
+    #[test]
+    fn the_time_left_is_said_in_the_words_of_the_language() {
+        let mut session = Session {
+            id: "1".into(),
+            name: "Lecture.wav".into(),
+            source: Source::File(PathBuf::from("Lecture.wav")),
+            status: Status::Processing,
+            fraction: 0.0,
+            eta: Some(95),
+            language: None,
+            live: Vec::new(),
+            cancel: Cancel::default(),
+            entry: None,
+        };
+        assert_eq!(how_far(&session, Language::Russian), "Подготовка...");
+        session.fraction = 0.42;
+        assert_eq!(how_far(&session, Language::Russian), "42% — ~1 мин 35 с осталось");
+        assert_eq!(how_far(&session, Language::English), "42% — ~1 min 35 s remaining");
+        session.eta = None;
+        assert_eq!(how_far(&session, Language::English), "42%");
+    }
 }

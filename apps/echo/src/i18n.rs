@@ -144,7 +144,7 @@ macro_rules! strings {
 }
 
 strings! {
-    app_name, new_transcription, queued, failed, search_placeholder,
+    app_name, queued, failed, search_placeholder,
     filter_all, filter_today, filter_yesterday, filter7d, filter30d,
     select, selected, no_transcriptions, drop_or_click, no_results, rename, delete,
     delete_transcription, delete_n_transcriptions, delete_confirm_single, delete_confirm_batch,
@@ -161,7 +161,7 @@ strings! {
     sort_by, sort_by_date, sort_by_name, sort_by_duration, sort_by_language,
     close_warning_title, close_warning_message, close_warning_detail, quit_anyway,
     // Recording calls: new in the native app.
-    record_call, record_title, record_hint, call_sound, whole_system, playing_now, microphone, microphone_default,
+    record_title, record_hint, call_sound, whole_system, playing_now, microphone, microphone_default,
     do_not_record, start_recording, stop_recording, recording, ask_consent, speaker_me, speaker_others, call_name,
     call_silent, microphone_silent, microphone_denied, track_lost, open_system_settings, recording_failed, recording_lost, allow_in_dialog,
     no_transcript_yet, no_transcript_hint, transcribe, nothing_heard, tools_missing, whisper_model, model, found, not_found,
@@ -175,7 +175,7 @@ strings! {
     steps_open,
     live_text_needs_model,
     speech_detection, show_in_finder, hide_sidebar, show_sidebar, open_library, light_mode, dark_mode, settings,
-    expand, collapse, wider_video, narrower_video, back10, forward10, play, pause, position, volume, auto_detect, close, clear_search, user,
+    wider_video, narrower_video, back10, forward10, play, pause, position, volume, auto_detect, close, clear_search, user,
     // Language models: new in the native app.
     ai_section, ai_service, ai_none, ai_subscription, ai_by_key, ai_local, ai_own_server,
     ai_key, ai_key_saved, ai_address, ai_checking, ai_connected, ai_sign_in, ai_install, ai_get_key, ai_check_again,
@@ -197,6 +197,12 @@ strings! {
     // The memory of a project, or of a folder that is none: the switch of a recording, what it means, and the mark
     // in the list.
     project_memory, project_memory_hint, project_memory_waits, folder_memory_hint, folder_memory_waits, in_memory,
+    // The frame of the window: its modes, where they are chosen, and the strip of a call that goes on meanwhile.
+    mode_records, mode_live, mode_media, navigation, navigation_left, navigation_top, call_running, not_during_call,
+    choose_recording, drop_anywhere, in_work, all_files, choose_file,
+    // The project chooser: the folder whose recordings are listed, with what lies in each.
+    choose_project, find_project, documents_count, no_documents, recordings_count, no_recordings, in_memory_count,
+    all_in_memory, connect_documents, choose_folder_first, folder_actions, back,
 }
 
 /// Spoken languages offered for transcription, by Whisper's codes.
@@ -220,7 +226,7 @@ mod tests {
     #[test]
     fn every_language_has_every_text() {
         for (language, ..) in Language::ALL {
-            assert!(!language.strings().record_call.is_empty());
+            assert!(!language.strings().mode_live.is_empty());
         }
         assert_eq!(Language::from_code("ru-RU"), Some(Language::Russian));
         assert_eq!(Language::from_code("pt_BR"), None);

@@ -5,7 +5,7 @@ mod common;
 use std::path::PathBuf;
 
 use common::{Screen, id};
-use echo::app::{Action, Status, View};
+use echo::app::{Action, Mode, Status, View};
 use echo_core::queue::{Event, Source};
 use echo_core::tools::Tools;
 use egui::ViewportCommand;
@@ -45,7 +45,7 @@ fn only_sound_and_video_are_taken() {
 
     screen.act(Action::AddFiles(files(dir.path(), &["Заметки.txt"])));
     assert!(screen.shows("\"Заметки.txt\" — неподдерживаемый формат"));
-    assert!(screen.app().sessions.is_empty() && screen.app().view == View::Drop);
+    assert!(screen.app().sessions.is_empty() && screen.app().view() == View::Records, "nothing has changed");
 
     // A folder is not a recording, whatever its name ends with.
     let folder = dir.path().join("Папка.mp3");
@@ -62,7 +62,8 @@ fn only_sound_and_video_are_taken() {
     assert_eq!(session_names(&mut screen), ["Интервью.MP3", "Лекция.Mov"]);
     assert!(screen.shows("1 файл пропущен"));
     let first = screen.app().sessions[0].id.clone();
-    assert_eq!(screen.app().view, View::Session(first), "the first one is shown");
+    assert_eq!(screen.app().view(), View::Session(first), "the first one is shown");
+    assert_eq!(screen.app().mode, Mode::Media, "in the mode for files");
 }
 
 #[test]
@@ -73,7 +74,10 @@ fn files_dropped_on_the_window_arrive_like_chosen_ones() {
     screen.act(Action::Show(View::Entry(id(1))));
     screen.drop_files(&files(dir.path(), &["Созвон с подрядчиком.m4a"]));
     assert_eq!(session_names(&mut screen), ["Созвон с подрядчиком.m4a"]);
-    assert!(matches!(screen.app().view, View::Session(_)));
+    assert!(matches!(screen.app().view(), View::Session(_)), "the window goes to the file and shows its progress");
+    // The recording that was open is still open in its own mode.
+    screen.click("Записи");
+    assert_eq!(screen.app().view(), View::Entry(id(1)));
 }
 
 /// On a new computer there is no model yet. A job would only fail then, with the words of a program.
@@ -87,7 +91,7 @@ fn nothing_is_started_before_the_model_is_there() {
     screen.drop_files(&good);
     assert!(screen.app().sessions.is_empty(), "nothing is queued");
     assert!(screen.shows("Сначала скачайте модель распознавания"));
-    assert_eq!(screen.app().view, View::Drop, "the button for it is on this screen");
+    assert_eq!(screen.app().view(), View::Media, "the button for it is on this screen");
     assert!(screen.has("Скачать модель распознавания (1.6 ГБ)"));
 
     // The same for a recording that waits for its text, and for another try.
@@ -96,7 +100,7 @@ fn nothing_is_started_before_the_model_is_there() {
     for action in [Action::Transcribe(id(2)), Action::Retry(failed.clone())] {
         screen.act(Action::Show(View::Entry(id(2))));
         screen.act(action);
-        assert_eq!(screen.app().view, View::Drop);
+        assert_eq!(screen.app().view(), View::Media);
         assert_eq!(session_names(&mut screen), ["Интервью.mp3"], "nothing new is queued");
     }
 
@@ -130,13 +134,13 @@ fn a_running_job_is_cancelled_only_after_a_question() {
     screen.click_last("Отменить транскрипцию?");
     assert!(cancel.is_cancelled(), "the program is told to stop");
     assert!(screen.app().sessions.is_empty());
-    assert_eq!(screen.app().view, View::Drop);
+    assert_eq!(screen.app().view(), View::Media, "the place for the next file");
 
     // What the job still reports after that changes nothing.
     screen.app().on_event(&session, Event::Fraction { fraction: 0.9, eta: None });
     screen.app().on_event(&session, Event::Cancelled);
     screen.settle();
-    assert!(screen.app().sessions.is_empty() && screen.app().view == View::Drop);
+    assert!(screen.app().sessions.is_empty() && screen.app().view() == View::Media);
 }
 
 #[test]
@@ -158,7 +162,7 @@ fn a_failed_job_can_be_tried_again() {
     assert!(screen.app().session(&session).is_none(), "the failed try is gone");
     assert_eq!(session_names(&mut screen), ["Лекция.wav"], "and a new one has taken its place");
     let again = screen.app().sessions[0].id.clone();
-    assert_eq!(screen.app().view, View::Session(again));
+    assert_eq!(screen.app().view(), View::Session(again));
 }
 
 #[test]
@@ -180,14 +184,14 @@ fn a_finished_job_shows_its_text_only_to_those_who_were_waiting_for_it() {
     screen.act(Action::Show(View::Session(session.clone())));
     screen.app().on_event(&session, Event::Done(Box::new(entry.clone())));
     screen.settle();
-    assert_eq!(screen.app().view, View::Entry(entry.id.clone()));
+    assert_eq!(screen.app().view(), View::Entry(entry.id.clone()), "among the recordings");
     assert_eq!(screen.names()[0], "Первый.m4a", "the newest is on top");
 
     // Not watched: the user stays where they are, and the entry appears in the list.
     let (session, second) = ready(&mut screen, "Второй.m4a", 11);
     screen.app().on_event(&session, Event::Done(Box::new(second)));
     screen.settle();
-    assert_eq!(screen.app().view, View::Entry(entry.id));
+    assert_eq!(screen.app().view(), View::Entry(entry.id));
     assert_eq!(screen.names()[..2], ["Второй.m4a", "Первый.m4a"]);
     assert!(screen.app().sessions.is_empty());
 }

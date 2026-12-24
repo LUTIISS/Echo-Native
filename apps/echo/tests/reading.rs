@@ -46,7 +46,7 @@ fn a_recording_without_text_offers_to_make_it() {
     assert!(!screen.has("Итоги"), "there is nothing to sum up yet");
 
     screen.click("Сделать текст");
-    assert!(matches!(screen.app().view, View::Session(_)), "the work is shown");
+    assert!(matches!(screen.app().view(), View::Session(_)), "the work is shown");
     assert_eq!(screen.app().sessions[0].name, "Созвон без текста.m4a");
     assert!(screen.app().entry(&entry).is_some(), "and the recording stays in the list meanwhile");
 }
@@ -102,11 +102,11 @@ fn every_recording_opens_with_parts_that_it_has() {
     assert!(screen.shows("Текста пока нет"), "a recording without text has no questions to show");
     // Deleted while it is open, from another place.
     let library = screen.app().library.clone();
-    let open = screen.app().view.clone();
+    let open = screen.app().view();
     let View::Entry(open) = open else { panic!("an entry is open") };
     library.delete(&open).unwrap();
     screen.act(Action::OpenLibrary);
-    assert_eq!(screen.app().view, View::Drop);
+    assert_eq!(screen.app().view(), View::Records);
 }
 
 fn problem(app: &EchoApp) -> Option<Problem> {
@@ -404,6 +404,35 @@ fn a_found_place_stays_on_the_screen_while_the_recording_plays_on() {
     assert!(is_in_view(&screen, "Строка 110:"));
 }
 
+/// Another mode is looked at, and the recording stays open behind it. Its sound stops, because no button there
+/// could stop it. The place in the text, the search and the moment of the sound wait for the way back.
+#[test]
+fn a_recording_keeps_its_place_and_falls_silent_while_another_mode_is_looked_at() {
+    let mut screen = Screen::new(true);
+    long_call(&mut screen);
+    screen.app().transcript.play_made_up(100.0 * 6.0 + 0.5);
+    screen.settle();
+    assert!(is_in_view(&screen, "Строка 100:") && screen.has("Пауза"));
+    screen.find("ежевика");
+    assert!(is_in_view(&screen, "ежевика"));
+    let heard = position(&screen);
+    assert!(heard.is_some_and(|heard| heard > 0.0));
+
+    for mode in ["Медиа", "Эфир"] {
+        screen.click(mode);
+        assert!(!screen.shows("ежевика"), "{mode}: the recording has left the screen");
+        screen.click("Записи");
+        assert!(is_in_view(&screen, "ежевика"), "{mode}: the found place is on the screen again");
+        assert_eq!(typed(&screen), "ежевика", "{mode}: and so is what was looked for");
+        assert!(screen.has("Слушать") && !screen.has("Пауза"), "{mode}: the sound has stopped");
+        assert_eq!(position(&screen), heard, "{mode}: and waits where it was");
+    }
+
+    // Another recording is another matter: it begins with an empty search.
+    screen.click("Голосовая заметка.m4a");
+    assert!(typed(&screen).is_empty() && !screen.shows("ежевика"));
+}
+
 #[test]
 fn big_letters_yo_and_letters_in_pieces_make_no_difference_to_the_search() {
     let mut screen = Screen::new(true);
@@ -474,7 +503,7 @@ fn escape_gives_the_search_up() {
     assert!(!screen.shows(" из "));
     // Nothing to give up: nothing happens.
     screen.press(Key::Escape);
-    assert_eq!(screen.app().view, View::Entry(id(1)));
+    assert_eq!(screen.app().view(), View::Entry(id(1)));
 
     // Escape that takes the cursor out of another field, here the search for recordings, is not meant for this one.
     screen.find("перв");
@@ -517,11 +546,11 @@ fn another_recording_begins_with_an_empty_search() {
     assert!(screen.has("1 из 4"));
     // It says the same words, so a search that stayed would find them here as well.
     screen.click("Интервью с пользователем.m4a");
-    assert_eq!(screen.app().view, View::Entry(id(2)));
+    assert_eq!(screen.app().view(), View::Entry(id(2)));
     assert!(screen.shows("Давай начнём с первого"));
     assert_eq!(typed(&screen), "");
     assert!(!screen.shows(" из "));
-    let (text, seen) = (Rect::from_min_max(egui::pos2(280.0, 100.0), egui::pos2(1300.0, 700.0)), screen.picture());
+    let (text, seen) = (Rect::from_min_max(egui::pos2(320.0, 100.0), egui::pos2(1300.0, 700.0)), screen.picture());
     assert_eq!(seen.dots(text, is(FOUND[0])) + seen.dots(text, is(CURRENT)), 0);
     screen.click("Созвон по редизайну.m4a");
     assert_eq!(typed(&screen), "", "and the first one has forgotten it too");
@@ -546,7 +575,7 @@ fn a_search_goes_along_with_a_text_that_changes() {
     let session = screen.app().add_session_for_test("Созвон", Source::File("call.m4a".into()));
     screen.app().on_event(&session, Event::Done(Box::new(exact)));
     screen.settle();
-    assert_eq!(screen.app().view, View::Entry(id(1)));
+    assert_eq!(screen.app().view(), View::Entry(id(1)));
     assert_eq!(typed(&screen), "перв", "the search is still there");
     assert!(screen.has("2 из 4"), "and stands in the line in which it stood, at the place that follows");
     let (short, twice, seen) = (line(&screen, "Привет."), line(&screen, "Первый и ещё раз первый"), screen.picture());
@@ -568,7 +597,7 @@ fn a_text_that_is_still_being_made_exact_says_so_next_to_the_name_of_the_recordi
         screen.app().on_event(&session, event);
     }
     screen.settle();
-    assert_eq!(screen.app().view, View::Entry(id(1)));
+    assert_eq!(screen.app().view(), View::Entry(id(1)));
     let (said, tabs, field) = (place(&screen, "Уточняю текст 40%"), place(&screen, "Текст"), place(&screen, FIELD));
     assert!(said.bottom() <= tabs.top().min(field.top()), "above the tabs and the field, where it is in nobody's way");
     // This call lies in a folder, so the switch for its memory has the right edge, and the words stand before it.
@@ -879,7 +908,9 @@ fn the_switch_takes_a_recording_out_of_the_memory_of_its_project_and_back_in() {
 #[test]
 fn a_recording_taken_out_of_the_memory_is_still_out_after_a_restart() {
     let home = tempfile::tempdir().unwrap();
-    let settings = Settings { ui_language: Some("ru".into()), dark: Some(true), ..Settings::default() };
+    // Echo has been used here before: the first steps, which take the whole window, are behind it.
+    let settings =
+        Settings { ui_language: Some("ru".into()), dark: Some(true), setup_done: true, ..Settings::default() };
     settings.save(&home.path().join("settings.json")).unwrap();
     let mut screen = Screen::start(home.path());
     projects(&mut screen, &[901]);

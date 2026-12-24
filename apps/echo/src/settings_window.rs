@@ -1,5 +1,6 @@
 //! The settings window, laid over the content.
 
+use echo_core::settings::Navigation;
 use egui::{Align2, Color32, Frame, Id, Modal, Rect, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
 use crate::ai_settings;
@@ -111,8 +112,10 @@ pub fn card(ui: &mut Ui, labels: &[&str], mut row: impl FnMut(&mut Ui, usize, Re
         if index > 0 {
             ui.painter().hline(place.x_range(), place.top(), Stroke::new(1.0, palette.card_divider));
         }
-        let label = line(ui, label, font(15.0, Weight::Regular), palette.foreground, place.width() - 210.0);
-        paint(ui.painter(), label, Align2::LEFT_CENTER, pos2(place.left(), place.center().y));
+        let name = line(ui, label, font(15.0, Weight::Regular), palette.foreground, place.width() - 210.0);
+        let name = paint(ui.painter(), name, Align2::LEFT_CENTER, pos2(place.left(), place.center().y));
+        // What the control at the right end is for. Painted alone, it would be silent for a screen reader.
+        widgets::read_aloud(ui, name, ("setting", index), label);
         row(ui, index, place);
     }
     ui.add_space(10.0);
@@ -136,17 +139,25 @@ fn general(app: &mut EchoApp, ui: &mut Ui) {
         Language::ALL.iter().map(|(language, _, name)| (*language, (*name).to_owned(), None)).collect();
     let mut spoken = vec![(None, t.auto_detect.clone(), None)];
     spoken.extend(SPOKEN.iter().map(|(code, name)| (Some((*code).to_owned()), (*name).to_owned(), None)));
-    card(ui, &[&t.interface_language, &t.transcription_language], |ui, index, place| {
+    card(ui, &[&t.interface_language, &t.transcription_language, &t.navigation], |ui, index, place| {
         if index == 0 {
             if let Some(language) = widgets::combo(ui, field(place), "interface language", &app.language, &languages) {
                 app.language = language;
                 app.settings.ui_language = Some(language.code().to_owned());
                 app.act(Action::SaveSettings);
             }
-        } else if let Some(code) = widgets::combo(ui, field(place), "spoken language", &app.settings.language, &spoken)
-        {
-            app.settings.language = code;
-            app.act(Action::SaveSettings);
+        } else if index == 1 {
+            if let Some(code) = widgets::combo(ui, field(place), "spoken language", &app.settings.language, &spoken) {
+                app.settings.language = code;
+                app.act(Action::SaveSettings);
+            }
+        } else {
+            // Where the modes of the window are chosen: in a rail on the left, or in a bar across the top.
+            let is_left = app.settings.navigation == Navigation::Left;
+            if let Some(left) = either(ui, field(place), is_left, &t.navigation_left, &t.navigation_top) {
+                app.settings.navigation = if left { Navigation::Left } else { Navigation::Top };
+                app.act(Action::SaveSettings);
+            }
         }
     });
 }
@@ -249,8 +260,12 @@ fn about(app: &mut EchoApp, ui: &mut Ui) {
             pos2(place.right(), place.center().y + 14.0),
         );
         if index == 3 {
-            // The first steps once more, for whoever has put them aside too early.
-            if Button::new(&t.steps_open, ButtonKind::Outline).small().show_in(ui, button).clicked() {
+            // The first steps once more, for whoever has put them aside too early. They take the whole window and
+            // look at the devices, so they wait until a call is over.
+            let is_free = app.call.is_none() && app.live.is_none();
+            let open = Button::new(&t.steps_open, ButtonKind::Outline).small().enabled(is_free).show_in(ui, button);
+            let open = if is_free { open } else { open.on_hover_text(&t.not_during_call) };
+            if open.clicked() {
                 app.act(Action::ShowSetup);
             }
         } else if Button::new(&t.show_log, ButtonKind::Outline).small().show_in(ui, button).clicked()

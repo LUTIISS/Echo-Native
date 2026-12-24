@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use common::{ANSWER, Screen, connected, talking};
 use echo::EchoApp;
-use echo::app::{Action, Call, View};
+use echo::app::{Action, Call, Mode, View};
 use echo::record::Live;
 use echo::settings_window::Section;
 use echo::talk::{self, Kind, Talk};
@@ -25,7 +25,7 @@ fn starting(screen: &mut Screen) -> mpsc::Sender<anyhow::Result<(Recording, echo
     let app = screen.app();
     app.call = Some(Call::Starting(receiver));
     app.talk = Some(Talk::for_test(Text::default(), Vec::new(), None));
-    app.view = View::Record;
+    app.mode = Mode::Live;
     screen.settle();
     sender
 }
@@ -76,7 +76,7 @@ fn recording(screen: &mut Screen, name: &str) -> Recording {
 fn stopping(screen: &mut Screen) -> mpsc::Sender<(Recording, anyhow::Result<()>)> {
     let (sender, receiver) = mpsc::channel();
     screen.app().call = Some(Call::Stopping(receiver));
-    screen.app().view = View::Record;
+    screen.app().mode = Mode::Live;
     screen.settle();
     sender
 }
@@ -91,7 +91,8 @@ fn a_call_that_has_ended_goes_on_to_become_text() {
     assert!(screen.app().call.is_none());
     let sessions: Vec<String> = screen.app().sessions.iter().map(|session| session.name.clone()).collect();
     assert_eq!(sessions, ["Созвон 23.12.2026 10.00"]);
-    assert!(matches!(screen.app().view, View::Session(_)), "the user sees what happens to it");
+    assert!(matches!(screen.app().view(), View::Session(_)), "the user sees what happens to it");
+    assert!(screen.has("В работе (1)") || screen.has("Все файлы"), "among the files in work");
 }
 
 /// A track that was not closed properly still holds most of the call.
@@ -100,13 +101,13 @@ fn a_call_with_a_damaged_track_is_kept_and_the_user_is_told() {
     let mut screen = quiet();
     let sender = stopping(&mut screen);
     // The user has gone on to something else in the meantime.
-    screen.act(Action::Show(View::Drop));
+    screen.act(Action::Show(View::Records));
     let call = recording(&mut screen, "Созвон");
     sender.send((call, Err(anyhow::anyhow!("disk full")))).unwrap();
     screen.settle();
     assert!(screen.shows("Не удалось сохранить запись"));
     assert_eq!(screen.app().sessions.len(), 1, "whatever is on disk is worth saving");
-    assert_eq!(screen.app().view, View::Drop, "and nobody is pulled away from what they are doing");
+    assert_eq!(screen.app().view(), View::Records, "and nobody is pulled away from what they are doing");
 }
 
 /// The thread that closes the files has died without a word. The next start of Echo finds the call and finishes it.
@@ -164,7 +165,7 @@ fn a_silent_side_is_noticed_and_a_lost_track_at_once() {
     assert_eq!(warning(&mut screen, &live(1, lost, Some(silent))), Some((t.track_lost.as_str(), true)));
 
     // And it is on the screen, in the big window and in the one with the text.
-    screen.app().view = View::Record;
+    screen.app().mode = Mode::Live;
     screen.app().live = Some(live(9, silent, Some(heard)));
     screen.settle();
     assert!(screen.shows("Звука созвона пока нет") && screen.has("Открыть настройки системы"));
@@ -344,7 +345,7 @@ fn a_call_that_was_cut_off_is_picked_up_at_the_next_start() {
     let mut screen = Screen::start(home.path());
     let sessions: Vec<String> = screen.app().sessions.iter().map(|session| session.name.clone()).collect();
     assert_eq!(sessions, ["Созвон 22.12.2026 18.30"]);
-    assert_eq!(screen.app().view, View::Drop, "nobody is pulled away for it");
+    assert_eq!(screen.app().view(), View::Records, "nobody is pulled away for it");
     // A second Echo that is started now must not take the same call.
     assert!(Recording::unfinished(&library).is_empty());
 }

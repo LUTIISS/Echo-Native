@@ -13,16 +13,20 @@ pub struct Palette {
     pub secondary: Color32,
     pub border: Color32,
     pub border_strong: Color32,
-    /// Selected rows in the sidebar.
+    /// Selected rows in the list, and the mode that is open.
     pub highlight: Color32,
     /// The line being played.
     pub row_active: Color32,
     pub card_divider: Color32,
-    /// Fields and buttons that lie on the sidebar.
+    /// Fields and buttons that lie on the list, and menus.
     pub surface_raised: Color32,
     pub card: Color32,
-    /// The sidebar.
+    /// The list of recordings, and the bar with the modes.
     pub chrome: Color32,
+    /// The rail with the modes: one step further back than the list next to it.
+    pub rail: Color32,
+    /// The strip of a running call, between the chrome and the canvas.
+    pub strip: Color32,
     /// The content area.
     pub canvas: Color32,
     pub destructive: Color32,
@@ -57,6 +61,8 @@ static DARK: Palette = Palette {
     surface_raised: rgb(0x2a2a2a),
     card: rgb(0x2a2a2a),
     chrome: rgb(0x111111),
+    rail: rgb(0x0b0b0b),
+    strip: rgb(0x171717),
     canvas: rgb(0x1f1f1f),
     destructive: rgb(0xcc0000),
     destructive_text: rgb(0xf87171),
@@ -81,6 +87,8 @@ static LIGHT: Palette = Palette {
     surface_raised: rgb(0xffffff),
     card: rgb(0xf8f8f8),
     chrome: rgb(0xf2f2f2),
+    rail: rgb(0xf7f7f7),
+    strip: rgb(0xf7f7f7),
     canvas: rgb(0xffffff),
     destructive: rgb(0xcc0000),
     destructive_text: rgb(0xcc0000),
@@ -103,6 +111,32 @@ pub mod radius {
     pub const LG: u8 = 8;
     pub const XL: u8 = 10;
     pub const WINDOW: u8 = 12;
+}
+
+/// The sign of recording. Brighter than the destructive color, so that a small dot is visible on black.
+pub const RECORDING: Color32 = rgb(0xef4444);
+/// The tile behind the logo is black in both themes. Its edge sets it off from a ground that is nearly as dark.
+pub const LOGO_TILE: Color32 = rgb(0x0a0a0a);
+pub const LOGO_TILE_EDGE: Color32 = rgb(0x2e2e2e);
+
+/// The frame around the screens: where the modes are chosen, the list of recordings, and what a call adds.
+pub mod frame {
+    /// The rail with the modes, at the left edge.
+    pub const RAIL: f32 = 68.0;
+    /// A mode in the rail: an icon above a small word, with air between it and the edges of the rail.
+    pub const RAIL_BUTTON: egui::Vec2 = egui::vec2(56.0, 50.0);
+    const _: () = assert!(RAIL_BUTTON.x + 8.0 <= RAIL);
+    /// The words in the rail. A word that is wider than its button is shortened in its language, not set smaller.
+    pub const RAIL_LABEL: f32 = 10.5;
+    /// The bar with the modes, across the top.
+    pub const BAR: f32 = 48.0;
+    /// The strip of a running call, above the screen.
+    pub const STRIP: f32 = 44.0;
+    /// The list of recordings, as narrow and as wide as it gets. At its narrowest the second line of a recording
+    /// still has room for its length, its date and the sign of the memory.
+    pub const LIST: std::ops::RangeInclusive<f32> = 244.0..=300.0;
+    /// The opened list of projects.
+    pub const CHOOSER: f32 = 336.0;
 }
 
 /// Hover and press feedback, in seconds.

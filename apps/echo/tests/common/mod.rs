@@ -6,16 +6,19 @@ use std::time::Duration;
 
 use echo::EchoApp;
 use echo::ai::State;
-use echo::app::Action;
+use echo::app::{Action, Call};
 use echo::record::Live;
 use echo_ai::chat::Model;
 use echo_capture::{App, TrackStatus};
 use echo_core::Summary;
 use echo_core::live::Text;
-use echo_core::settings::Settings;
+use echo_core::settings::{Navigation, Settings};
 use echo_core::tools::Tools;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
+
+/// What the closed project chooser is called, whatever it has chosen.
+pub const CHOOSER: &str = "Выбрать проект";
 
 /// What the stand-in for Claude Code answers to everything.
 pub const ANSWER: &str = "## Кратко\nВсё решили. [00:01]\n- [ ] Сделать макеты";
@@ -90,6 +93,15 @@ impl Screen {
     }
 
     pub fn with_tools(dark: bool, tools: Tools) -> Self {
+        Self::with_navigation(dark, tools, Navigation::Left)
+    }
+
+    /// The window with its modes in a bar across the top, as the settings can have it.
+    pub fn top(dark: bool) -> Self {
+        Self::with_navigation(dark, installed(), Navigation::Top)
+    }
+
+    pub fn with_navigation(dark: bool, tools: Tools, navigation: Navigation) -> Self {
         let library = tempfile::tempdir().unwrap();
         fill_library(library.path());
         let settings = Settings {
@@ -98,6 +110,7 @@ impl Screen {
             library_dir: Some(library.path().to_owned()),
             // Echo has been used here before. The first steps have tests of their own.
             setup_done: true,
+            navigation,
             ..Settings::default()
         };
         Self::build(settings, None, tools, Some(library))
@@ -118,6 +131,7 @@ impl Screen {
 
     /// Starts Echo the way `ECHO_SANDBOX` does: the settings and the library are in `home` and stay there, so a
     /// second start finds what the first one has left. Never the real settings, and never the real library.
+    /// Without settings that say `setupDone`, the window shows the first steps and nothing else.
     pub fn start(home: &Path) -> Self {
         let library = home.join("library");
         if !library.exists() {
@@ -205,6 +219,17 @@ impl Screen {
         self.settle();
     }
 
+    /// Goes on drawing until the screen shows something that is made on another thread.
+    pub fn wait_for(&mut self, what: &str, mut shown: impl FnMut(&mut Self) -> bool) {
+        let start = std::time::Instant::now();
+        while !shown(self) {
+            assert!(start.elapsed() < Duration::from_secs(20), "still waiting: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+            self.harness.step();
+        }
+        self.settle();
+    }
+
     /// Whether these words can be read somewhere on the screen, also as a part of a longer text.
     pub fn shows(&mut self, words: &str) -> bool {
         self.harness.query_all_by_label_contains(words).next().is_some()
@@ -257,7 +282,60 @@ impl Screen {
         self.type_text(words);
     }
 
-    /// Files arrive from the Finder or the Explorer.
+    /// Begins a call the way a user does: the mode of the call, and the button of its form. Waits until the devices
+    /// are open. A test that does not want real ones sets `recorder` first.
+    pub fn begin_call(&mut self) {
+        self.click("Эфир");
+        self.click("Начать запись");
+        self.wait("the recorder", |app| matches!(app.call, Some(Call::Running(..))) && app.live.is_some());
+    }
+
+    /// Opens the list of folders under the project chooser.
+    pub fn open_chooser(&mut self) {
+        self.click(CHOOSER);
+    }
+
+    /// Chooses a folder in the project chooser, or everything with "Все записи".
+    pub fn choose(&mut self, folder: &str) {
+        self.open_chooser();
+        self.click(folder);
+    }
+
+    /// Opens what can be done with a folder: the project chooser, and in it the commands of that folder.
+    pub fn folder_commands(&mut self, folder: &str) {
+        self.open_chooser();
+        self.right_click(folder);
+    }
+
+    /// What is said after the name of something on the screen, to whoever listens to it: what is only painted
+    /// next to a name, such as the numbers of a folder.
+    pub fn said_of(&self, label: &str) -> String {
+        self.harness.get_by_label(label).accesskit_node().description().unwrap_or_default()
+    }
+
+    /// Takes a recording with the mouse and lets it go on a folder. The project chooser opens when the recording
+    /// is held over it, and the folder is in there.
+    pub fn drag_to_folder(&mut self, recording: &str, folder: &str) {
+        let (from, chooser) = (self.place_of(recording), self.place_of(CHOOSER));
+        self.harness.hover_at(from);
+        self.harness.drag_at(from);
+        // A hand never moves in one jump, and a short twitch is not a drag yet.
+        for step in 1..=4 {
+            self.harness.hover_at(from + (chooser - from) * (step as f32 / 4.0));
+        }
+        // The list opens, and takes one picture to find its size.
+        self.harness.run_steps(4);
+        let to = self.place_of(folder);
+        for step in 1..=4 {
+            self.harness.hover_at(chooser + (to - chooser) * (step as f32 / 4.0));
+        }
+        self.harness.run_steps(2);
+        self.harness.drop_at(to);
+        self.settle();
+    }
+
+    /// Files arrive from the Finder or the Explorer, in whichever mode the window is. Those that are taken open
+    /// "Медиа", with the progress of the first one.
     pub fn drop_files(&mut self, files: &[PathBuf]) {
         #[derive(Debug)]
         struct Dropped(PathBuf);
@@ -356,7 +434,7 @@ impl Screen {
     pub fn listed(&mut self) -> Vec<String> {
         let today = self.app().today();
         let app = self.app();
-        app.sidebar.visible(&app.entries, today).iter().map(|entry| entry.file_name.clone()).collect()
+        app.sidebar.visible(&app.entries, &app.meta, today).iter().map(|entry| entry.file_name.clone()).collect()
     }
 
     pub fn names(&mut self) -> Vec<String> {

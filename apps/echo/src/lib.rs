@@ -4,13 +4,16 @@ pub mod ai;
 mod ai_settings;
 pub mod app;
 mod call_screen;
+mod chooser;
 mod drop_zone;
 pub mod export;
 mod find;
+mod frame;
 mod hotkey;
 pub mod i18n;
 pub mod logger;
 mod markdown;
+mod media;
 #[cfg(target_os = "macos")]
 pub mod menu;
 mod player;

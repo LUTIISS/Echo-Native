@@ -1,4 +1,4 @@
-//! A finished transcript with the player under it.
+//! "Записи": a finished recording with the player under it, or a word about choosing one.
 
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use egui::{
     pos2, vec2,
 };
 
-use crate::app::{Action, EchoApp, Status, strip};
+use crate::app::{Access, Action, EchoApp, Status, strip};
 use crate::drop_zone;
 use crate::export::Format;
 use crate::find::{self, Find};
@@ -77,6 +77,13 @@ impl Transcript {
         }
     }
 
+    /// The recording leaves the screen and stays open. Nothing may go on playing where no button can stop it.
+    pub fn fall_silent(&mut self) {
+        if let Some(player) = &mut self.player {
+            player.pause();
+        }
+    }
+
     /// Puts a player in the place of the real one that says it is playing this second of the recording, without
     /// speakers and without a sound. For tests of what the screen does while a recording plays.
     #[doc(hidden)]
@@ -91,6 +98,17 @@ const CONTROLS: f32 = 53.0;
 const BOTTOM: f32 = 47.0;
 /// Beside a large video the text side is this narrow, and less important things step aside.
 const NARROW: f32 = 520.0;
+
+/// No recording is open: what to do here, said quietly. While the library is still being opened, the list next to
+/// this says so, and there is nothing to add.
+pub fn nothing_open(app: &EchoApp, ui: &Ui) {
+    if app.access != Access::Open {
+        return;
+    }
+    let t = app.t();
+    let title = if app.entries.is_empty() { &t.no_transcriptions } else { &t.choose_recording };
+    drop_zone::message(ui, ui.max_rect(), title, &t.drop_anywhere);
+}
 
 pub fn show(app: &mut EchoApp, ui: &mut Ui, id: &str) {
     let Some(entry) = app.entry(id).cloned() else { return };

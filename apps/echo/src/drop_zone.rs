@@ -1,4 +1,4 @@
-//! The start screen: drop a file or choose one.
+//! The place for a new file: drop it or choose it. Until the speech model is there, it is offered here.
 
 use egui::{Align2, Color32, Pos2, Rect, Stroke, Ui, pos2, vec2};
 
@@ -64,6 +64,13 @@ pub fn show(app: &mut EchoApp, ui: &mut Ui) {
             centered(ui, &missing, font(12.0, Weight::Medium), palette.destructive_text, area.width() - 64.0, 17.0);
         let place = paint(ui.painter(), missing.clone(), Align2::CENTER_TOP, pos2(center.x, hint.bottom() + 14.0));
         widgets::read_aloud(ui, place, "missing", missing.text());
+    } else {
+        // The whole place can be clicked, and not everybody tries that. A button says it.
+        let button = Rect::from_center_size(pos2(center.x, top + 16.0), vec2(180.0, 32.0));
+        if Button::new(&t.choose_file, ButtonKind::Raised).dialog().show_in(ui, button).clicked() {
+            app.act(Action::PickFiles);
+            return;
+        }
     }
     if response.clicked() {
         app.act(Action::PickFiles);

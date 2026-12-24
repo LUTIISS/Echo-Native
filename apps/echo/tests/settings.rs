@@ -15,7 +15,8 @@ fn saved(home: &std::path::Path) -> Settings {
 /// A computer where Echo has been used in Russian before.
 fn home() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
-    let settings = Settings { ui_language: Some("ru".into()), dark: Some(true), ..Settings::default() };
+    let settings =
+        Settings { ui_language: Some("ru".into()), dark: Some(true), setup_done: true, ..Settings::default() };
     settings.save(&home.path().join("settings.json")).unwrap();
     home
 }
@@ -46,14 +47,13 @@ fn every_choice_is_kept_and_found_again_after_a_restart() {
     assert_eq!(saved(home.path()).dark, Some(false));
 
     // What the last call was recorded from, and into which project.
-    screen.click(&Language::German.strings().record_call.clone());
+    screen.click(&Language::German.strings().mode_live.clone());
     screen.click(&Language::German.strings().whole_system.clone());
     screen.click("zoom.us");
     screen.click(&Language::German.strings().microphone_default.clone());
     screen.click("MacBook Pro Microphone");
     screen.click(&Language::German.strings().no_project.clone());
-    // The folder is also in the list on the left. The one in the opened list comes last.
-    screen.click_last("Работа");
+    screen.click("Работа");
     drop(screen);
 
     let mut screen = Screen::start(home.path());
@@ -109,11 +109,12 @@ fn a_remembered_choice_that_is_gone_does_no_harm() {
         call_folder: Some("a folder that was deleted".into()),
         call_app: Some("/Applications/Skype.app".into()),
         microphone: Some("A headset that is in a drawer".into()),
+        setup_done: true,
         ..Settings::default()
     };
     settings.save(&home.path().join("settings.json")).unwrap();
     let mut screen = Screen::start(home.path());
-    screen.click("Записать созвон");
+    screen.click("Эфир");
     assert!(screen.has("Без проекта"), "the project falls back to none");
     assert!(screen.has("Skype"), "the app keeps its place, it may be started in a moment");
     assert!(screen.has("Начать запись"));

@@ -11,9 +11,9 @@ use egui::{Align2, Color32, Rect, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::app::{Action, Call, EchoApp};
 use crate::call_screen;
-use crate::sidebar::{self, RECORDING, pulse};
-use crate::theme::{Weight, colors, font, mono, radius};
-use crate::widgets::{self, Button, ButtonKind, line, paint, paragraph};
+use crate::sidebar;
+use crate::theme::{RECORDING, Weight, colors, font, mono, radius};
+use crate::widgets::{self, Button, ButtonKind, line, paint, paragraph, pulse};
 
 /// What can be recorded right now. Apps come and go, so the list is kept fresh while the screen is open.
 #[derive(Default)]
@@ -127,7 +127,19 @@ fn idle(app: &mut EchoApp, ui: &mut Ui) {
     let area = ui.max_rect();
     let x = area.center().x;
     let hint = paragraph(ui, &t.record_hint, font(15.0, Weight::Regular), palette.secondary, WIDTH, 23.0);
-    let mut y = area.center().y - (28.0 + 12.0 + hint.size().y + 28.0 + CARD + 20.0 + 44.0 + 40.0) / 2.0;
+    let denied = app.sources.is_denied;
+    // Why the last try did not begin. It stands under everything else.
+    let problem = app.sources.error.as_ref().map(|error| {
+        let message = if denied { t.microphone_denied.clone() } else { format!("{}. {error}", t.recording_failed) };
+        widgets::centered(ui, &message, font(12.0, Weight::Medium), palette.destructive_text, WIDTH, 17.0)
+    });
+    let form = 28.0 + 12.0 + hint.size().y + 28.0 + CARD + 20.0 + 44.0;
+    let button = if denied { 40.0 } else { 0.0 };
+    let below = 14.0 + 17.0 + problem.as_ref().map_or(0.0, |problem| 14.0 + problem.size().y + button);
+    // In the middle of the screen, unless that leaves no room for what stands under the button. Below the bar with
+    // the modes the screen is lower, and the way out of a failed start must not end up under the edge of the window.
+    let middle = area.center().y - (form + 40.0) / 2.0;
+    let mut y = middle.min(area.bottom() - 16.0 - form - below).max(area.top() + 16.0);
 
     let title = line(ui, &t.record_title, font(20.0, Weight::Semibold), palette.foreground, WIDTH);
     paint(ui.painter(), title, Align2::LEFT_CENTER, pos2(x - WIDTH / 2.0, y + 14.0));
@@ -212,12 +224,11 @@ fn idle(app: &mut EchoApp, ui: &mut Ui) {
         app.act(Action::StartRecording);
     }
     let consent = line(ui, &t.ask_consent, font(12.0, Weight::Regular), palette.secondary, WIDTH);
-    y = paint(ui.painter(), consent, Align2::CENTER_TOP, pos2(x, start.bottom() + 14.0)).bottom();
-    if let Some(error) = &app.sources.error {
-        let denied = app.sources.is_denied;
-        let message = if denied { t.microphone_denied.clone() } else { format!("{}. {error}", t.recording_failed) };
-        let message =
-            widgets::centered(ui, &message, font(12.0, Weight::Medium), palette.destructive_text, WIDTH, 17.0);
+    let consent = paint(ui.painter(), consent, Align2::CENTER_TOP, pos2(x, start.bottom() + 14.0));
+    // The one thing on this screen that the others in the call depend on. It is said aloud as well.
+    widgets::read_aloud(ui, consent, "consent", &t.ask_consent);
+    y = consent.bottom();
+    if let Some(message) = problem {
         let place = paint(ui.painter(), message.clone(), Align2::CENTER_TOP, pos2(x, y + 14.0));
         widgets::read_aloud(ui, place, "error", message.text());
         let bottom = place.bottom();

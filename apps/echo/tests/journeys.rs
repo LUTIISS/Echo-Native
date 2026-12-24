@@ -7,7 +7,7 @@ mod common;
 use std::path::Path;
 
 use common::{ANSWER, Screen, connected, id, sum_up};
-use echo::app::{Action, Call, Status, View};
+use echo::app::{Action, Call, Mode, Status, View};
 use echo::talk;
 use echo_capture::Recorder;
 use echo_core::tools::Tools;
@@ -45,9 +45,7 @@ fn a_call_from_the_first_click_to_its_summary() {
     connected(&mut screen);
     screen.app().recorder = Recorder::start_made_up;
 
-    screen.click("Записать созвон");
-    screen.click("Начать запись");
-    screen.wait("the recorder", |app| matches!(app.call, Some(Call::Running(..))));
+    screen.begin_call();
     assert!(screen.has("Остановить") && !screen.has("Начать запись"));
     let folder = match &screen.app().call {
         Some(Call::Running(recording, _)) => recording.dir.clone(),
@@ -84,7 +82,9 @@ fn a_call_from_the_first_click_to_its_summary() {
 
     screen.click("Остановить");
     // The text of the call is in the library at once, with its summary on the way. Nobody waits for the exact text.
-    screen.wait("the entry", |app| matches!(app.view, View::Entry(_)));
+    // It opens among the recordings, and the mode of the call is free for the next one.
+    screen.wait("the entry", |app| matches!(app.view(), View::Entry(_)));
+    assert_eq!(screen.app().mode, Mode::Records);
     screen.wait("the exact text and the summary", |app| {
         app.sessions.is_empty() && app.entries.first().is_some_and(|entry| entry.summary.is_some())
     });
@@ -132,11 +132,12 @@ fn a_call_in_a_project_tells_the_model_what_the_project_remembers() {
     screen.click("В памяти проекта");
     assert!(!library.entry(&id(6)).unwrap().in_project_memory);
 
-    // The next call of the project is recorded into "Созвоны".
-    screen.app().settings.call_folder = Some(id(902));
-    screen.click("Записать созвон");
-    screen.click("Начать запись");
-    screen.wait("the recorder", |app| matches!(app.call, Some(Call::Running(..))));
+    // The next call of the project is recorded into "Созвоны": the folder that is chosen in the list is the one
+    // that the form of a call begins with.
+    screen.choose("Созвоны");
+    screen.click("Эфир");
+    assert!(screen.has("    Созвоны"), "the form names the folder, one step inside its project");
+    screen.begin_call();
     screen.act(Action::Help(talk::Kind::Aside("stand-in, say it back".into())));
     screen.wait("the answer", |app| {
         let hints = &app.talk.as_ref().unwrap().hints;
@@ -202,9 +203,7 @@ fn a_call_in_a_folder_that_is_no_project_tells_the_model_about_the_earlier_calls
     assert!(!library.entry(&id(3)).unwrap().in_project_memory);
 
     screen.app().settings.call_folder = Some(id(902));
-    screen.click("Записать созвон");
-    screen.click("Начать запись");
-    screen.wait("the recorder", |app| matches!(app.call, Some(Call::Running(..))));
+    screen.begin_call();
     screen.act(Action::Help(talk::Kind::Aside("stand-in, say it back".into())));
     screen.wait("the answer", |app| {
         let hints = &app.talk.as_ref().unwrap().hints;
@@ -249,8 +248,8 @@ fn a_dropped_file_becomes_a_transcript() {
     let before = runs(dir.path(), "whisper");
 
     screen.drop_files(std::slice::from_ref(&lecture));
-    assert!(matches!(screen.app().view, View::Session(_)), "the progress is shown");
-    screen.wait("the text", |app| matches!(app.view, View::Entry(_)));
+    assert!(matches!(screen.app().view(), View::Session(_)), "the progress is shown, in the mode for files");
+    screen.wait("the text", |app| matches!(app.view(), View::Entry(_)));
     let entry = newest(&mut screen);
     assert_eq!(entry.file_name, "Лекция о сетках.MP4");
     assert_eq!(entry.segments.len(), 1);

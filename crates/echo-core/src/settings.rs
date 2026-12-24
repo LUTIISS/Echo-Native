@@ -25,7 +25,20 @@ pub struct Settings {
     pub live_text: bool,
     /// The first steps on a new computer have been seen and put aside.
     pub setup_done: bool,
+    /// Where the modes of the window are chosen.
+    pub navigation: Navigation,
     pub ai: AiSettings,
+}
+
+/// The place of the navigation in the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Navigation {
+    /// A rail at the left edge.
+    #[default]
+    Left,
+    /// A bar across the top.
+    Top,
 }
 
 /// Which language model helps, and with what. Keys are not here: the system keeps them with the passwords.
@@ -71,6 +84,7 @@ impl Default for Settings {
             call_folder: None,
             live_text: true,
             setup_done: false,
+            navigation: Navigation::default(),
             ai: AiSettings::default(),
         }
     }

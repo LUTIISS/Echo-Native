@@ -14,7 +14,27 @@ xattr -cr /Applications/Echo.app
 
 **Windows** (10 version 2004 or newer, 64-bit). Unpack `Echo-Windows.zip` and start `Echo.exe`. Windows warns about an unknown publisher: choose "More info", then "Run anyway".
 
-ffmpeg and Whisper are inside. The first start shows three steps, each of which can wait: the speech model (1.6 GB, downloaded once, unless the Electron app already has it), a look at whether the microphone and the sound of the computer can be recorded, and a language model for those who want one. Settings, About brings the steps back.
+ffmpeg and Whisper are inside. The first start shows three steps, each of which can wait: the speech model (1.6 GB, downloaded once, unless the Electron app already has it), a look at whether the microphone and the sound of the computer can be recorded, and a language model for those who want one. Until they are put aside the window shows nothing else. Settings, About brings the steps back.
+
+## The window
+
+The window has three modes. Cmd+1, 2 and 3 open them on a Mac, Ctrl+1, 2 and 3 on Windows, and each keeps what was open in it.
+
+| Mode | What it shows |
+| --- | --- |
+| Записи (Records) | The recording that is open: its text, its summary, questions about it, and the player. With nothing open, a word about choosing one. |
+| Эфир (Live) | The form that begins a call: where the sound of the others comes from, the microphone, the project, and whether the text is written down meanwhile. During a call, the call: its text on the left and the hints on the right. |
+| Медиа (Media) | The place for files. One is dropped or chosen there, and those that are being turned into text are listed with how far they are, a way to cancel and, after a failure, another try. |
+
+Where the modes are chosen is a setting, Settings, General, "Navigation". On the left, which is how Echo comes, they stand in a rail of 68 points with the folder of the library, the theme, the settings and the initials of the user at its foot. At the top they are tabs in a bar of 48 points, and the same icons stand at its right end. Everything else is the same.
+
+Next to every mode is the list of recordings, with a search, filters by day and by tag, and what is in work at the moment. Cmd+\ puts the list away, and so does the button above the icons of the rail, or at the left end of the bar.
+
+The list shows the recordings of one folder, chosen in the project chooser: a button at the head of the list, or in the bar when the navigation is at the top. It names the folder and says what lies in it, such as "12 documents · 8 recordings". Open, it lists every folder with a search of its own. A project says how many of its documents could be read and how many of its recordings it remembers. A folder is made at its foot, and the right button of the mouse on a folder, or the three dots that appear under the pointer, lead to the rest: a new name, a folder inside it, its documents, its place on disk, and deleting it. A recording goes into a folder from its own menu, or by being dragged onto the chooser, which opens for it. The form of a call begins with the folder that is chosen.
+
+A file that is dropped anywhere on the window is taken in every mode, and the window goes to Media to show its progress.
+
+While a call is recorded and another mode is open, a strip above the screen says so: the time, the project, a button for a hint, the small window and the stop. Its left part leads back to the call. The mode of the call shows a red dot and the time where the modes are chosen.
 
 ## Language models
 
@@ -29,7 +49,7 @@ Optional. Without one Echo records, writes down and exports. Settings, AI connec
 
 During a call the model sees the text of both sides, the documents of the project and what is remembered there: the summaries of the earlier recordings, the newest first. It answers when the others ask something (this can be switched off), when you press "Hint" (Ctrl+Option+H on a Mac, Ctrl+Alt+H on Windows, also while the browser is in front), or when you type a question. After the call it writes a summary with decisions, tasks and open questions.
 
-A folder becomes a project through its menu: a few words about it, and files or whole folders with documents (PDF, Word, PowerPoint, Excel, plain text). They are read on this computer. The folders inside it belong to it, unless they are projects themselves.
+A folder becomes a project in the project chooser, through "Project and documents" among its commands or "Connect a folder with documents" at the foot: a few words about it, and files or whole folders with documents (PDF, Word, PowerPoint, Excel, plain text). They are read on this computer. The folders inside it belong to it, unless they are projects themselves.
 
 Every recording that lies in a folder has a switch at the right end of its title, "In project memory". The memory belongs to the project of the folder, with everything in it, or, outside every project, to the folder alone. Taken out, the summary of a recording is not shown to a model again, in any later call there. The list on the left says which recordings are remembered. Until a recording has a summary there is nothing of it to remember, and a recording in no folder is in nobody's memory.
 
@@ -60,7 +80,7 @@ To release, raise the version in `Cargo.toml`, run `bundle.sh` and attach the Ma
 | `crates/echo-ai` | Conversations with language models: one file per way to connect, `prompts.rs` with everything they are told, `assistant.rs` for a conversation that goes on during a call. |
 | `crates/echo-capture` | Two-track recording: the microphone and the sound of an app or the whole system. `macos.rs` and `windows.rs` do the same job in different ways. `system_wide.rs` reaches beyond Echo: which microphone every program gets, and whether it is switched on. |
 | `helpers/whisper-live` | A small program that writes a call down while it goes on. Its build also makes whisper-cli, with what that needs on Windows. |
-| `apps/echo` | The window. `theme.rs` has the design tokens, `widgets.rs` the UI kit, one file per screen. `talk.rs` holds a running call together, `export.rs` knows the kinds of file a recording is saved as. |
+| `apps/echo` | The window. `theme.rs` has the design tokens, `widgets.rs` the UI kit, one file per screen. `frame.rs` draws what stands around every screen: the modes in a rail or a bar, and the strip of a running call. `sidebar.rs` is the list of recordings, `chooser.rs` the project chooser at its head, `media.rs` the mode for files. `talk.rs` holds a running call together, `export.rs` knows the kinds of file a recording is saved as. |
 | `assets/i18n` | Texts in four languages, with the keys of the Electron app. |
 | `fixtures` | A made-up library for tests and pictures. |
 
@@ -81,7 +101,8 @@ The fast tests run the same way on a Mac and on Windows, and they keep to their 
 | Where | What is tested there |
 | --- | --- |
 | `apps/echo/tests/journeys.rs` | A whole call and a whole file, from the first click to the library, with every part in its place |
-| `apps/echo/tests/screens.rs` | Every screen in both themes and four languages, as pictures |
+| `apps/echo/tests/screens.rs` | Every screen in both themes and four languages, and the frame with the navigation in both places, as pictures |
+| `apps/echo/tests/frame.rs` | The modes by click and by key, the strip of a call in another mode, the project chooser, where the navigation is, the list put away, and the smallest window without anything lying on anything else |
 | `apps/echo/tests/first_run.rs` | A new computer: the three first steps, the download of the model and what a failed one says |
 | `apps/echo/tests/{files,call,list,reading,settings}.rs` | One area each, by clicking: what is taken and refused, questions before anything is lost, the small window, picking and moving, restarts, every kind of file that a recording is saved as, the memory of a project |
 | `crates/echo-core/tests` | The library on disk, the queue, interrupted calls, any path, and the documents for export, read back by Echo's own reader |
@@ -110,6 +131,11 @@ The fast tests run the same way on a Mac and on Windows, and they keep to their 
 - **A project remembers what the user lets it.** The model of a call gets the summary of every recording that is in the memory of the project, the newest first, as far as its room allows: the oldest are the ones that do not fit. A folder that is no project and lies in none remembers its own recordings in the same way, as it did before there was a switch. A recording takes its answer along when it is moved, so it is in the memory of its new place if it was in before. `talk::known` counts the documents and the earlier calls that a model is really told, after that limit, and a number on a screen comes from there, so it is never a guess.
 - **Documents go in whole up to 200 KB.** Longer ones are searched, and only the passages that fit the question are sent. A second Echo without a window reads them (`--read-document`), because a broken PDF can end the program that opens it.
 - **The window does not have to be seen.** During a call the browser covers Echo, and then nothing is drawn. Everything that a call needs happens in `EchoApp::work`, not in the screens.
+- **Three modes, and each keeps its own.** `EchoApp` knows the open mode, the recording that is open among the recordings, and the file whose progress is watched. `EchoApp::view` puts them together, and `Action::Show` and `Action::Switch` are the only ways to change them. A recording that stays open behind another mode falls silent, because no button there could stop it, and keeps its place: the line that was read, the search and the moment of the sound. What a call or a file does by itself is said in modes too: a dropped file opens Media, a call that is stopped from its own screen is followed into Media and then, as a recording, into Records, and a call that is stopped from the strip pulls nobody away.
+- **A project is its folder with the folders inside it.** Choosing a folder lists its recordings and those of every folder in it, so the number under a name in the chooser is the number of rows in the list. The documents of a project are counted by opening it, which reads files, so that happens on a thread of its own and the number appears when it is known: `chooser::Documents`. It is the number of `talk::known`, and "in memory" counts what `talk::earlier` would tell a call.
+- **The first steps and a call never meet.** The steps take the whole window, so they cannot be opened from the settings while a call is recorded.
+- **No window narrower than 1083 points.** That is the rail, the list at its narrowest, and an open recording with as much room as it had before there was a rail. In the list a second line still has room for the length, the date and the sign of the memory, which is why the list is 244 points wide and not less.
+- **A word that does not fit under its sign is another word.** The rail is as narrow as the mockup has it, and its words are not set smaller for a language: German says "Archiv" and French "Archives" where "Aufnahmen" and "Enregistrements" would stick out. A test measures every language.
 - **Echo is visible to everybody.** The small window during a call can be seen when the screen is shared. That is on purpose.
 
 ## Not there yet
@@ -117,7 +143,9 @@ The fast tests run the same way on a Mac and on Windows, and they keep to their 
 - Video of a call. Only its sound is recorded.
 - Backup and restore, the log viewer and updates from the Electron app.
 - Questions and their answers in Word and PDF. So far only Markdown has them.
-- All five filters by day in one row: the last one is reached by pushing the row sideways.
+- All five filters by day in one row: the last ones are reached by pushing the row sideways.
+- A fourth mode, for dictation.
+- With the navigation at the top, a recording that is dragged to a folder has to cross the window: the chooser is in the bar. Its own menu is the short way.
 - Texts of the interface for a screen reader: buttons, lists, questions and warnings are read aloud, most other painted text is not.
 - Linux: the app should build, but it records only the microphone.
 - A real call on Windows. The recorder is tested there with a virtual sound card (`.github/workflows/sound.yml`), but nobody has recorded people with it yet.

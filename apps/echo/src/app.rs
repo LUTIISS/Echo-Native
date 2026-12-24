@@ -14,7 +14,7 @@ use echo_core::documents;
 use echo_core::download::{Download, LARGE_TURBO, Model};
 use echo_core::library::new_recording_dir;
 use echo_core::live;
-use echo_core::model::{SUPPORTED_EXTENSIONS, new_id};
+use echo_core::model::{Folder, SUPPORTED_EXTENSIONS, new_id};
 use echo_core::queue::{Event, Job, Queue, Source};
 use echo_core::settings::Settings;
 use echo_core::text::{self, SpeakerNames};
@@ -24,6 +24,7 @@ use echo_core::{Entry, Library, Metadata, Note, Recording, Segment, Summary};
 use egui::{Context, Rect, Sense, Ui, Vec2, ViewportCommand, pos2, vec2};
 
 use crate::ai::{self, Ai, Purpose};
+use crate::chooser::Chooser;
 use crate::export::{self, Format};
 use crate::hotkey::Hotkey;
 use crate::i18n::{Language, Strings, fill};
@@ -38,17 +39,55 @@ use crate::study::{Finished, Material, Study, Tab};
 use crate::talk::{self, Talk};
 use crate::theme::colors;
 use crate::transcript::Transcript;
-use crate::{
-    call_screen, drop_zone, processing, project_window, record, settings_window, setup, sidebar, transcript, watchdog,
-    widgets,
-};
+use crate::{call_screen, drop_zone, frame, media, project_window, record, settings_window, setup, transcript};
+use crate::{watchdog, widgets};
 
+/// What the window is used for. Each mode keeps what was open in it while another one is looked at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// The recordings that are finished: one of them, or none.
+    #[default]
+    Records,
+    /// A call: the form that begins it, and the call while it goes on.
+    Live,
+    /// Files on their way to becoming text.
+    Media,
+}
+
+impl Mode {
+    pub const ALL: [Self; 3] = [Self::Records, Self::Live, Self::Media];
+
+    pub fn name(self, t: &Strings) -> &str {
+        match self {
+            Self::Records => &t.mode_records,
+            Self::Live => &t.mode_live,
+            Self::Media => &t.mode_media,
+        }
+    }
+
+    /// Opens the mode together with Cmd on a Mac, and with Ctrl elsewhere.
+    fn key(self) -> egui::Key {
+        match self {
+            Self::Records => egui::Key::Num1,
+            Self::Live => egui::Key::Num2,
+            Self::Media => egui::Key::Num3,
+        }
+    }
+}
+
+/// What the open mode shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum View {
-    Drop,
+    /// "Записи" with nothing open.
+    Records,
+    /// "Записи" with a recording.
     Entry(String),
+    /// "Эфир": the form that begins a call, or the call.
+    Live,
+    /// "Медиа": the place for new files, and all that are in work.
+    Media,
+    /// "Медиа": one file in work.
     Session(String),
-    Record,
 }
 
 /// Something that is being transcribed, or waits for it, or has failed.
@@ -108,7 +147,12 @@ pub enum Dialog {
 }
 
 pub enum Action {
+    /// Opens a mode with something in it.
     Show(View),
+    /// Opens a mode as it was left.
+    Switch(Mode),
+    /// The list shows the recordings of this folder and of the folders inside it, or all of them.
+    Choose(Option<String>),
     Ask(Dialog),
     PickFiles,
     DownloadModel,
@@ -200,7 +244,11 @@ pub struct EchoApp {
     /// Newest first. Shared, because screens hold on to entries with thousands of segments while they draw.
     pub entries: Vec<Arc<Entry>>,
     pub meta: Metadata,
-    pub view: View,
+    pub mode: Mode,
+    /// The recording that is open in "Записи".
+    pub opened: Option<String>,
+    /// The file whose progress "Медиа" shows. Without one it shows the place for new files and all that are in work.
+    pub watched: Option<String>,
     pub sessions: Vec<Session>,
     queue: Queue,
     pub call: Option<Call>,
@@ -230,6 +278,7 @@ pub struct EchoApp {
     pub project_window: Option<ProjectWindow>,
     pub sources: Sources,
     pub sidebar: Sidebar,
+    pub(crate) chooser: Chooser,
     pub transcript: Transcript,
     pub settings_section: Option<Section>,
     /// Counted in the background once the settings are open.
@@ -283,7 +332,9 @@ impl EchoApp {
             access: Access::Opening(None),
             entries: Vec::new(),
             meta: Metadata::default(),
-            view: View::Drop,
+            mode: Mode::default(),
+            opened: None,
+            watched: None,
             sessions: Vec::new(),
             queue: Queue::new(move || repaint.request_repaint()),
             call: None,
@@ -303,6 +354,7 @@ impl EchoApp {
             project_window: None,
             sources: Sources::default(),
             sidebar: Sidebar::default(),
+            chooser: Chooser::default(),
             transcript: Transcript::default(),
             settings_section: None,
             library_size: None,
@@ -354,6 +406,36 @@ impl EchoApp {
         self.today.unwrap_or_else(|| jiff::ZonedDateTime::now().date())
     }
 
+    /// What the open mode shows right now.
+    pub fn view(&self) -> View {
+        match self.mode {
+            Mode::Records => self.opened.clone().map_or(View::Records, View::Entry),
+            Mode::Live => View::Live,
+            Mode::Media => self.watched.clone().map_or(View::Media, View::Session),
+        }
+    }
+
+    /// Whether this recording is on the screen right now.
+    pub fn shows_entry(&self, id: &str) -> bool {
+        self.mode == Mode::Records && self.opened.as_deref() == Some(id)
+    }
+
+    /// Whether the progress of this file in work is on the screen right now.
+    pub fn shows_session(&self, id: &str) -> bool {
+        self.mode == Mode::Media && self.watched.as_deref() == Some(id)
+    }
+
+    /// Where the running call will be kept: its project, or its folder where there is no project. `None` for a
+    /// call that goes into no folder.
+    pub fn call_place(&self) -> Option<&Folder> {
+        let folder = match &self.call {
+            Some(Call::Running(recording, _)) => recording.folder_id.as_deref(),
+            // Not begun yet, or already being closed: where the form says the next call goes.
+            _ => self.settings.call_folder.as_deref(),
+        };
+        self.meta.memory_of(folder)
+    }
+
     pub fn act(&mut self, action: Action) {
         self.actions.push(action);
     }
@@ -394,22 +476,16 @@ impl EchoApp {
         let palette = colors(ui);
         let area = ui.max_rect();
         if self.mini.is_some() && self.live.is_some() {
-            in_rect(ui, area, "mini", |ui| call_screen::mini(self, ui));
+            widgets::clipped(ui, area, "mini", |ui| call_screen::mini(self, ui));
             self.show_dialog(ui);
             self.show_notice(ui, area);
             self.apply_actions(ui.ctx());
             return;
         }
-        let width = self.sidebar.animated_width(ui.ctx());
-        let (left, right) = area.split_left_right_at_x(area.left() + width);
-
         ui.painter().rect_filled(area, 0, palette.canvas);
-        ui.painter().rect_filled(left, 0, palette.chrome);
-        in_rect(ui, left, "sidebar", |ui| sidebar::show(self, ui));
-        self.sidebar.resize_handle(ui, right.left_top(), area.height());
-        ui.painter().vline(right.left() + 2.5, area.y_range(), egui::Stroke::new(1.0, palette.border));
-        let content = right.with_min_x(right.left() + 3.0);
-        in_rect(ui, content, "content", |ui| self.content(ui));
+        // Until the first steps are put aside the window shows only them: there is nothing to go to yet.
+        let content = if self.settings.setup_done { frame::show(self, ui, area) } else { area };
+        widgets::clipped(ui, content, "content", |ui| self.content(ui));
 
         if self.settings_section.is_some() {
             settings_window::show(self, ui);
@@ -423,21 +499,37 @@ impl EchoApp {
     }
 
     fn content(&mut self, ui: &mut Ui) {
-        match self.view.clone() {
-            View::Drop if !self.settings.setup_done => setup::show(self, ui),
-            View::Drop => drop_zone::show(self, ui),
-            View::Record => record::show(self, ui),
-            View::Session(id) if self.session(&id).is_some() => processing::show(self, ui, &id),
+        if !self.settings.setup_done {
+            return setup::show(self, ui);
+        }
+        match self.view() {
+            View::Records => transcript::nothing_open(self, ui),
             View::Entry(id) if self.entry(&id).is_some() => transcript::show(self, ui, &id),
-            // What was shown is gone, for example deleted.
-            _ => self.act(Action::Show(View::Drop)),
+            View::Live => record::show(self, ui),
+            View::Media => media::show(self, ui),
+            View::Session(id) if self.session(&id).is_some() => media::one(self, ui, &id),
+            // What was shown is gone, for example deleted. Its mode stays open.
+            View::Entry(_) => self.act(Action::Show(View::Records)),
+            View::Session(_) => self.act(Action::Show(View::Media)),
         }
     }
 
     fn shortcuts(&mut self, ui: &Ui) {
+        // The first steps have no list to hide and no modes to go to.
+        if !self.settings.setup_done {
+            return;
+        }
         let toggle_sidebar = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Backslash);
         if ui.input_mut(|input| input.consume_shortcut(&toggle_sidebar)) {
             self.sidebar.collapsed = !self.sidebar.collapsed;
+        }
+        // A window above the screens keeps the keys: nothing changes behind it.
+        let is_covered = self.settings_section.is_some() || self.project_window.is_some() || self.dialog.is_some();
+        for mode in Mode::ALL {
+            let key = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, mode.key());
+            if !is_covered && ui.input_mut(|input| input.consume_shortcut(&key)) {
+                self.act(Action::Switch(mode));
+            }
         }
     }
 
@@ -533,8 +625,8 @@ impl EchoApp {
         let Some(dialog) = self.dialog.take().filter(|_| confirmed) else { return };
         match dialog {
             Dialog::DeleteEntries(ids) => {
-                if ids.iter().any(|id| self.transcript.is_showing(id)) {
-                    self.apply(Action::Show(View::Drop), ui.ctx());
+                if self.opened.as_ref().is_some_and(|open| ids.contains(open)) {
+                    self.close_recording();
                 }
                 // Nobody needs the text or the summary any more.
                 let sessions = self.sessions.iter().filter(|s| s.entry.as_ref().is_some_and(|id| ids.contains(id)));
@@ -579,12 +671,16 @@ impl EchoApp {
     fn apply(&mut self, action: Action, ctx: &Context) {
         let _busy = watchdog::busy("an action");
         match action {
-            Action::Show(view) => {
-                if view != self.view {
-                    // Leaving a transcript stops its sound, as in the current app.
-                    self.transcript = Transcript::default();
+            Action::Show(view) => self.show_view(view),
+            Action::Switch(mode) => self.go(|app| app.mode = mode),
+            Action::Choose(folder) => {
+                self.sidebar.folder = folder.filter(|id| self.meta.folder(id).is_some());
+                // The form of a call begins with the folder that is being looked at. "All recordings" is no
+                // folder to record into, so it leaves the form as it was.
+                if self.sidebar.folder.is_some() && self.settings.call_folder != self.sidebar.folder {
+                    self.settings.call_folder = self.sidebar.folder.clone();
+                    self.save_settings();
                 }
-                self.view = view;
             }
             Action::Ask(dialog) => self.dialog = Some(dialog),
             Action::PickFiles => {
@@ -601,8 +697,8 @@ impl EchoApp {
             }
             Action::CancelDownload => (self.download, self.download_problem) = (None, None),
             Action::CheckSound => self.check_sound(ctx),
-            Action::FinishSetup => self.set_setup_done(ctx, true),
-            Action::ShowSetup => self.set_setup_done(ctx, false),
+            Action::FinishSetup => self.set_setup_done(true),
+            Action::ShowSetup => self.set_setup_done(false),
             Action::AddFiles(files) => self.add_files(ctx, files),
             Action::Retry(id) => {
                 if self.can_transcribe(ctx)
@@ -610,7 +706,7 @@ impl EchoApp {
                 {
                     let session = self.sessions.remove(index);
                     let id = self.enqueue(session.name, session.source);
-                    self.view = View::Session(id);
+                    self.show_view(View::Session(id));
                 }
             }
             Action::Transcribe(id) => {
@@ -618,7 +714,7 @@ impl EchoApp {
                     && let Some(entry) = self.entry(&id).cloned()
                 {
                     let id = self.enqueue(entry.file_name.clone(), Source::Entry(Box::new(Entry::clone(&entry))));
-                    self.apply(Action::Show(View::Session(id)), ctx);
+                    self.show_view(View::Session(id));
                 }
             }
             Action::Rename(id, name) => self.store.change(move |library| library.rename(&id, &name).map(drop)),
@@ -640,9 +736,6 @@ impl EchoApp {
                 self.store.change(move |library| library.set_in_project_memory(&id, remembered).map(drop));
             }
             Action::CreateFolder { parent, name } => {
-                if let Some(parent) = &parent {
-                    self.sidebar.expanded.insert(parent.clone());
-                }
                 self.store.change(move |library| library.create_folder(&name, parent.as_deref()).map(drop));
             }
             Action::RenameFolder(id, name) => self.store.change(move |library| library.rename_folder(&id, &name)),
@@ -715,6 +808,8 @@ impl EchoApp {
                     if let Some(known) = self.meta.folders.iter_mut().find(|known| known.id == id) {
                         (known.about, known.documents) = (about.clone(), documents.clone());
                     }
+                    // A document may have been written anew since it was counted.
+                    self.chooser.documents.forget(Some(&id));
                     self.store.change(move |library| library.set_project(&id, about, documents));
                 }
             }
@@ -756,19 +851,51 @@ impl EchoApp {
                 self.store = open_store(ctx, &self.library);
                 self.access = Access::Opening(None);
                 (self.entries, self.meta) = (Vec::new(), Metadata::default());
-                self.apply(Action::Show(View::Drop), ctx);
+                self.chooser.documents.forget(None);
+                self.close_recording();
             }
         }
     }
 
-    /// Puts the first steps aside, or brings them back to the start screen.
-    fn set_setup_done(&mut self, ctx: &Context, done: bool) {
+    /// Changes what the window shows. A recording that is closed by that is forgotten with its sound, as in the
+    /// current app. One that only leaves the screen, because another mode is looked at, falls silent and keeps
+    /// its place: the line that was read, the search and the moment of the sound are there on the way back.
+    fn go(&mut self, change: impl FnOnce(&mut Self)) {
+        let (before, opened) = (self.view(), self.opened.clone());
+        change(self);
+        if self.opened != opened {
+            self.transcript = Transcript::default();
+        } else if self.view() != before {
+            self.transcript.fall_silent();
+        }
+    }
+
+    /// Opens a mode with something in it.
+    fn show_view(&mut self, view: View) {
+        self.go(|app| match view {
+            View::Records => (app.mode, app.opened) = (Mode::Records, None),
+            View::Entry(id) => (app.mode, app.opened) = (Mode::Records, Some(id)),
+            View::Live => app.mode = Mode::Live,
+            View::Media => (app.mode, app.watched) = (Mode::Media, None),
+            View::Session(id) => (app.mode, app.watched) = (Mode::Media, Some(id)),
+        });
+    }
+
+    /// The open recording is gone, or its library is. "Записи" has nothing open then, whichever mode is looked at.
+    fn close_recording(&mut self) {
+        self.opened = None;
+        self.transcript = Transcript::default();
+    }
+
+    /// Puts the first steps aside, or brings them back. They take the whole window, so nothing may go on playing
+    /// behind them.
+    fn set_setup_done(&mut self, done: bool) {
         self.settings.setup_done = done;
         self.save_settings();
         if !done {
             self.settings_section = None;
+            self.transcript = Transcript::default();
         }
-        self.apply(Action::Show(View::Drop), ctx);
     }
 
     /// Records for a moment and keeps nothing. That shows whether a call would be heard, and it is the moment for
@@ -826,6 +953,11 @@ impl EchoApp {
             match news {
                 News::Contents { entries, meta, .. } => {
                     (self.entries, self.meta, self.access) = (entries, meta, Access::Open);
+                    // A folder that is gone, deleted here or in another program, cannot stay chosen: the list
+                    // would be empty and nothing would say why.
+                    if self.sidebar.folder.as_ref().is_some_and(|id| self.meta.folder(id).is_none()) {
+                        self.sidebar.folder = None;
+                    }
                 }
                 News::Unfinished(calls) => {
                     for call in calls {
@@ -948,7 +1080,7 @@ impl EchoApp {
             first.get_or_insert(id);
         }
         if let Some(id) = first {
-            self.apply(Action::Show(View::Session(id)), ctx);
+            self.show_view(View::Session(id));
         }
     }
 
@@ -962,12 +1094,12 @@ impl EchoApp {
         } else if self.download.is_some() {
             t.model_on_its_way.clone()
         } else if installed {
-            t.model_needed.clone()
+            fill(&t.model_needed, &[("mode", &t.mode_media)])
         } else {
             self.missing_tools().unwrap_or_default()
         };
         self.notify(ctx, reason);
-        self.apply(Action::Show(View::Drop), ctx);
+        self.show_view(View::Media);
         false
     }
 
@@ -1023,8 +1155,13 @@ impl EchoApp {
             session.cancel.cancel();
         }
         self.sessions.retain(|session| session.id != id);
-        if self.view == View::Session(id.to_owned()) {
-            self.view = View::Drop;
+        self.forget_watched(id);
+    }
+
+    /// A file in work is no file in work any more. "Медиа" goes back to showing all of them.
+    fn forget_watched(&mut self, id: &str) {
+        if self.watched.as_deref() == Some(id) {
+            self.watched = None;
         }
     }
 
@@ -1035,7 +1172,7 @@ impl EchoApp {
     }
 
     pub fn on_event(&mut self, id: &str, event: Event) {
-        let is_shown = self.view == View::Session(id.to_owned());
+        let is_shown = self.shows_session(id);
         // Shown at once. Reading the library again brings everything else up to date.
         if let Event::Saved(entry) | Event::Done(entry) = &event {
             self.entries.retain(|known| known.id != entry.id);
@@ -1067,12 +1204,15 @@ impl EchoApp {
                 if entry.is_meeting() {
                     self.sum_up_by_itself(&entry);
                 }
+                self.forget_watched(id);
+                // Whoever was watching the work sees what it has made, among the recordings.
                 if is_shown {
-                    self.view = View::Entry(entry.id);
+                    self.show_view(View::Entry(entry.id));
                 }
             }
             Event::Cancelled => {
                 self.sessions.retain(|session| session.id != id);
+                self.forget_watched(id);
                 self.store.reload();
             }
             Event::Saved(entry) => {
@@ -1083,7 +1223,7 @@ impl EchoApp {
                 // The text was written down during the call. Nobody has to wait for the exact one.
                 let has_summary = self.sum_up_by_itself(&entry) || entry.summary.is_some();
                 if is_shown {
-                    self.view = View::Entry(entry.id);
+                    self.show_view(View::Entry(entry.id));
                     self.tab = if has_summary { Tab::Summary } else { Tab::Text };
                 }
             }
@@ -1130,8 +1270,7 @@ impl EchoApp {
             let _ = sender.send(start());
         });
         self.call = Some(Call::Starting(receiver));
-        self.view = View::Record;
-        self.transcript = Transcript::default();
+        self.show_view(View::Live);
     }
 
     /// Prepares the text and the hints of a call. `None` if only the sound is wanted.
@@ -1256,8 +1395,9 @@ impl EchoApp {
                     }
                     // Even then whatever is on disk is worth saving.
                     let id = self.enqueue(recording.name.clone(), Source::Call(recording));
-                    if self.view == View::Record {
-                        self.view = View::Session(id);
+                    // Whoever was at the call sees what becomes of it. From any other mode nobody is pulled away.
+                    if self.mode == Mode::Live {
+                        self.show_view(View::Session(id));
                     }
                     None
                 }
@@ -1267,7 +1407,7 @@ impl EchoApp {
                 live.update(&recorder);
                 if let Some(talk) = &mut self.talk {
                     let is_visible = ctx.input(|input| input.viewport().visible().unwrap_or(true));
-                    let is_watched = is_visible && self.mini.is_none() && self.view == View::Record;
+                    let is_watched = is_visible && self.mini.is_none() && self.mode == Mode::Live;
                     talk.update(live.elapsed, self.settings.ai.auto_hints, is_watched);
                     if !talk.is_connected() {
                         self.hotkey = None;
@@ -1323,11 +1463,8 @@ impl EchoApp {
             }
         }
         // A conversation costs memory, and nobody asks about a recording that is not open.
-        let shown = match &self.view {
-            View::Entry(id) => Some(id),
-            _ => None,
-        };
-        self.studies.retain(|id, study| study.is_needed() || Some(id) == shown);
+        let open = self.opened.as_ref();
+        self.studies.retain(|id, study| study.is_needed() || Some(id) == open);
     }
 
     /// A running call goes along with the settings: another service, another model, or none at all.
@@ -1405,8 +1542,9 @@ pub fn window_icon() -> egui::IconData {
 
 /// How large the window is at first.
 pub const SIZE: Vec2 = vec2(1300.0, 750.0);
-/// The smallest size at which every screen fits.
-pub const MIN_SIZE: Vec2 = vec2(1031.0, 650.0);
+/// The smallest size at which every screen fits, with the rail and the list of recordings next to it: an open
+/// recording then has as much room as it had before there was a rail.
+pub const MIN_SIZE: Vec2 = vec2(1083.0, 650.0);
 
 /// Closes the files of a call and keeps what was said and answered. `patience` is for the last words.
 fn finish_call(
@@ -1489,14 +1627,6 @@ fn toggle_tag(library: &Library, entry: &str, tag: String) -> anyhow::Result<()>
         None => tags.push(tag),
     }
     library.set_tags(entry, tags).map(drop)
-}
-
-/// Draws a part of the window that may not paint outside its place.
-fn in_rect(ui: &mut Ui, rect: Rect, id: &str, content: impl FnOnce(&mut Ui)) {
-    widgets::inside(ui, rect, id, |ui| {
-        ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-        content(ui);
-    });
 }
 
 /// Takes a full-width strip of the given height.

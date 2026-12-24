@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use echo_core::settings::{AiSettings, Models, Settings, default_library_dir};
+use echo_core::settings::{AiSettings, Models, Navigation, Settings, default_library_dir};
 
 /// The file of a user who has changed everything, as version 0.2.0 writes it.
 const WRITTEN_BY_0_2_0: &str = r#"{
@@ -50,6 +50,8 @@ fn everything_changed() -> Settings {
         live_text: false,
         // Version 0.2.0 did not have the first steps, so whoever comes from it sees them once.
         setup_done: false,
+        // Nor could the navigation be moved. It is where the new window has it by itself.
+        navigation: Navigation::Left,
         ai: AiSettings {
             service: Some("Ollama".into()),
             models: BTreeMap::from([
@@ -89,6 +91,32 @@ fn holds(file: &serde_json::Value, expected: &serde_json::Value) -> bool {
     }
 }
 
+/// The navigation of the window is on the left unless the user has moved it. A file from before that choice, or
+/// one that names a place this version does not know, leaves it there and keeps everything else.
+#[test]
+fn the_place_of_the_navigation_is_kept_and_an_old_file_has_it_on_the_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    assert!(!WRITTEN_BY_0_2_0.contains("navigation"), "the old file knows nothing of it");
+    fs::write(&file, WRITTEN_BY_0_2_0).unwrap();
+    let mut settings = Settings::load(&file);
+    assert_eq!(settings.navigation, Navigation::Left);
+
+    settings.navigation = Navigation::Top;
+    settings.save(&file).unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(written["navigation"], "top", "under a name that the next version can rely on");
+    assert_eq!(Settings::load(&file), settings);
+    settings.navigation = Navigation::Left;
+    settings.save(&file).unwrap();
+    assert_eq!(Settings::load(&file).navigation, Navigation::Left, "and back");
+
+    for odd in ["\"bottom\"", "\"Top\"", "1", "null", "[\"top\"]"] {
+        fs::write(&file, WRITTEN_BY_0_2_0.replacen('{', &format!("{{\n  \"navigation\": {odd},"), 1)).unwrap();
+        assert_eq!(Settings::load(&file), everything_changed(), "after {odd}");
+    }
+}
+
 #[test]
 fn a_new_computer_starts_with_these() {
     let dir = tempfile::tempdir().unwrap();
@@ -98,6 +126,7 @@ fn a_new_computer_starts_with_these() {
     assert!(settings.ai.service.is_none(), "nothing is sent anywhere until the user chooses a service");
     assert!(settings.ui_language.is_none() && settings.language.is_none() && settings.dark.is_none());
     assert!(settings.microphone.is_none() && settings.call_app.is_none() && settings.call_folder.is_none());
+    assert_eq!(settings.navigation, Navigation::Left);
     assert_eq!(settings.library_dir(), default_library_dir());
     assert!(default_library_dir().ends_with(PathBuf::from("Documents").join("EchoTranscripts")));
     assert!(!dir.path().join("Нет такой папки").exists(), "reading settings makes no files");

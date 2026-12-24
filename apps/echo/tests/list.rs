@@ -1,4 +1,5 @@
-//! The list of recordings on the left: picking several, moving, naming, tagging, filtering.
+//! The list of recordings on the left: picking several, moving, naming, tagging, filtering. Folders are made, named
+//! and deleted in the project chooser at its head.
 
 mod common;
 
@@ -7,11 +8,9 @@ use echo::app::{Action, View};
 use echo::sidebar::{DateFilter, SortField};
 use egui::{Modifiers, Rect};
 
-/// The folders take half of the list's room. Without them more recordings can be seen at once.
+/// Every recording of the made-up library has room in the list.
 fn with_a_long_list() -> Screen {
-    let mut screen = Screen::new(true);
-    screen.click("Папки");
-    screen
+    Screen::new(true)
 }
 
 fn selected(screen: &mut Screen) -> Vec<String> {
@@ -25,7 +24,7 @@ fn several_recordings_are_picked_and_deleted_together() {
     let mut screen = with_a_long_list();
     screen.click_with("Интервью с пользователем.m4a", Modifiers::COMMAND);
     assert_eq!(selected(&mut screen), ["Интервью с пользователем.m4a"]);
-    assert_eq!(screen.app().view, View::Drop, "picking does not open");
+    assert_eq!(screen.app().view(), View::Records, "picking does not open");
 
     // Shift takes everything from the last click to this one.
     screen.click_with("Подкаст о типографике.mp3", Modifiers::SHIFT);
@@ -36,7 +35,7 @@ fn several_recordings_are_picked_and_deleted_together() {
     assert_eq!(selected(&mut screen).len(), 4);
     screen.click("Созвон по редизайну.m4a");
     assert_eq!(selected(&mut screen), three);
-    assert_eq!(screen.app().view, View::Drop);
+    assert_eq!(screen.app().view(), View::Records);
 
     screen.click("Удалить");
     assert!(screen.shows("Удалить 3 транскрипции?"), "the question says how many");
@@ -62,71 +61,97 @@ fn a_choice_can_be_given_up_and_a_deleted_recording_is_not_left_on_the_screen() 
     screen.click("Отмена");
     assert!(selected(&mut screen).is_empty());
     screen.click("Голосовая заметка.m4a");
-    assert_eq!(screen.app().view, View::Entry(id(3)), "a plain click opens again");
+    assert_eq!(screen.app().view(), View::Entry(id(3)), "a plain click opens again");
 
     // The open recording is deleted from its menu. Its text must not stay on the screen.
     screen.right_click("Голосовая заметка.m4a");
     screen.click("Удалить");
     assert!(screen.shows("\"Голосовая заметка.m4a\" и связанные медиафайлы будут безвозвратно удалены"));
     screen.click_last("Удалить");
-    assert_eq!(screen.app().view, View::Drop);
+    assert_eq!(screen.app().view(), View::Records, "nothing is open any more");
     assert_eq!(screen.names().len(), 6);
 }
 
 #[test]
 fn recordings_are_dragged_into_a_folder_one_or_many() {
     let mut screen = Screen::new(false);
-    screen.drag("Интервью с пользователем.m4a", "Учёба");
+    // Held over the project chooser, a recording opens it, and the folders are there to be dropped on.
+    screen.drag_to_folder("Интервью с пользователем.m4a", "Учёба");
     assert_eq!(screen.app().entry(&id(2)).unwrap().folder_id, Some(id(903)));
+    assert!(!screen.has("Учёба"), "the chooser has closed behind the recording");
+    assert_eq!(screen.app().sidebar.folder, None, "and dropping is not choosing: the list shows what it showed");
     assert_eq!(screen.app().library.entry(&id(2)).unwrap().folder_id, Some(id(903)), "on disk too");
 
     // Whoever drags one of several picked recordings moves all of them.
     screen.click_with("Созвон по редизайну.m4a", Modifiers::COMMAND);
     screen.click("Голосовая заметка.m4a");
-    screen.drag("Голосовая заметка.m4a", "Учёба");
+    screen.drag_to_folder("Голосовая заметка.m4a", "Учёба");
     for moved in [1, 3] {
         assert_eq!(screen.app().entry(&id(moved)).unwrap().folder_id, Some(id(903)), "{moved}");
     }
     assert!(selected(&mut screen).is_empty());
 
     // And out again, onto "all recordings".
-    screen.drag("Голосовая заметка.m4a", "Все записи");
+    screen.drag_to_folder("Голосовая заметка.m4a", "Все записи");
     assert_eq!(screen.app().entry(&id(3)).unwrap().folder_id, None);
+
+    // Let go beside every folder, a recording stays where it was, and the chooser closes all the same.
+    let (from, chooser) = (screen.place_of("Голосовая заметка.m4a"), screen.place_of(common::CHOOSER));
+    screen.harness.hover_at(from);
+    screen.harness.drag_at(from);
+    screen.harness.hover_at(from + (chooser - from) * 0.5);
+    screen.harness.hover_at(chooser);
+    screen.harness.run_steps(4);
+    assert!(screen.has("Учёба"), "the chooser is open while the recording is held over it");
+    let beside = egui::pos2(900.0, 500.0);
+    screen.harness.hover_at(beside);
+    screen.harness.drop_at(beside);
+    screen.settle();
+    assert!(!screen.has("Учёба") && screen.app().entry(&id(3)).unwrap().folder_id.is_none());
 }
 
 #[test]
 fn a_folder_is_renamed_given_a_subfolder_and_deleted_without_losing_recordings() {
     let mut screen = Screen::new(true);
-    screen.right_click("Учёба");
+    // The commands of a folder are in the project chooser, behind the right button of the mouse.
+    screen.folder_commands("Учёба");
     screen.click("Переименовать");
     screen.type_text("Курсы");
     screen.press(egui::Key::Enter);
     assert_eq!(screen.app().meta.folder(&id(903)).unwrap().name, "Курсы");
     assert_eq!(screen.app().library.metadata().folder(&id(903)).unwrap().name, "Курсы", "on disk too");
+    assert!(screen.has("Курсы") && screen.has("Новая папка"), "the chooser is still open, with the new name in it");
 
     screen.right_click("Курсы");
-    // The menu comes first. The same command is a small button in the row under the pointer.
-    screen.click_first("Новая подпапка");
+    screen.click("Новая подпапка");
     screen.type_text("Дизайн");
     screen.press(egui::Key::Enter);
     let child = screen.app().meta.folders.iter().find(|folder| folder.name == "Дизайн").cloned().unwrap();
     assert_eq!(child.parent_id, Some(id(903)));
-    assert!(screen.has("Дизайн"), "its parent is open, so it can be seen at once");
+    assert!(screen.has("Дизайн"), "every folder is listed, so it can be seen at once");
 
-    // That button appears when the pointer is over the folder.
+    // The same commands are behind a button that appears when the pointer is over the folder.
+    assert!(!screen.has("Действия с папкой"));
     let row = screen.place_of("Курсы");
     screen.harness.hover_at(row);
     screen.settle();
+    screen.click("Действия с папкой");
     screen.click("Новая подпапка");
     screen.type_text("Типографика");
     screen.press(egui::Key::Enter);
     let second = screen.app().meta.folders.iter().find(|folder| folder.name == "Типографика").cloned().unwrap();
     assert_eq!(second.parent_id, Some(id(903)));
+    // From the commands there is a way back to the folders.
+    screen.right_click("Курсы");
+    assert!(!screen.has("Работа") && screen.has("Проект и документы..."));
+    screen.click("Назад");
+    assert!(screen.has("Работа") && !screen.has("Проект и документы..."));
 
     // The user looks into the subfolder while its parent is deleted.
     screen.click("Дизайн");
     assert_eq!(screen.app().sidebar.folder, Some(child.id.clone()));
-    screen.right_click("Курсы");
+    assert!(!screen.has("Новая папка"), "a choice closes the chooser");
+    screen.folder_commands("Курсы");
     screen.click("Удалить");
     assert!(screen.shows("все записи внутри будут перемещены в корень"));
     screen.click_last("Удалить");
@@ -139,11 +164,15 @@ fn a_folder_is_renamed_given_a_subfolder_and_deleted_without_losing_recordings()
 #[test]
 fn a_name_that_was_not_meant_changes_nothing() {
     let mut screen = Screen::new(true);
-    screen.right_click("Учёба");
+    screen.folder_commands("Учёба");
     screen.click("Переименовать");
     screen.type_text("Что-то другое");
     screen.press(egui::Key::Escape);
     assert_eq!(screen.app().meta.folder(&id(903)).unwrap().name, "Учёба");
+    assert!(screen.has("Учёба") && screen.has("Новая папка"), "the key gave up the name, not the whole chooser");
+    // Once more, and it closes the chooser.
+    screen.press(egui::Key::Escape);
+    assert!(!screen.has("Новая папка"));
 
     // A name of nothing but spaces is no name.
     screen.right_click("Голосовая заметка.m4a");
@@ -153,9 +182,18 @@ fn a_name_that_was_not_meant_changes_nothing() {
     screen.press(egui::Key::Enter);
     assert!(screen.names().contains(&"Голосовая заметка.m4a".to_owned()));
 
+    screen.open_chooser();
     screen.click("Новая папка");
     screen.press(egui::Key::Enter);
     assert_eq!(screen.app().meta.folders.len(), 3, "an unnamed folder is not made");
+    // A name that is being typed when the chooser is closed is not kept for the next time.
+    screen.click("Новая папка");
+    screen.type_text("Клиенты");
+    screen.press(egui::Key::Escape);
+    screen.press(egui::Key::Escape);
+    screen.open_chooser();
+    assert_eq!(screen.harness.query_all_by_role(egui::accesskit::Role::TextInput).count(), 2, "two searches, no name");
+    assert_eq!(screen.app().meta.folders.len(), 3);
 }
 
 #[test]
@@ -193,11 +231,18 @@ use egui_kittest::kittest::{NodeT as _, Queryable as _};
 #[test]
 fn the_list_is_narrowed_by_day_by_words_and_put_in_order() {
     let mut screen = with_a_long_list();
-    screen.click("7д");
+    // The row of days is longer than its place. What is out of sight comes when it is asked for.
+    let day = |screen: &mut Screen, label: &str| {
+        screen.harness.get_by_label(label).scroll_to_me();
+        screen.settle();
+        screen.click(label);
+    };
+    day(&mut screen, "7д");
     assert_eq!(screen.app().sidebar.filter, DateFilter::Week);
     assert_eq!(screen.listed().len(), 4);
     assert!(!screen.has("Планёрка.wav"));
-    screen.click("Все");
+    day(&mut screen, "Все");
+    assert_eq!(screen.app().sidebar.filter, DateFilter::All);
 
     let sort_by = |screen: &mut Screen, field: &str| {
         screen.click("Сортировка");
@@ -222,10 +267,14 @@ fn the_list_is_narrowed_by_day_by_words_and_put_in_order() {
     assert_eq!(screen.listed().len(), 7);
 
     // Inside a folder only its own recordings are searched.
-    screen.click("Папки");
-    screen.click("Учёба");
+    screen.choose("Учёба");
     assert_eq!(screen.listed(), ["Лекция. Сетки и ритм.mov"]);
-    screen.click("Все записи");
+    screen.harness.get_by_role(egui::accesskit::Role::TextInput).focus();
+    screen.settle();
+    screen.type_text("интер");
+    assert_eq!(screen.listed(), [""; 0], "the interview is in another folder");
+    screen.click("Очистить поиск");
+    screen.choose("Все записи");
     assert_eq!(screen.listed().len(), 7);
 }
 
@@ -361,7 +410,7 @@ fn in_a_narrow_list_a_sign_stands_for_the_words_and_the_date_keeps_its_place() {
     let [(name, sign)] = &marked(&screen)[..] else { panic!("one recording is remembered") };
     assert_eq!(name, "Созвон по редизайну.m4a");
     assert!(sign.width() < 30.0, "a sign, not the words: {sign:?}");
-    assert!(sign.right() <= row.right() - 16.0, "inside the line: {sign:?} in {row:?}");
+    assert!(sign.right() <= row.right() - 12.0, "inside the line: {sign:?} in {row:?}");
     let with_the_sign = screen.picture();
     assert!(with_the_sign.dots(sign.shrink2(egui::vec2(0.0, 3.0)), common::is(0x999999)) > 10, "and it is drawn");
 
@@ -369,7 +418,7 @@ fn in_a_narrow_list_a_sign_stands_for_the_words_and_the_date_keeps_its_place() {
     screen.act(Action::Remember(id(1), false));
     assert_eq!(remembered(&screen), [""; 0]);
     let without = screen.picture();
-    let date = Rect::from_min_max(egui::pos2(row.left() + 62.0, sign.top()), egui::pos2(sign.left(), sign.bottom()));
+    let date = Rect::from_min_max(egui::pos2(row.left() + 58.0, sign.top()), egui::pos2(sign.left(), sign.bottom()));
     assert!(date.width() > 130.0 && with_the_sign.is_same(&without, date), "{date:?}");
     assert_eq!(without.dots(*sign, |color| !common::is(0x111111)(color)), 0, "and nothing is left of the sign");
     screen.act(Action::Remember(id(1), true));
@@ -382,16 +431,19 @@ fn in_a_narrow_list_a_sign_stands_for_the_words_and_the_date_keeps_its_place() {
     // A click on it is a click on the recording, as anywhere else in its row.
     screen.harness.get_all_by_label(MARK).find(|mark| mark.rect() == *sign).expect("the sign is where it was").click();
     screen.settle();
-    assert_eq!(screen.app().view, View::Entry(id(1)));
+    assert_eq!(screen.app().view(), View::Entry(id(1)));
 
     // A wider list has room for the words. The edge between the list and the recording can be moved.
-    screen.pull(egui::pos2(262.0, 300.0), egui::pos2(320.0, 300.0));
-    let row = screen.harness.get_by_label("Созвон по редизайну.m4a").rect();
-    assert_eq!(row.width(), 300.0, "the list is as wide as it gets");
+    assert_eq!(row.width(), 244.0, "the list begins as narrow as it gets");
+    let edge = |row: Rect| egui::pos2(row.right() + 2.0, 300.0);
+    screen.pull(edge(row), edge(row) + egui::vec2(80.0, 0.0));
+    let wide = screen.harness.get_by_label("Созвон по редизайну.m4a").rect();
+    assert_eq!((wide.left(), wide.width()), (row.left(), 300.0), "the list is as wide as it gets");
     let [(_, words)] = &marked(&screen)[..] else { panic!("one recording is remembered") };
-    assert!(words.width() > 50.0 && words.right() <= row.right() - 16.0, "the words, inside the line: {words:?}");
+    assert!(words.width() > 50.0 && words.right() <= wide.right() - 12.0, "the words, inside the line: {words:?}");
     // And while several recordings are picked, each line gives room to a box: then the date comes first.
-    screen.pull(egui::pos2(302.0, 300.0), egui::pos2(200.0, 300.0));
+    screen.pull(edge(wide), edge(wide) - egui::vec2(100.0, 0.0));
+    assert_eq!(screen.harness.get_by_label("Созвон по редизайну.m4a").rect().width(), 244.0);
     screen.click_with("Голосовая заметка.m4a", Modifiers::COMMAND);
     assert_eq!(remembered(&screen), [""; 0], "rather no mark than a date that is cut");
     screen.click("Отмена");
@@ -414,7 +466,7 @@ fn a_recording_moved_to_another_project_is_remembered_there_if_it_was_remembered
     // The call is in the memory of "Работа". Dragged to "Учёба", it is in the memory of that project.
     screen.click("Созвон по редизайну.m4a");
     assert!(switch(&screen).is_some_and(|(on, meaning)| on && meaning.ends_with("проекта «Работа».")));
-    screen.drag("Созвон по редизайну.m4a", "Учёба");
+    screen.drag_to_folder("Созвон по редизайну.m4a", "Учёба");
     assert_eq!(screen.app().entry(&id(1)).unwrap().folder_id, Some(id(903)));
     assert!(
         switch(&screen).is_some_and(|(on, meaning)| on && meaning.ends_with("проекта «Учёба».")),

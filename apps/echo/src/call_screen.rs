@@ -13,10 +13,9 @@ use crate::markdown;
 use crate::record::{Live, Warning, clock, warning, wave};
 use crate::rows;
 use crate::settings_window::Section;
-use crate::sidebar::{RECORDING, pulse};
 use crate::talk::{Hint, Kind, State};
-use crate::theme::{IconStyle, Weight, colors, font, icons, mono, radius};
-use crate::widgets::{self, Button, ButtonKind, icon, icon_button, line, paint, paragraph};
+use crate::theme::{IconStyle, RECORDING, Weight, colors, font, icons, mono, radius};
+use crate::widgets::{self, Button, ButtonKind, icon, icon_button, line, paint, paragraph, pulse};
 
 const HEADER: f32 = 64.0;
 

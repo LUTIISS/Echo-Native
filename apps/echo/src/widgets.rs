@@ -8,7 +8,7 @@ use egui::{
     Stroke, StrokeKind, Ui, Vec2, WidgetInfo, lerp, pos2, vec2,
 };
 
-use crate::theme::{FAST, IconStyle, Weight, colors, font, icon_font, icons, mono, radius};
+use crate::theme::{self, FAST, IconStyle, Weight, colors, font, icon_font, icons, mono, radius};
 
 // Text
 
@@ -82,6 +82,14 @@ pub fn blend(from: Color32, to: Color32, amount: f32) -> Color32 {
 pub fn inside<R>(ui: &mut Ui, rect: Rect, id: impl egui::AsIdSalt, content: impl FnOnce(&mut Ui) -> R) -> R {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(id));
     content(&mut child)
+}
+
+/// Draws a part of the window that may not paint outside its place.
+pub fn clipped(ui: &mut Ui, rect: Rect, id: impl egui::AsIdSalt, content: impl FnOnce(&mut Ui)) {
+    inside(ui, rect, id, |ui| {
+        ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+        content(ui);
+    });
 }
 
 /// A clickable area with a name for screen readers and a visible keyboard focus.
@@ -740,6 +748,41 @@ pub fn dropdown(response: &Response, width: f32, content: impl FnOnce(&mut Ui)) 
     popup(egui::Popup::menu(response).align(egui::RectAlign::BOTTOM_END).gap(4.0), width, content);
 }
 
+/// A panel that opens under a button and stays until something in it closes it, or a click lands elsewhere: a list
+/// with a search of its own. `width` includes the border and the padding. Returns what `content` returns while the
+/// panel is open.
+pub fn popover<R>(
+    response: &Response,
+    width: f32,
+    align: egui::RectAlign,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    const PADDING: i8 = 8;
+    let panel = egui::Popup::menu(response).align(align).gap(6.0);
+    let panel = panel.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).frame(Frame::NONE);
+    let shown = panel.show(|ui| {
+        let palette = colors(ui);
+        let frame = Frame::new()
+            .fill(palette.surface_raised)
+            .stroke(Stroke::new(1.0, palette.border_strong))
+            .corner_radius(radius::XL)
+            .inner_margin(Margin::same(PADDING))
+            .shadow(egui::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(96) });
+        frame
+            .show(ui, |ui| {
+                ui.set_width(width - 2.0 * f32::from(PADDING) - 2.0);
+                content(ui)
+            })
+            .inner
+    });
+    shown.map(|shown| shown.inner)
+}
+
+/// Under which name egui remembers whether the [`popover`] of a button is open, to open or close it from elsewhere.
+pub fn popover_id(response: &Response) -> Id {
+    egui::Popup::default_response_id(response)
+}
+
 /// The menu that opens above a button, for one at the lower edge of the window. Both begin at the same left edge.
 pub fn menu_above(response: &Response, width: f32, content: impl FnOnce(&mut Ui)) {
     popup(egui::Popup::menu(response).align(egui::RectAlign::TOP_START).gap(6.0), width, content);
@@ -845,6 +888,19 @@ pub fn confirm(ui: &Ui, title: &str, text: &str, back: &str, action: &str) -> Op
 }
 
 // Decoration
+
+/// Fades in and out while something is being recorded.
+pub fn pulse(ui: &Ui, color: Color32) -> Color32 {
+    let phase = (ui.input(|i| i.time) * std::f64::consts::PI).sin() as f32;
+    color.gamma_multiply(0.7 + 0.3 * phase)
+}
+
+/// The logo on its tile, the sign of Echo in the corner of the window.
+pub fn logo_tile(ui: &Ui, tile: Rect) {
+    let edge = Stroke::new(1.0, theme::LOGO_TILE_EDGE);
+    ui.painter().rect(tile, radius::LG, theme::LOGO_TILE, edge, StrokeKind::Inside);
+    logo(ui.painter(), tile.center(), tile.width() * 0.56, Color32::WHITE);
+}
 
 /// The five bars of the logo, on a grid of 24 by 24.
 pub fn logo(painter: &Painter, center: Pos2, size: f32, color: Color32) {

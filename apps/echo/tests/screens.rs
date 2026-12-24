@@ -6,9 +6,9 @@ mod common;
 
 use std::time::Duration;
 
-use common::{ANSWER, Screen, call_text, connected, id, projects, sum_up, talking};
+use common::{ANSWER, CHOOSER, Screen, call_text, connected, id, projects, sum_up, talking};
 use echo::ai::State;
-use echo::app::{Access, Action, Before, View};
+use echo::app::{Access, Action, Before, MIN_SIZE, Mode, View};
 use echo::record::Live;
 use echo::settings_window::Section;
 use echo::study::{Answer, Study, Tab};
@@ -19,6 +19,7 @@ use echo_capture::TrackStatus;
 use echo_core::live::Text;
 use echo_core::model::Folder;
 use echo_core::queue::{Event, Source};
+use echo_core::settings::Navigation;
 use echo_core::{Note, Recording, Summary};
 use egui_kittest::kittest::Queryable as _;
 
@@ -33,6 +34,9 @@ whisper_vad_init_from_file_with_params: loading VAD model from 'C:\Users\sergey\
 fn every_screen_in_both_themes() {
     for (dark, theme) in [(true, "dark"), (false, "light")] {
         let mut screen = Screen::new(dark);
+        // The window as it opens: the recordings, and none of them open yet.
+        screen.save(&format!("records-{theme}"));
+        screen.click("Медиа");
         screen.save(&format!("drop-{theme}"));
         screen.act(Action::Show(View::Entry(id(1))));
         screen.save(&format!("transcript-{theme}"));
@@ -48,7 +52,7 @@ fn every_screen_in_both_themes() {
         screen.save(&format!("transcript-export-{theme}"));
         screen.press(egui::Key::Escape);
         assert!(!screen.has("Word"), "the menu is closed again");
-        screen.act(Action::Show(View::Record));
+        screen.click("Эфир");
         screen.save(&format!("record-{theme}"));
         screen.app().live = Some(talking(754));
         screen.settle();
@@ -133,7 +137,7 @@ fn a_call_with_text_and_hints() {
                 Hint::for_test(heard("А это не замедлит загрузку страницы?"), 748.0, answer, state),
             ]
         };
-        screen.app().view = View::Record;
+        screen.app().mode = Mode::Live;
         screen.app().live = Some(talking(754));
         screen.app().talk = Some(Talk::for_test(text.clone(), hints(talk::State::Done), None));
         screen.settle();
@@ -154,10 +158,168 @@ fn a_call_with_text_and_hints() {
     }
 }
 
+/// A call with text and hints that goes on while its screen is not the open one.
+fn in_a_call(screen: &mut Screen) {
+    connected(screen);
+    let text = call_text(screen);
+    let hint = Hint::for_test(
+        talk::Kind::Heard("Что меняется для покупателя?".into()),
+        706.0,
+        "Главное: цена и кнопка всегда на экране.",
+        talk::State::Done,
+    );
+    screen.app().live = Some(talking(754));
+    screen.app().talk = Some(Talk::for_test(text, vec![hint], None));
+    screen.settle();
+}
+
+/// Two files in work, as "Медиа" lists them: one that is being written down, and one that has failed.
+fn files_in_work(screen: &mut Screen) -> [String; 2] {
+    let ids = ["Вебинар по аналитике.mp4", "Созвон с подрядчиком.m4a"]
+        .map(|name| screen.app().add_session_for_test(name, Source::File(name.into())));
+    for event in [Event::Started, Event::Fraction { fraction: 0.42, eta: Some(95) }] {
+        screen.app().on_event(&ids[0], event);
+    }
+    screen.app().on_event(&ids[1], Event::Failed(FAILURE.into()));
+    screen.settle();
+    ids
+}
+
+/// The folder "Работа" as a project with two documents that can be read, and what the made-up library needs for
+/// the numbers of the chooser: summaries, and one recording that was taken out of the memory.
+fn a_project_with_documents(screen: &mut Screen, documents: &std::path::Path) {
+    std::fs::write(documents.join("Предложение.txt"), "Прототип: 12 рабочих дней").unwrap();
+    std::fs::write(documents.join("Бриф.md"), "Заказчик: Марина").unwrap();
+    let library = screen.app().library.clone();
+    library.set_project(&id(901), "Редизайн карточки товара".into(), vec![documents.to_owned()]).unwrap();
+    sum_up(screen, &[1, 5, 6]);
+    screen.act(Action::Remember(id(6), false));
+}
+
+/// The frame of the window with the navigation on the left: the modes, the project chooser, the files in work,
+/// and the strip of a call that goes on while another mode is open.
+#[test]
+fn the_frame_with_the_navigation_on_the_left() {
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let documents = tempfile::tempdir().unwrap();
+        let mut screen = Screen::new(dark);
+        a_project_with_documents(&mut screen, documents.path());
+        screen.act(Action::Choose(Some(id(901))));
+        // The documents are counted on a thread of their own, and the number appears when it is known.
+        screen.wait_for("the documents to be counted", |screen| screen.said_of(CHOOSER).contains("2 документа"));
+        assert_eq!(screen.said_of(CHOOSER), "Работа, 2 документа · 2 записи");
+
+        screen.open_chooser();
+        screen.harness.get_by_label("Учёба").hover();
+        screen.settle();
+        assert_eq!(screen.said_of("Работа"), "2 документа · 2 записи, 1 в памяти");
+        screen.save(&format!("chooser-{theme}"));
+        screen.right_click("Учёба");
+        screen.harness.get_by_label("Переименовать").hover();
+        screen.settle();
+        screen.save(&format!("chooser-folder-{theme}"));
+        screen.press(egui::Key::Escape);
+
+        screen.click("Медиа");
+        files_in_work(&mut screen);
+        screen.save(&format!("media-{theme}"));
+
+        // A call goes on: its screen, and then the strip above every other mode.
+        in_a_call(&mut screen);
+        screen.click("Записи");
+        assert!(screen.has("Идёт созвон · Работа"));
+        screen.save(&format!("strip-records-{theme}"));
+        screen.click("Созвон по редизайну.m4a");
+        screen.save(&format!("strip-{theme}"));
+        screen.click("Медиа");
+        screen.save(&format!("strip-media-{theme}"));
+        screen.click("Эфир");
+        assert!(!screen.has("Идёт созвон · Работа"), "the screen of the call says it all itself");
+        screen.save(&format!("live-{theme}"));
+
+        // The smallest window.
+        screen.harness.set_size(MIN_SIZE);
+        screen.settle();
+        screen.save_any(&format!("small-call-{theme}"));
+        screen.click("Записи");
+        screen.save_any(&format!("small-strip-{theme}"));
+        screen.open_chooser();
+        screen.save_any(&format!("small-chooser-{theme}"));
+    }
+}
+
+/// The same window with the navigation at the top: the modes are tabs in a bar, and the project chooser stands
+/// in that bar.
+#[test]
+fn the_frame_with_the_navigation_at_the_top() {
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let documents = tempfile::tempdir().unwrap();
+        let mut screen = Screen::top(dark);
+        screen.save(&format!("top-records-{theme}"));
+        a_project_with_documents(&mut screen, documents.path());
+        screen.click("Созвон по редизайну.m4a");
+        screen.save(&format!("top-transcript-{theme}"));
+
+        screen.act(Action::Choose(Some(id(901))));
+        // The documents are counted on a thread of their own, and the number appears when it is known.
+        screen.wait_for("the documents to be counted", |screen| screen.said_of(CHOOSER).contains("2 документа"));
+        screen.open_chooser();
+        screen.harness.get_by_label("Учёба").hover();
+        screen.settle();
+        screen.save(&format!("top-chooser-{theme}"));
+        screen.press(egui::Key::Escape);
+
+        screen.click("Медиа");
+        screen.save(&format!("top-drop-{theme}"));
+        let files = files_in_work(&mut screen);
+        screen.save(&format!("top-media-{theme}"));
+        screen.act(Action::Show(View::Session(files[0].clone())));
+        screen.save(&format!("top-processing-{theme}"));
+
+        screen.click("Эфир");
+        screen.save(&format!("top-record-{theme}"));
+        in_a_call(&mut screen);
+        screen.save(&format!("top-call-{theme}"));
+        screen.click("Записи");
+        screen.save(&format!("top-strip-{theme}"));
+        screen.app().sidebar.collapsed = true;
+        screen.settle();
+        screen.save(&format!("top-compact-{theme}"));
+        screen.app().sidebar.collapsed = false;
+
+        // The smallest window.
+        screen.harness.set_size(MIN_SIZE);
+        screen.settle();
+        screen.save_any(&format!("top-small-strip-{theme}"));
+        screen.click("Эфир");
+        screen.save_any(&format!("top-small-call-{theme}"));
+        screen.open_chooser();
+        screen.save_any(&format!("top-small-chooser-{theme}"));
+    }
+}
+
+/// The modes and what stands around them, in the four languages and both places.
+#[test]
+fn the_frame_in_every_language() {
+    for (language, code, _) in Language::ALL {
+        for (navigation, place) in [(Navigation::Left, "left"), (Navigation::Top, "top")] {
+            let mut screen = Screen::with_navigation(true, common::installed(), navigation);
+            screen.app().language = language;
+            in_a_call(&mut screen);
+            screen.act(Action::Choose(Some(id(902))));
+            screen.act(Action::Show(View::Entry(id(1))));
+            screen.save(&format!("lang-{code}-frame-{place}"));
+            screen.harness.set_size(MIN_SIZE);
+            screen.settle();
+            screen.save_any(&format!("lang-{code}-frame-{place}-small"));
+        }
+    }
+}
+
 #[test]
 fn a_call_before_anything_is_said_or_connected() {
     let mut screen = Screen::new(true);
-    screen.app().view = View::Record;
+    screen.app().mode = Mode::Live;
     screen.app().live = Some(talking(2));
     screen.app().talk = Some(Talk::for_test(Text::default(), Vec::new(), None));
     screen.settle();
@@ -294,7 +456,7 @@ fn a_folder_becomes_a_project() {
     let documents = tempfile::tempdir().unwrap();
     std::fs::write(documents.path().join("Предложение.txt"), "Прототип: 12 рабочих дней").unwrap();
     std::fs::write(documents.path().join("Скан.pdf"), "not a pdf").unwrap();
-    screen.right_click("Работа");
+    screen.folder_commands("Работа");
     screen.click("Проект и документы...");
     screen.save("project-empty-dark");
     let (library, ctx) = (screen.app().library.clone(), screen.harness.ctx.clone());
@@ -345,7 +507,7 @@ fn a_click_makes_a_summary_and_a_question_gets_an_answer() {
     screen.wait("the answer", |app| !app.library.entry(&id(1)).unwrap().notes.is_empty());
     assert_eq!(screen.app().library.entry(&id(1)).unwrap().notes[0].question, "Какие задачи на мне?");
     // Nothing keeps running for a recording that nobody looks at.
-    screen.act(Action::Show(View::Drop));
+    screen.act(Action::Show(View::Records));
     assert!(screen.app().studies.is_empty());
 }
 
@@ -368,7 +530,7 @@ fn a_call_ends_with_its_summary() {
     screen.app().on_event(&session, Event::Started);
     screen.app().on_event(&session, Event::Saved(Box::new(entry.clone())));
     screen.app().on_event(&session, Event::Fraction { fraction: 0.4, eta: None });
-    assert_eq!((screen.app().view.clone(), screen.app().tab), (View::Entry(entry.id.clone()), Tab::Summary));
+    assert_eq!((screen.app().view(), screen.app().tab), (View::Entry(entry.id.clone()), Tab::Summary));
     screen.wait("the summary", |app| app.library.entry(&entry.id).unwrap().summary.is_some());
     screen.save("call-finished-dark");
 
@@ -473,10 +635,11 @@ fn the_window_works_while_the_library_does_not_answer() {
     assert!(start.elapsed() < Duration::from_secs(5), "the window froze");
     assert!(screen.app().is_busy());
     screen.save("opening-dark");
-    assert!(screen.harness.query_by_label("Записать созвон").is_some());
-    screen.harness.get_by_label("Записать созвон").click();
+    assert_eq!(screen.said_of(CHOOSER), "Все записи", "what is in the library is not known yet");
+    assert!(screen.harness.query_by_label("Эфир").is_some());
+    screen.harness.get_by_label("Эфир").click();
     screen.harness.run_steps(4);
-    assert_eq!(screen.app().view, View::Record, "everything else can be used");
+    assert_eq!(screen.app().view(), View::Live, "everything else can be used");
 
     // The answer arrives.
     std::fs::write(&stuck, "{}").unwrap();
@@ -494,19 +657,23 @@ fn a_library_that_cannot_be_opened_says_why() {
     screen.save("closed-light");
     assert!(matches!(screen.app().access, Access::Closed(_)));
     assert!(screen.harness.query_by_label("Повторить").is_some());
+    // Nobody has seen what is in it, so the chooser does not say that it is empty.
+    assert_eq!(screen.said_of(CHOOSER), "Все записи");
 }
 
 #[test]
 fn a_new_computer_is_offered_the_model() {
     let mut screen = Screen::new(true);
     screen.app().tools.model = None;
-    screen.settle();
+    // The model is offered where files are turned into text.
+    screen.click("Медиа");
     screen.save("no-model-dark");
     // Not clicked: that would download a real file into the real folder.
     assert!(screen.harness.query_by_label("Скачать модель распознавания (1.6 ГБ)").is_some());
+    assert!(!screen.has("Выбрать файл"), "one thing to do at a time");
 
     // A call can be recorded all the same. Only its text has to wait, and the switch says why it stays off.
-    screen.act(Action::Show(View::Record));
+    screen.click("Эфир");
     screen.save("record-no-model-dark");
     let switch = "Живой текст и подсказки. Сначала скачайте модель распознавания";
     for chosen in [true, false] {
@@ -582,13 +749,17 @@ fn the_picture_follows_the_sound() {
 #[test]
 fn the_main_path_works_by_clicking() {
     let mut screen = Screen::new(true);
+    assert_eq!(screen.app().view(), View::Records, "the window opens with the recordings");
     screen.click("Созвон по редизайну.m4a");
-    assert_eq!(screen.app().view, View::Entry(id(1)));
-    screen.click("Записать созвон");
-    assert_eq!(screen.app().view, View::Record);
-    screen.click("Echo");
-    assert_eq!(screen.app().view, View::Drop);
-    screen.click("Работа");
+    assert_eq!(screen.app().view(), View::Entry(id(1)));
+    screen.click("Эфир");
+    assert_eq!(screen.app().view(), View::Live);
+    screen.click("Медиа");
+    assert_eq!(screen.app().view(), View::Media);
+    screen.click("Записи");
+    assert_eq!(screen.app().view(), View::Entry(id(1)), "the recording is still open there");
+    screen.choose("Учёба");
+    assert_eq!(screen.listed(), ["Лекция. Сетки и ритм.mov"]);
     screen.click("Скрыть панель");
     assert!(screen.app().sidebar.collapsed);
     screen.click("Показать панель");
@@ -638,6 +809,7 @@ fn an_entry_can_be_renamed_tagged_moved_and_deleted_from_its_menu() {
 #[test]
 fn folders_can_be_made_and_searching_narrows_the_list() {
     let mut screen = Screen::new(false);
+    screen.open_chooser();
     screen.click("Новая папка");
     screen.harness.event(egui::Event::Text("Клиенты".into()));
     screen.settle();
@@ -667,7 +839,7 @@ fn a_dropped_file_becomes_a_transcript() {
 
     screen.act(Action::AddFiles(vec![sound]));
     let start = std::time::Instant::now();
-    while !matches!(screen.app().view, View::Entry(_)) {
+    while !matches!(screen.app().view(), View::Entry(_)) {
         assert!(start.elapsed() < Duration::from_secs(90), "took too long");
         std::thread::sleep(Duration::from_millis(50));
         screen.harness.step();
@@ -685,8 +857,10 @@ fn every_language_fits_every_screen() {
         let mut screen = Screen::new(false);
         screen.app().language = language;
         screen.settle();
+        screen.save(&format!("lang-{code}-records"));
+        screen.act(Action::Show(View::Media));
         screen.save(&format!("lang-{code}-drop"));
-        screen.act(Action::Show(View::Record));
+        screen.act(Action::Show(View::Live));
         screen.save(&format!("lang-{code}-record"));
     }
 }

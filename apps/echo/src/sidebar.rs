@@ -1,20 +1,23 @@
-//! The left side of the window: recent work, folders and all transcripts.
+//! The list of recordings, next to every screen: work that is in progress, the search, the filters by day and by
+//! tag, and the recordings of the chosen folder.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
-use echo_core::model::Folder;
+use echo_core::model::{Folder, Metadata};
+use echo_core::settings::Navigation;
 use echo_core::{Entry, text};
 use egui::{
-    Align2, Color32, ColorImage, CursorIcon, Id, Key, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
+    Align2, Color32, ColorImage, CursorIcon, Id, Key, Modifiers, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
     TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 
 use crate::app::{Access, Action, Dialog, EchoApp, Session, Status, View, strip};
-use crate::i18n::{Language, Strings};
-use crate::theme::{FAST, IconStyle, Weight, colors, font, icons, mono, radius};
+use crate::chooser;
+use crate::i18n::{Language, Strings, fill};
+use crate::theme::{FAST, IconStyle, RECORDING, Weight, colors, font, frame, icons, radius};
 use crate::widgets::{self, Button, ButtonKind, MenuItem, clickable, icon, icon_button, line, paint, row_icon_button};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,9 +38,9 @@ pub enum SortField {
     Language,
 }
 
-/// What a text field in the list is renaming or naming.
+/// What a text field is renaming or naming: a recording in the list, or a folder in the project chooser.
 #[derive(Clone, Debug, PartialEq)]
-enum Naming {
+pub(crate) enum Naming {
     Entry(String),
     Folder(String),
     NewFolder(Option<String>),
@@ -59,17 +62,15 @@ pub struct Sidebar {
     pub filter: DateFilter,
     pub sort: SortField,
     pub descending: bool,
+    /// The folder that the project chooser has chosen. Its recordings are listed, with those of the folders inside it.
     pub folder: Option<String>,
-    pub expanded: HashSet<String>,
     pub tag: Option<String>,
     /// Entries picked with Shift or Cmd.
     pub selected: BTreeSet<String>,
     anchor: Option<String>,
-    naming: Option<(Naming, String)>,
+    pub(crate) naming: Option<(Naming, String)>,
     menu_page: MenuPage,
     new_tag: String,
-    folders_open: bool,
-    folders_height: f32,
     sessions_open: bool,
     thumbnails: HashMap<String, Thumbnail>,
 }
@@ -91,15 +92,12 @@ impl Default for Sidebar {
             sort: SortField::Date,
             descending: true,
             folder: None,
-            expanded: HashSet::new(),
             tag: None,
             selected: BTreeSet::new(),
             anchor: None,
             naming: None,
             menu_page: MenuPage::Main,
             new_tag: String::new(),
-            folders_open: true,
-            folders_height: 220.0,
             sessions_open: true,
             thumbnails: HashMap::new(),
         }
@@ -107,34 +105,41 @@ impl Default for Sidebar {
 }
 
 impl Sidebar {
-    const MIN_WIDTH: f32 = 260.0;
-    const MAX_WIDTH: f32 = 300.0;
-    const COMPACT: f32 = 56.0;
+    const MIN_WIDTH: f32 = *frame::LIST.start();
+    const MAX_WIDTH: f32 = *frame::LIST.end();
 
+    /// How wide the list is right now. Hidden, it leaves nothing behind: the rail or the bar stays for the modes.
     pub fn animated_width(&self, ctx: &egui::Context) -> f32 {
         let open = ctx.animate_bool_with_time(Id::unique("sidebar open"), !self.collapsed, 0.2);
-        egui::lerp(Self::COMPACT..=self.width, open)
+        egui::lerp(0.0..=self.width, open)
     }
 
-    pub fn resize_handle(&mut self, ui: &Ui, top: egui::Pos2, height: f32) {
+    /// The right edge of the list can be moved. `list` is the place that the list takes now.
+    pub fn resize_handle(&mut self, ui: &Ui, list: Rect) {
         if self.collapsed {
             return;
         }
-        let rect = Rect::from_min_size(top, vec2(5.0, height));
+        let rect = Rect::from_min_size(list.right_top(), vec2(5.0, list.height()));
         let response =
             ui.interact(rect, Id::unique("sidebar edge"), Sense::drag()).on_hover_cursor(CursorIcon::ResizeColumn);
         if let Some(pointer) = response.interact_pointer_pos() {
-            self.width = (pointer.x - ui.max_rect().left()).clamp(Self::MIN_WIDTH, Self::MAX_WIDTH);
+            self.width = (pointer.x - list.left()).clamp(Self::MIN_WIDTH, Self::MAX_WIDTH);
         }
     }
 
     /// Entries that pass every filter, in the chosen order.
-    pub fn visible(&self, entries: &[Arc<Entry>], today: jiff::civil::Date) -> Vec<Arc<Entry>> {
+    pub fn visible(&self, entries: &[Arc<Entry>], meta: &Metadata, today: jiff::civil::Date) -> Vec<Arc<Entry>> {
         // Pasted from a file name of a Mac, a word may have its letters in pieces. The names in the library are whole.
         let search = text::composed(self.search.trim()).to_lowercase();
+        // A project is its folder with the folders inside it, so choosing it shows what lies in all of them.
+        let scope = self.folder.as_ref().map(|folder| meta.subtree(folder));
+        let is_in_scope = |entry: &Entry| match &scope {
+            Some(scope) => entry.folder_id.as_ref().is_some_and(|folder| scope.contains(folder)),
+            None => true,
+        };
         let mut visible: Vec<Arc<Entry>> = entries
             .iter()
-            .filter(|entry| self.folder.is_none() || entry.folder_id == self.folder)
+            .filter(|entry| is_in_scope(entry))
             .filter(|entry| self.tag.as_ref().is_none_or(|tag| entry.tag_ids.contains(tag)))
             .filter(|entry| search.is_empty() || entry.file_name.to_lowercase().contains(&search))
             .filter(|entry| {
@@ -165,7 +170,7 @@ impl Sidebar {
         }
     }
 
-    fn rename(&mut self, target: Naming, text: &str) {
+    pub(crate) fn rename(&mut self, target: Naming, text: &str) {
         self.naming = Some((target, text.to_owned()));
     }
 }
@@ -186,71 +191,26 @@ pub fn date(entry: &Entry) -> Option<jiff::civil::Date> {
     Some(time.to_zoned_datetime(jiff::tz::TimeZone::system()).date())
 }
 
-const PAD: f32 = 16.0;
+/// Between the edge of the list and what stands in it.
+pub(crate) const PAD: f32 = 12.0;
 
 pub fn show(app: &mut EchoApp, ui: &mut Ui) {
-    if app.sidebar.collapsed {
-        return compact(app, ui);
-    }
     ui.set_width(app.sidebar.width);
-    header(app, ui);
+    // With the modes on the left the list begins with the project chooser. With the modes in a bar the chooser is
+    // up there, next to them.
+    match app.settings.navigation {
+        Navigation::Left => chooser::in_list(app, ui),
+        Navigation::Top => ui.add_space(12.0),
+    }
     sessions(app, ui);
     search(app, ui);
     filters(app, ui);
-    folders(app, ui);
+    ui.add_space(4.0);
+    let border = strip(ui, 1.0);
+    ui.painter().rect_filled(border, 0, colors(ui).border);
     batch_bar(app, ui);
-    const FOOTER: f32 = 51.0;
-    let list_height = (ui.available_height() - FOOTER).max(0.0);
-    history(app, ui, list_height);
-    footer(app, ui, FOOTER);
-}
-
-fn header(app: &mut EchoApp, ui: &mut Ui) {
-    let t = app.t();
-    let palette = colors(ui);
-    let row = strip(ui, 58.0);
-    let tile = Rect::from_min_size(row.min + vec2(PAD, PAD), Vec2::splat(32.0));
-    logo_tile(ui, tile);
-    let name = line(ui, &t.app_name, font(20.0, Weight::Bold), palette.foreground, 120.0);
-    let name = paint(ui.painter(), name, Align2::LEFT_CENTER, pos2(tile.right() + 8.0, tile.center().y));
-    if clickable(ui, tile.union(name), "home", &t.app_name).clicked() {
-        app.sidebar.selected.clear();
-        app.act(Action::Show(View::Drop));
-    }
-    let hide = Rect::from_center_size(pos2(row.right() - PAD - 14.0, tile.center().y), Vec2::splat(28.0));
-    if icon_button(ui, hide, icons::SIDEBAR_SIMPLE, 18.0, &t.hide_sidebar).clicked() {
-        app.sidebar.collapsed = true;
-    }
-
-    let button = strip(ui, 34.0).shrink2(vec2(PAD, 0.0));
-    if Button::new(&t.new_transcription, ButtonKind::Raised).icon(icons::PLUS).show_in(ui, button).clicked() {
-        app.act(Action::PickFiles);
-    }
-    ui.add_space(8.0);
-    let button = strip(ui, 34.0).shrink2(vec2(PAD, 0.0));
-    let label = match &app.live {
-        Some(live) => format!("{} {}", t.recording, text::timestamp(live.elapsed.as_secs_f64())),
-        None => t.record_call.clone(),
-    };
-    let dot = if app.live.is_some() { pulse(ui, RECORDING) } else { RECORDING };
-    if Button::new(&label, ButtonKind::Raised).record_dot(dot).show_in(ui, button).clicked() {
-        app.act(Action::Show(View::Record));
-    }
-    ui.add_space(10.0);
-}
-
-/// Brighter than the destructive color, so that a small dot is visible on black.
-pub const RECORDING: Color32 = Color32::from_rgb(0xef, 0x44, 0x44);
-
-/// Fades in and out while something is being recorded.
-pub fn pulse(ui: &Ui, color: Color32) -> Color32 {
-    let phase = (ui.input(|i| i.time) * std::f64::consts::PI).sin() as f32;
-    color.gamma_multiply(0.7 + 0.3 * phase)
-}
-
-fn logo_tile(ui: &Ui, tile: Rect) {
-    ui.painter().rect_filled(tile, radius::MD, Color32::from_gray(0x0a));
-    widgets::logo(ui.painter(), tile.center(), 18.0, Color32::WHITE);
+    let height = ui.available_height();
+    history(app, ui, height);
 }
 
 // Sessions
@@ -261,7 +221,6 @@ fn sessions(app: &mut EchoApp, ui: &mut Ui) {
     }
     let t = app.t();
     let palette = colors(ui);
-    ui.add_space(4.0);
     let title = format!("{} ({})", t.sessions, app.sessions.len());
     let row = strip(ui, 32.0);
     if widgets::section_title(ui, pos2(row.left() + PAD, row.center().y), &title, app.sidebar.sessions_open).clicked() {
@@ -271,7 +230,7 @@ fn sessions(app: &mut EchoApp, ui: &mut Ui) {
         let mut actions = Vec::new();
         ScrollArea::vertical().id_salt("sessions").max_height(160.0).auto_shrink([false, true]).show(ui, |ui| {
             for session in &app.sessions {
-                let focused = app.view == View::Session(session.id.clone());
+                let focused = app.shows_session(&session.id);
                 actions.extend(session_row(ui, session, focused, t));
             }
         });
@@ -320,7 +279,7 @@ fn session_row(ui: &mut Ui, session: &Session, focused: bool, t: &Strings) -> Op
     response.clicked().then(|| Action::Show(View::Session(session.id.clone())))
 }
 
-fn session_sign(ui: &Ui, session: &Session, center: egui::Pos2, size: f32) {
+pub(crate) fn session_sign(ui: &Ui, session: &Session, center: egui::Pos2, size: f32) {
     let palette = colors(ui);
     match session.status {
         Status::Processing => widgets::spinner(ui, center, size, palette.foreground),
@@ -368,7 +327,7 @@ fn filters(app: &mut EchoApp, ui: &mut Ui) {
     let t = app.t();
     let palette = colors(ui);
     let row = strip(ui, 30.0);
-    let sort = Rect::from_center_size(pos2(row.right() - 25.0, row.center().y - 2.0), vec2(30.0, 22.0));
+    let sort = Rect::from_center_size(pos2(row.right() - PAD - 9.0, row.center().y - 2.0), vec2(30.0, 22.0));
     let chips = Rect::from_min_max(pos2(row.left() + PAD, row.top() + 2.0), pos2(sort.left() - 4.0, row.top() + 24.0));
     widgets::inside(ui, chips, "chips", |ui| {
         widgets::chip_row(ui, palette.chrome, |ui| {
@@ -467,190 +426,14 @@ pub fn tag_color(hex: &str) -> Color32 {
     Color32::from_hex(hex).unwrap_or(Color32::GRAY)
 }
 
-// Folders
+// Names
 
-fn folders(app: &mut EchoApp, ui: &mut Ui) {
-    let t = app.t();
-    let palette = colors(ui);
-    let border = strip(ui, 1.0);
-    ui.painter().rect_filled(border, 0, palette.border);
-    let row = strip(ui, 39.0);
-    let title = pos2(row.left() + PAD, row.center().y);
-    if widgets::section_title(ui, title, &t.folders, app.sidebar.folders_open).clicked() {
-        app.sidebar.folders_open = !app.sidebar.folders_open;
-    }
-    let add = Rect::from_center_size(pos2(row.right() - PAD - 12.0, row.center().y), Vec2::splat(24.0));
-    if icon_button(ui, add, icons::PLUS, 14.0, &t.new_folder).clicked() {
-        app.sidebar.folders_open = true;
-        app.sidebar.rename(Naming::NewFolder(None), "");
-    }
-    if app.sidebar.folders_open {
-        let height = app.sidebar.folders_height - 40.0;
-        ScrollArea::vertical().id_salt("folders").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
-            ui.add_space(4.0);
-            if is_naming(app, &Naming::NewFolder(None)) {
-                new_folder_row(app, ui, 0);
-            }
-            folder_row(app, ui, None, 0);
-            let roots: Vec<Folder> = app.meta.children(None).into_iter().cloned().collect();
-            for folder in &roots {
-                folder_branch(app, ui, folder, 0);
-            }
-            ui.add_space(4.0);
-        });
-    }
-    // The line below the folders can be dragged to give them more or less room.
-    let handle = strip(ui, 7.0);
-    let response =
-        ui.interact(handle, Id::unique("folders edge"), Sense::drag()).on_hover_cursor(CursorIcon::ResizeRow);
-    let color = if response.dragged() { palette.border_strong } else { palette.border };
-    ui.painter().hline(handle.x_range(), handle.top() + 0.5, Stroke::new(1.0, color));
-    if response.dragged() {
-        app.sidebar.folders_height = (app.sidebar.folders_height + response.drag_delta().y).clamp(100.0, 400.0);
-    }
-}
-
-fn is_naming(app: &EchoApp, target: &Naming) -> bool {
+pub(crate) fn is_naming(app: &EchoApp, target: &Naming) -> bool {
     app.sidebar.naming.as_ref().is_some_and(|(naming, _)| naming == target)
 }
 
-fn folder_branch(app: &mut EchoApp, ui: &mut Ui, folder: &Folder, depth: usize) {
-    folder_row(app, ui, Some(folder), depth);
-    if !app.sidebar.expanded.contains(&folder.id) {
-        return;
-    }
-    let children: Vec<Folder> = app.meta.children(Some(&folder.id)).into_iter().cloned().collect();
-    for child in &children {
-        folder_branch(app, ui, child, depth + 1);
-    }
-    if is_naming(app, &Naming::NewFolder(Some(folder.id.clone()))) {
-        new_folder_row(app, ui, depth + 1);
-    }
-}
-
-/// A folder, or "all records" when `folder` is `None`.
-fn folder_row(app: &mut EchoApp, ui: &mut Ui, folder: Option<&Folder>, depth: usize) {
-    let t = app.t();
-    let palette = colors(ui);
-    let row = strip(ui, 33.0);
-    let id = folder.map(|folder| folder.id.clone());
-    let name = folder.map_or(t.all_records.as_str(), |folder| folder.name.as_str());
-    let active = app.sidebar.folder == id;
-    let response = clickable(ui, row, ("folder", &id), name);
-    if active || response.hovered() {
-        ui.painter().rect_filled(row, 0, if active { palette.highlight } else { palette.surface });
-    }
-    if response.dnd_hover_payload::<Vec<String>>().is_some() {
-        let outline = Stroke::new(2.0, palette.border_strong);
-        ui.painter().rect(row.shrink(1.0), radius::MD, palette.highlight, outline, StrokeKind::Inside);
-    }
-    if let Some(ids) = response.dnd_release_payload::<Vec<String>>() {
-        app.act(Action::Move(ids.to_vec(), id.clone()));
-    }
-
-    let mut left = row.left() + PAD + depth as f32 * 20.0;
-    let mut right = row.right() - PAD;
-    let count = match folder {
-        None => app.entries.len(),
-        Some(folder) => app.entries.iter().filter(|entry| entry.folder_id.as_ref() == Some(&folder.id)).count(),
-    };
-    if let Some(folder) = folder {
-        let has_children = app.meta.folders.iter().any(|child| child.parent_id.as_ref() == Some(&folder.id));
-        if has_children {
-            let open = app.sidebar.expanded.contains(&folder.id);
-            let arrow = Rect::from_center_size(pos2(left + 8.0, row.center().y), Vec2::splat(20.0));
-            let glyph = if open { icons::CARET_DOWN } else { icons::CARET_RIGHT };
-            let label = format!("{}: {name}", if open { &t.collapse } else { &t.expand });
-            if row_icon_button(ui, arrow, &folder.id, glyph, 12.0, &label).clicked() {
-                if open {
-                    app.sidebar.expanded.remove(&folder.id);
-                } else {
-                    app.sidebar.expanded.insert(folder.id.clone());
-                }
-            }
-        }
-        left += 26.0;
-        let add = Rect::from_center_size(pos2(right - 10.0, row.center().y), Vec2::splat(20.0));
-        // Shown under the pointer only. The context menu has the same command.
-        let add_label = &t.create_subfolder;
-        if response.contains_pointer() && row_icon_button(ui, add, &folder.id, icons::PLUS, 12.0, add_label).clicked() {
-            app.sidebar.expanded.insert(folder.id.clone());
-            app.sidebar.rename(Naming::NewFolder(Some(folder.id.clone())), "");
-        }
-        right -= 30.0;
-    }
-    let (glyph, color) = match folder {
-        None => (icons::BOOKS, palette.foreground),
-        Some(folder) if folder.is_project() => (icons::BRIEFCASE, palette.secondary),
-        Some(_) => (icons::FOLDER, palette.secondary),
-    };
-    icon(ui.painter(), pos2(left + 9.0, row.center().y), glyph, 18.0, IconStyle::Fill, color);
-    left += 28.0;
-
-    if let Some(folder) = folder
-        && is_naming(app, &Naming::Folder(folder.id.clone()))
-    {
-        let field = Rect::from_min_max(pos2(left, row.top() + 3.0), pos2(row.right() - PAD, row.bottom() - 3.0));
-        naming_field(app, ui, field, 14.0);
-        return;
-    }
-    if count > 0 {
-        let count = line(ui, &format!("({count})"), font(13.0, Weight::Regular), palette.secondary, 60.0);
-        right = paint(ui.painter(), count, Align2::RIGHT_CENTER, pos2(right, row.center().y)).left() - 8.0;
-    }
-    let weight = if active { Weight::Semibold } else { Weight::Medium };
-    let label = line(ui, name, font(14.0, weight), palette.foreground, right - left);
-    paint(ui.painter(), label, Align2::LEFT_CENTER, pos2(left, row.center().y));
-
-    if response.clicked() {
-        app.sidebar.folder = id.clone();
-    }
-    widgets::context_menu(&response, 220.0, |ui| {
-        let Some(folder) = folder else {
-            if MenuItem::new(&t.new_folder).show(ui) {
-                app.sidebar.rename(Naming::NewFolder(None), "");
-                ui.close();
-            }
-            return;
-        };
-        if MenuItem::new(&t.rename).show(ui) {
-            app.sidebar.rename(Naming::Folder(folder.id.clone()), &folder.name);
-            ui.close();
-        }
-        if MenuItem::new(&t.create_subfolder).show(ui) {
-            app.sidebar.expanded.insert(folder.id.clone());
-            app.sidebar.rename(Naming::NewFolder(Some(folder.id.clone())), "");
-            ui.close();
-        }
-        if MenuItem::new(&t.project_menu).show(ui) {
-            app.act(Action::OpenProject(folder.id.clone()));
-            ui.close();
-        }
-        if MenuItem::new(&t.open_in_file_manager).show(ui) {
-            if let Some(dir) = app.library.folder_dir(&folder.id, &app.meta) {
-                app.act(Action::Reveal(dir));
-            }
-            ui.close();
-        }
-        widgets::menu_divider(ui);
-        if (MenuItem { destructive: true, ..MenuItem::new(&t.delete) }).show(ui) {
-            app.act(Action::Ask(Dialog::DeleteFolder(folder.id.clone())));
-            ui.close();
-        }
-    });
-}
-
-fn new_folder_row(app: &mut EchoApp, ui: &mut Ui, depth: usize) {
-    let palette = colors(ui);
-    let row = strip(ui, 33.0);
-    let left = row.left() + PAD + depth as f32 * 20.0 + if depth > 0 { 26.0 } else { 0.0 };
-    icon(ui.painter(), pos2(left + 9.0, row.center().y), icons::FOLDER, 18.0, IconStyle::Fill, palette.secondary);
-    let field = Rect::from_min_max(pos2(left + 28.0, row.top() + 3.0), pos2(row.right() - PAD, row.bottom() - 3.0));
-    naming_field(app, ui, field, 14.0);
-}
-
 /// The field for a new name. Enter and a click elsewhere save it, Escape gives up.
-fn naming_field(app: &mut EchoApp, ui: &mut Ui, rect: Rect, size: f32) {
+pub(crate) fn naming_field(app: &mut EchoApp, ui: &mut Ui, rect: Rect, size: f32) {
     let palette = colors(ui);
     let hint = app.t().new_folder.as_str();
     let Some((target, name)) = &mut app.sidebar.naming else { return };
@@ -680,7 +463,9 @@ fn naming_field(app: &mut EchoApp, ui: &mut Ui, rect: Rect, size: f32) {
     }
     ui.data_mut(|data| data.remove::<Naming>(id));
     let Some((target, name)) = app.sidebar.naming.take() else { return };
-    if ui.input(|input| input.key_pressed(Key::Escape)) || name.trim().is_empty() {
+    // The key has done its work here. The open list of folders around the field would take it for its own and close.
+    let gave_up = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+    if gave_up || name.trim().is_empty() {
         return;
     }
     app.act(match target {
@@ -725,7 +510,7 @@ fn history(app: &mut EchoApp, ui: &mut Ui, height: f32) {
         let area = strip(ui, height);
         return no_library(app, ui, area);
     }
-    let visible = app.sidebar.visible(&app.entries, today);
+    let visible = app.sidebar.visible(&app.entries, &app.meta, today);
     if visible.is_empty() {
         let area = strip(ui, height);
         return empty_list(app, ui, area);
@@ -797,20 +582,17 @@ fn empty_list(app: &EchoApp, ui: &Ui, area: Rect) {
     let center = area.center_top() + vec2(0.0, 64.0);
     if !app.entries.is_empty() {
         let text = line(ui, &t.no_results, font(15.0, Weight::Medium), palette.secondary, area.width() - 32.0);
-        paint(&painter, text, Align2::CENTER_CENTER, center);
+        let place = paint(&painter, text, Align2::CENTER_CENTER, center);
+        // A list that is empty without a word leaves whoever listens to the screen guessing.
+        widgets::read_aloud(ui, place, "nothing found", &t.no_results);
         return;
     }
     widgets::logo(&painter, center, 32.0, palette.foreground);
     let title = line(ui, &t.no_transcriptions, font(15.0, Weight::Medium), palette.secondary, area.width() - 32.0);
     let title = paint(&painter, title, Align2::CENTER_TOP, center + vec2(0.0, 28.0));
-    let hint = widgets::centered(
-        ui,
-        &t.drop_or_click,
-        font(12.0, Weight::Regular),
-        palette.secondary,
-        area.width() - 48.0,
-        17.0,
-    );
+    // Where the first recording comes from: a file from anywhere, or a call from the mode that records them.
+    let hint = fill(&t.drop_or_click, &[("mode", &t.mode_live)]);
+    let hint = widgets::centered(ui, &hint, font(12.0, Weight::Regular), palette.secondary, area.width() - 48.0, 17.0);
     paint(&painter, hint, Align2::CENTER_TOP, pos2(center.x, title.bottom() + 8.0));
 }
 
@@ -834,7 +616,7 @@ fn history_row(app: &mut EchoApp, ui: &mut Ui, entry: &Entry, index: usize, visi
     }
     let selecting = !app.sidebar.selected.is_empty();
     let selected = app.sidebar.selected.contains(&entry.id);
-    let viewing = app.view == View::Entry(entry.id.clone()) && !selecting;
+    let viewing = app.shows_entry(&entry.id) && !selecting;
     let response = ui
         .interact(row, ui.scope_id().with(("entry", &entry.id)), Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -1143,131 +925,6 @@ fn read_thumbnail(path: &Path) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied(size, picture.as_raw()))
 }
 
-// Footer and the narrow form
-
-fn footer(app: &mut EchoApp, ui: &mut Ui, height: f32) {
-    let palette = colors(ui);
-    let row = strip(ui, height);
-    ui.painter().hline(row.x_range(), row.top() + 0.5, Stroke::new(1.0, palette.border));
-    let avatar = Rect::from_center_size(pos2(row.left() + PAD + 13.0, row.center().y), Vec2::splat(26.0));
-    let user = if app.user.is_empty() { app.t().user.clone() } else { app.user.clone() };
-    initials(ui, avatar, &user);
-    let buttons = row.right() - PAD - 88.0;
-    let name = line(ui, &user, font(12.0, Weight::Medium), palette.foreground, buttons - avatar.right() - 12.0);
-    paint(ui.painter(), name, Align2::LEFT_CENTER, pos2(avatar.right() + 8.0, row.center().y));
-    let places = (0..3).map(|i| {
-        let x = buttons + 14.0 + i as f32 * 30.0;
-        Rect::from_center_size(pos2(x, row.center().y), Vec2::splat(28.0))
-    });
-    footer_buttons(app, ui, places);
-}
-
-fn initials(ui: &Ui, tile: Rect, user: &str) {
-    let palette = colors(ui);
-    ui.painter().rect_filled(tile, radius::SM, palette.surface_raised);
-    let letters: String = user.chars().take(2).flat_map(char::to_uppercase).collect();
-    let letters = line(ui, &letters, font(10.0, Weight::Bold), palette.secondary, tile.width());
-    paint(ui.painter(), letters, Align2::CENTER_CENTER, tile.center());
-}
-
-fn footer_buttons(app: &mut EchoApp, ui: &Ui, mut places: impl Iterator<Item = Rect>) {
-    let t = app.t();
-    let dark = ui.visuals().dark_mode;
-    let (sun, theme) = if dark { (icons::SUN, &t.light_mode) } else { (icons::MOON, &t.dark_mode) };
-    let mut button =
-        |glyph, label| places.next().is_some_and(|rect| icon_button(ui, rect, glyph, 16.0, label).clicked());
-    let (open, toggle, settings) =
-        (button(icons::FOLDER_OPEN, &t.open_library), button(sun, theme), button(icons::GEAR_SIX, &t.settings));
-    if open {
-        app.act(Action::Reveal(app.library.root().to_owned()));
-    }
-    if toggle {
-        app.act(Action::SetDark(!dark));
-    }
-    if settings {
-        app.act(Action::OpenSettings(Some(crate::settings_window::Section::General)));
-    }
-}
-
-fn compact(app: &mut EchoApp, ui: &mut Ui) {
-    let t = app.t();
-    let palette = colors(ui);
-    let area = ui.max_rect().with_max_x(ui.max_rect().left() + Sidebar::COMPACT);
-    let x = area.center().x;
-    let square = |y: f32, size: f32| Rect::from_center_size(pos2(x, y), Vec2::splat(size));
-
-    let tile = square(area.top() + 32.0, 32.0);
-    logo_tile(ui, tile);
-    if clickable(ui, tile, "home", &t.app_name).clicked() {
-        app.act(Action::Show(View::Drop));
-    }
-    let mut y = tile.bottom() + 30.0;
-    if icon_button(ui, square(y, 36.0), icons::PLUS, 18.0, &t.new_transcription).clicked() {
-        app.act(Action::PickFiles);
-    }
-    y += 40.0;
-    let record = square(y, 36.0);
-    if icon_button(ui, record, "", 18.0, &t.record_call).clicked() {
-        app.act(Action::Show(View::Record));
-    }
-    let dot = if app.live.is_some() { pulse(ui, RECORDING) } else { RECORDING };
-    ui.painter().circle_filled(record.center(), 6.5, dot);
-    y += 40.0;
-    if icon_button(ui, square(y, 36.0), icons::MAGNIFYING_GLASS, 18.0, &t.search_placeholder).clicked() {
-        app.sidebar.collapsed = false;
-        ui.memory_mut(|memory| memory.request_focus(search_id()));
-    }
-    y += 40.0;
-    if icon_button(ui, square(y, 36.0), icons::SIDEBAR_SIMPLE, 18.0, &t.show_sidebar).clicked() {
-        app.sidebar.collapsed = false;
-    }
-
-    if !app.sessions.is_empty() {
-        y += 32.0;
-        ui.painter().hline((x - 16.0)..=(x + 16.0), y, Stroke::new(1.0, palette.border));
-        y += 26.0;
-    }
-    let mut actions = Vec::new();
-    for session in &app.sessions {
-        let place = square(y, 36.0);
-        let response = clickable(ui, place, ("compact", &session.id), &session.name);
-        if app.view == View::Session(session.id.clone()) || response.hovered() {
-            ui.painter().circle_filled(place.center(), 18.0, palette.highlight);
-        }
-        if session.status == Status::Processing && session.fraction > 0.0 {
-            ring(ui, place.center(), 14.0, session.fraction);
-            let percent = format!("{:.0}", session.fraction * 100.0);
-            let percent = line(ui, &percent, mono(9.0, Weight::Bold), palette.foreground, 30.0);
-            paint(ui.painter(), percent, Align2::CENTER_CENTER, place.center());
-        } else {
-            session_sign(ui, session, place.center(), 16.0);
-        }
-        if response.on_hover_text(&session.name).clicked() {
-            actions.push(Action::Show(View::Session(session.id.clone())));
-        }
-        y += 40.0;
-    }
-    app.actions.append(&mut actions);
-
-    let bottom = area.bottom() - 12.0;
-    let places = (0..3).map(|i| square(bottom - 98.0 + i as f32 * 40.0, 36.0)).collect::<Vec<_>>();
-    let user = app.user.clone();
-    initials(ui, square(bottom - 139.0, 30.0), &user);
-    footer_buttons(app, ui, places.into_iter());
-}
-
-/// A circle that closes as the work gets done.
-fn ring(ui: &Ui, center: egui::Pos2, radius: f32, fraction: f32) {
-    let palette = colors(ui);
-    ui.painter().circle_stroke(center, radius, Stroke::new(2.0, palette.border));
-    let steps = (48.0 * fraction).ceil() as usize;
-    let points = (0..=steps).map(|step| {
-        let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * fraction * step as f32 / steps.max(1) as f32;
-        center + Vec2::angled(angle) * radius
-    });
-    ui.painter().line(points.collect(), Stroke::new(2.0, palette.foreground));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1343,8 +1000,9 @@ mod tests {
         ];
         entries[1].folder_id = Some("work".into());
         let entries: Vec<Arc<Entry>> = entries.into_iter().map(Arc::new).collect();
+        let meta = Metadata::default();
         let ids = |sidebar: &Sidebar| {
-            sidebar.visible(&entries, today).iter().map(|entry| entry.id.as_str()).collect::<String>()
+            sidebar.visible(&entries, &meta, today).iter().map(|entry| entry.id.as_str()).collect::<String>()
         };
         let mut sidebar = Sidebar::default();
         assert_eq!(ids(&sidebar), "abcd");
