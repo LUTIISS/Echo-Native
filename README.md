@@ -38,6 +38,19 @@ While a call is recorded and another mode is open, a strip above the screen says
 
 During a call the browser is in front and covers Echo. The control bar stays above everything: the window of Echo as a strip of 324 by 48 points, without the frame of the system. It shows that the recording runs, with the time and one wave for both sides, asks for a hint and stops the call. Everything left of its buttons is a handle: dragged, it moves the bar, and a click brings the usual window back. The button with the arrow opens the bar. Under the head are the hints, the newest first, with a field for a question, and the switch that asks the system to keep the bar out of a shared screen. An open bar is as high as what it shows, up to 520 points, and its hints are scrolled beyond 300. Asking for a hint opens the bar: with its button, with the key for hints or with Cmd+Enter. A hint that comes by itself only lights a dot on the button with the arrow. A side of the call that is not recorded any more is the one thing that opens the bar unasked. The next bar is where the last one was left, open or closed, also after a restart. A call that nobody helps with has no button for hints and no hints in its bar.
 
+Not tried yet with a real window, on either system. Everything about the bar is tested without a screen, so the first run has to walk through this:
+
+- Entering the bar: the frame of the system is gone, the strip stands in the upper right corner of where the window was, above the browser. A click on the handle gives the window back with its title bar, its buttons, its size and its place.
+- Dragging the handle, also when another program was in front before the press. Afterwards the buttons have to react at once: if a system keeps the release of the button to itself, the bar believes that it is still dragged until the next click.
+- Opening the bar: the head must not jump. A long answer makes the bar grow line by line.
+- The keys after a click on the bar: Tab, Escape, a typed question, Cmd+Enter.
+- Near the lower edge of the main display the bar opens upward and comes back when it is closed. It knows the display and not the Dock, so its lowest rows may lie under the Dock.
+- The place after a restart, and the place after a second display was unplugged.
+- The key for hints from another program: the bar appears, open, with the answer.
+- The shared screen: the whole screen, one window, one tab. On macOS 15 and later the bar is expected in a share of the whole screen and in nothing else.
+- A program that fills the screen of a Mac: the bar is not expected above it.
+- On Windows also: the look of a window without a frame, Alt+F4, two displays with different scale, and a display that is unplugged while the bar is remembered there.
+
 ## Language models
 
 Optional. Without one Echo records, writes down and exports. Settings, AI connects one of these:
